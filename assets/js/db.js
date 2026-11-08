@@ -50,64 +50,88 @@
   }
 
   // ── INITIAL SETUP (first run) ──
+  // PREMIER LANCEMENT — reprenable (LOT 0). config/week est le MARQUEUR de fin :
+  // il est créé EN DERNIER, après tout le reste. Une initialisation interrompue
+  // (refus, réseau) laisse donc config/week absent, et la tentative suivante
+  // reprend en créant UNIQUEMENT ce qui manque :
+  //   • config (teams, alerts, assignments, checks) et tasks/* : créés dans une
+  //     transaction, seulement si le document n'existe pas (jamais écrasé) ;
+  //   • products / messages : contenu d'exemple ajouté seulement si la
+  //     collection est encore vide (aucun doublon à la reprise).
+  // Une base déjà initialisée (config/week présent) n'est jamais touchée.
   async function initDefaults() {
     const weekDoc = await R.week().get();
-    if (!weekDoc.exists) {
-      const batch = db.batch();
-      batch.set(R.week(), { label: mkWeekLabel(), num: 1 });
-      batch.set(R.teams(), { matin: ["Jordan"], journee: ["Bryan"], soir: ["Dorian"] });
-      batch.set(R.alerts(), {
+    if (weekDoc.exists) return;
+
+    const docs = [
+      [R.teams(), { matin: ["Jordan"], journee: ["Bryan"], soir: ["Dorian"] }],
+      [R.alerts(), {
         matin:   { email: "", deadline: "10:00", active: false, svc: "", tpl: "", key: "" },
         journee: { email: "", deadline: "16:00", active: false, svc: "", tpl: "", key: "" },
         soir:    { email: "", deadline: "22:00", active: false, svc: "", tpl: "", key: "" }
+      }],
+      [R.assignments(), {}],
+      [R.checks(), {}],
+    ];
+    DAYS.forEach(day => {
+      const slots = day.we ? ["soir"] : ["matin", "journee", "soir"];
+      slots.forEach(sl => {
+        docs.push([R.tasks(`${day.id}_${sl}`), { items: DEFT[sl].map((text, i) => ({ id: uuid(), text, order: i })) }]);
       });
-      batch.set(R.assignments(), {});
-      batch.set(R.checks(), {});
-      await batch.commit();
+    });
+    await db.runTransaction(async tx => {
+      const snaps = [];
+      for (const [ref] of docs) snaps.push(await tx.get(ref));
+      docs.forEach(([ref, data], i) => { if (!snaps[i].exists) tx.set(ref, data); });
+    });
 
-      const taskBatch = db.batch();
-      DAYS.forEach(day => {
-        const slots = day.we ? ["soir"] : ["matin", "journee", "soir"];
-        slots.forEach(sl => {
-          const items = DEFT[sl].map((text, i) => ({ id: uuid(), text, order: i }));
-          taskBatch.set(R.tasks(`${day.id}_${sl}`), { items });
-        });
-      });
-
+    // Contenu d'exemple : identifiants FIXES, créés seulement s'ils sont absents
+    // (deux démarrages simultanés créent les mêmes documents, sans doublon).
+    if ((await R.products().limit(1).get()).empty) {
       const prods = [
         { name: "Ampoule E27",   ref: "REF-AMP-E27",  qty: 8,  minQty: 10, controller: "" },
         { name: "Gants latex M", ref: "REF-GANT-M",   qty: 25, minQty: 10, controller: "" },
         { name: "Papier A4",     ref: "REF-PAP-A4",   qty: 3,  minQty: 5,  controller: "" },
         { name: "Désinfectant",  ref: "REF-DES-1L",   qty: 7,  minQty: 4,  controller: "" }
       ];
-      prods.forEach(p => { taskBatch.set(R.products().doc(), p); });
-
-      taskBatch.set(R.messages().doc(), {
+      await _createIfAbsent(prods.map((p, i) => [R.products().doc('seed-product-' + (i + 1)), p]));
+    }
+    if ((await R.messages().limit(1).get()).empty) {
+      await _createIfAbsent([[R.messages().doc('welcome'), {
         author: "Admin",
         title:  "Bienvenue sur Maintix",
         body:   "Plateforme de gestion et maintenance. Consultez les onglets pour vos checklists.",
         ts: firebase.firestore.FieldValue.serverTimestamp()
-      });
-
-      await taskBatch.commit();
+      }]]);
     }
+
+    // Marqueur de fin — seulement s'il est toujours absent (jamais écrasé).
+    await db.runTransaction(async tx => {
+      const w = await tx.get(R.week());
+      if (!w.exists) tx.set(R.week(), { label: mkWeekLabel(), num: 1 });
+    });
   }
 
   // ── REAL-TIME LISTENERS ──
   function listenWeek(cb) {
     _unsub.week = R.week().onSnapshot(snap => { if (snap.exists) cb(snap.data()); });
+    return _unsub.week;
   }
   function listenTeams(cb) {
     _unsub.teams = R.teams().onSnapshot(snap => { if (snap.exists) cb(snap.data()); });
+    return _unsub.teams;
   }
   function listenAlerts(cb) {
     _unsub.alerts = R.alerts().onSnapshot(snap => { if (snap.exists) cb(snap.data()); });
+    return _unsub.alerts;
   }
   function listenAssignments(cb) {
     _unsub.assignments = R.assignments().onSnapshot(snap => { if (snap.exists) cb(snap.data()); });
+    return _unsub.assignments;
   }
   function listenChecks(cb) {
     _unsub.checks = R.checks().onSnapshot(snap => { cb(snap.exists ? snap.data() : {}); });
+    return _unsub.checks;
   }
   function listenTasks(dayId, slot, cb) {
     const key = `${dayId}_${slot}`;
@@ -115,42 +139,51 @@
     _unsub["tasks_" + key] = R.tasks(key).onSnapshot(snap => {
       cb(snap.exists ? (snap.data().items || []) : []);
     });
+    return _unsub["tasks_" + key];
   }
   function listenAllTasks(cb) {
+    const offs = [];
     DAYS.forEach(day => {
       const slots = day.we ? ["soir"] : ["matin", "journee", "soir"];
-      slots.forEach(sl => { listenTasks(day.id, sl, items => cb(day.id, sl, items)); });
+      slots.forEach(sl => { offs.push(listenTasks(day.id, sl, items => cb(day.id, sl, items))); });
     });
+    return () => offs.forEach(off => { if (typeof off === 'function') off(); });
   }
   function listenProducts(cb) {
     _unsub.products = R.products().onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.products;
   }
   function listenMessages(cb) {
     _unsub.messages = R.messages().orderBy("ts", "desc").limit(50).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.messages;
   }
   function listenUsers(cb) {
     _unsub.users = R.users().onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.users;
   }
   function listenLogs(cb) {
     _unsub.logs = R.logs().orderBy("ts", "desc").limit(200).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.logs;
   }
   function listenTransfers(cb) {
     _unsub.transfers = R.transfers().orderBy("ts", "desc").limit(200).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.transfers;
   }
   function listenMissions(cb) {
     _unsub.missions = R.missions().orderBy("ts", "desc").limit(100).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.missions;
   }
 
   // ── WRITES ──
@@ -301,17 +334,20 @@
     _unsub.notes = db.collection("config").doc("notes").onSnapshot(snap => {
       cb(snap.exists ? snap.data() : {});
     });
+    return _unsub.notes;
   }
   function listenHistory(cb) {
     _unsub.history = db.collection("weekHistory").orderBy("archivedAt", "desc").limit(20).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.history;
   }
 
   function listenPlanning(cb) {
     _unsub.planning = db.collection("config").doc("planning").onSnapshot(snap => {
       cb(snap.exists ? (snap.data().imageUrl || null) : null);
     });
+    return _unsub.planning;
   }
   async function uploadPlanningImage(file) {
     if (!storage) throw new Error("Firebase Storage non disponible");
@@ -363,6 +399,7 @@
     _unsub.resp_tasks = R.resp_tasks().orderBy("order").onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.resp_tasks;
   }
   async function addRespTask(data) {
     await R.resp_tasks().add({ ...data, ts: firebase.firestore.FieldValue.serverTimestamp() });
@@ -385,6 +422,7 @@
       .onSnapshot(snap => {
         cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
       });
+    return _unsub.announcements;
   }
   async function sendAnnouncement({ type, content, title, tags, authorName, authorRole, imageUrl, imageMime, useNewReactions }) {
     const data = {
@@ -469,6 +507,7 @@
       cb(_countActive(snap));
     });
     _unsub.presence = () => { _fn(); clearInterval(_iv); };
+    return _unsub.presence;
   }
 
   // ── ORDERS ──
@@ -476,6 +515,7 @@
     _unsub.orders = db.collection("orders").orderBy("createdAt", "desc").limit(50).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.orders;
   }
   async function addOrder(data) {
     return await db.collection("orders").add({ ...data, createdAt: FV.serverTimestamp() });
@@ -498,6 +538,7 @@
     _unsub.stock_checks = db.collection("stock_checks").orderBy("createdAt", "desc").limit(100).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.stock_checks;
   }
   async function createStockCheck(data) {
     const ref = await db.collection("stock_checks").add({
@@ -561,21 +602,25 @@
     _unsub.rewards_rules = R_RULES().orderBy('points').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.rewards_rules;
   }
   function listenRewardsGrades(cb) {
     _unsub.rewards_grades = R_GRADES().orderBy('minPoints').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.rewards_grades;
   }
   function listenRewardsItems(cb) {
     _unsub.rewards_items = R_ITEMS().orderBy('cost').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.rewards_items;
   }
   function listenRewardsHistory(cb) {
     _unsub.rewards_history = R_RHIST().orderBy('ts', 'desc').limit(200).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.rewards_history;
   }
   function listenRewardsUsers(cb) {
     _unsub.rewards_users = R_RUSERS().onSnapshot(snap => {
@@ -583,6 +628,7 @@
       snap.docs.forEach(d => { map[d.id] = d.data(); });
       cb(map);
     });
+    return _unsub.rewards_users;
   }
 
   async function addRewardsRule(data)        { await R_RULES().add(data); }
@@ -663,6 +709,7 @@
     _unsub.game_scores = R_GSCORES().orderBy('ts', 'desc').limit(500).onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.game_scores;
   }
   function listenGameAchievements(cb) {
     _unsub.game_achievements = R_GACHIEV().onSnapshot(snap => {
@@ -674,11 +721,13 @@
       });
       cb(map);
     });
+    return _unsub.game_achievements;
   }
   function listenGameQuestions(cb) {
     _unsub.game_questions = R_GQUEST().orderBy('category').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.game_questions;
   }
 
   async function saveGameScore(data) {
@@ -799,6 +848,7 @@
     _unsub.planning_shifts = R_PLAN_SHF().orderBy('order').onSnapshot(snap => {
       cb(snap.empty ? _DEF_SHIFTS : snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.planning_shifts;
   }
 
   async function loadPlanningMonth(year, month) {
@@ -876,6 +926,7 @@
     _unsub.shift_templates = R_SHIFT_TPL().orderBy('order').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     }, _fsError('shift_templates'));
+    return _unsub.shift_templates;
   }
   async function addShiftTemplate(data) {
     const snap = await R_SHIFT_TPL().orderBy('order', 'desc').limit(1).get();
@@ -1369,10 +1420,15 @@
 
   // Lecture : renvoie TOUS les modèles (archivés compris, champ archived) —
   // à l'interface de filtrer. Renvoie la fonction de désabonnement.
-  function listenWeekTemplates(cb) {
+  // onError (facultatif) : prévient l'appelant qu'un refus (session changée,
+  // droits retirés) a coupé l'écouteur, pour qu'il puisse le rouvrir.
+  function listenWeekTemplates(cb, onError) {
     return R_WEEK_TPL().orderBy('order').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, _fsError('week_templates'));
+    }, err => {
+      _fsError('week_templates')(err);
+      if (typeof onError === 'function') onError(err);
+    });
   }
   async function _nextWeekTemplateOrder() {
     const snap = await R_WEEK_TPL().orderBy('order', 'desc').limit(1).get();
@@ -1739,6 +1795,7 @@
     _unsub.absences = R_ABS().orderBy('from', 'asc').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.absences;
   }
   async function addAbsence(data) {
     await R_ABS().add({ ...data, validated: false, createdAt: FV.serverTimestamp() });
@@ -1777,6 +1834,7 @@
     _unsub.daily_claims = db.collection('daily_claims').doc(dateStr).onSnapshot(snap => {
       cb(snap.exists ? snap.data() : {});
     });
+    return _unsub.daily_claims;
   }
   async function setDailyClaim(dateStr, slot, name, lockedBy) {
     await db.collection('daily_claims').doc(dateStr).set(
@@ -1934,6 +1992,7 @@
       .onSnapshot(snap => {
         cb(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(n => !n.archived));
       });
+    return _unsub.notifications;
   }
 
   async function createNotification(data) {
@@ -2002,6 +2061,7 @@
     _unsub.badges = R_BADGES().orderBy('priority').onSnapshot(snap => {
       cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
     });
+    return _unsub.badges;
   }
 
   function listenUserBadges(cb) {
@@ -2014,6 +2074,7 @@
       });
       cb(map);
     });
+    return _unsub.user_badges;
   }
 
   async function addBadge(data)        { const ref = await R_BADGES().add(data); return ref.id; }
@@ -2058,12 +2119,24 @@
     { name: 'Ancien de l\'établissement', icon: '🏅', color: '#F59E0B', border: '#F59E0B', desc: 'Ancienneté et expérience',    mode: 'manual', active: true, priority: 14 }
   ];
 
+  // LOT 0 — badges par défaut, uniquement si la collection est vide (base
+  // existante : rien ne change). Identifiants FIXES (« default-<nom> ») créés
+  // dans une transaction, seulement s'ils sont absents : deux démarrages
+  // simultanés créent les MÊMES documents (aucun doublon, aucun écrasement).
+  function _defaultDocId(prefix, label) {
+    return prefix + String(label || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }
+  async function _createIfAbsent(entries) {
+    await db.runTransaction(async tx => {
+      const snaps = [];
+      for (const [ref] of entries) snaps.push(await tx.get(ref));
+      entries.forEach(([ref, data], i) => { if (!snaps[i].exists) tx.set(ref, data); });
+    });
+  }
   async function initDefaultBadges() {
     const snap = await R_BADGES().limit(1).get();
     if (!snap.empty) return;
-    const batch = db.batch();
-    _DEFAULT_BADGES.forEach(b => batch.set(R_BADGES().doc(), b));
-    await batch.commit();
+    await _createIfAbsent(_DEFAULT_BADGES.map(b => [R_BADGES().doc(_defaultDocId('default-', b.name)), b]));
   }
 
   // ── GESTION SEMAINE TECH — modèles par défaut ────────────────────────────
@@ -2099,11 +2172,17 @@
       const existingSeeds = new Set(snap.docs.map(d => d.data().isDefaultSeed).filter(Boolean));
       const missing = defaults.filter(t => !existingSeeds.has(t.isDefaultSeed));
       if (!missing.length) return;
-      const batch = db.batch();
-      missing.forEach(t => batch.set(R_SHIFT_TPL().doc(), Object.assign({}, t, { createdAt: FV.serverTimestamp() })));
-      await batch.commit();
+      // LOT 0 — identifiant FIXE par modèle par défaut (« default-matin »…),
+      // créé dans une transaction seulement s'il est absent : deux démarrages
+      // simultanés ne créent plus deux fois le même créneau, et un document
+      // existant n'est jamais écrasé. Comportement fonctionnel INCHANGÉ : un
+      // modèle par défaut absent (ex. supprimé) est recréé au démarrage, comme avant.
+      await _createIfAbsent(missing.map(t => [R_SHIFT_TPL().doc('default-' + t.isDefaultSeed), Object.assign({}, t, { createdAt: FV.serverTimestamp() })]));
     } catch (e) {
       _fsError('shift_templates')(e);
+      // LOT 0 : l'échec remonte à app.js (_runInit), qui le journalise, ne
+      // bloque pas le démarrage et retente au prochain changement de session.
+      throw e;
     }
   }
 

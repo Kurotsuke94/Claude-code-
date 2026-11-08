@@ -189,9 +189,23 @@
   }
 
   // ── ENTRY POINT ──
+  // LOT 0 — mêmes droits que l'entrée « MX Doc » du menu (app.js : buildNav,
+  // « canAll && _nv('mxdoc') ») : responsable ou Administrateur, et module non
+  // masqué par la visibilité des modules. Un accès direct (URL, MX.showPage)
+  // par un autre profil n'affiche rien et ne charge aucune donnée.
+  function _canAccess() {
+    return !!(window.MX && MX.Auth && MX.Auth.canSeeAll && MX.Auth.canSeeAll())
+      && (!MX.NavVisibility || MX.NavVisibility.shouldShow('mxdoc'));
+  }
   function render() {
     var mc = document.getElementById('main-content');
     if (!mc) return;
+    if (!_canAccess()) {
+      _destroy();
+      mc.innerHTML = '<div class="or-page"><div class="or-empty-state"><i class="fas fa-lock" style="font-size:32px;color:var(--text3)"></i>'
+        + '<div>Accès réservé aux responsables.</div></div></div>';
+      return;
+    }
     if (window._mxdocStartTab) { _curTab = window._mxdocStartTab; delete window._mxdocStartTab; }
     _load();
     if (_builderMode) { _renderBuilderV6(mc); return; }
@@ -6890,6 +6904,9 @@
   function _destroy() {
     Object.keys(_unsub).forEach(function (k) { try { if (_unsub[k]) _unsub[k](); } catch (e) {} });
     _unsub         = {};
+    // LOT 0 — bibliothèque de colonnes : écouteur fermé et données oubliées.
+    if (_colLibUnsub) { try { _colLibUnsub(); } catch (e) {} _colLibUnsub = null; }
+    _colLibrary    = [];
     _loaded        = false;
     _templates     = [];
     _instances     = [];
@@ -6934,6 +6951,8 @@
   window.MX.Pages = window.MX.Pages || {};
   window.MX.Pages.MxDoc = {
     render,
+    // État des écouteurs (tests et diagnostic) : aucune donnée des documents.
+    _listenerState: function () { return { templates: !!_unsub.templates, instances: !!_unsub.instances, library: !!_colLibUnsub, libraryItems: _colLibrary.length, templatesLoaded: _templates.length }; },
     _tab,
     _setFilter,
     _newTemplate,

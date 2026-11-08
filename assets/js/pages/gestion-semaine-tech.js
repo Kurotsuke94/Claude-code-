@@ -45,13 +45,26 @@
   function _rerenderIfActive() { if (_isActive()) render(); }
 
   // ── DATA LOADING ─────────────────────────────────────────────────────────
+  let _templatesUnsub = null;
   function _ensureTemplatesLoaded() {
     if (_templatesLoaded) return;
     _templatesLoaded = true;
-    MX.DB.listenShiftTemplates(list => {
+    _templatesUnsub = MX.DB.listenShiftTemplates(list => {
       MX.state.shiftTemplates = list;
       _rerenderIfActive();
     });
+  }
+  // LOT 0 — changement de session (appelé par app.js) : ferme les écouteurs de
+  // cet écran (semaine affichée, modèles de créneaux) et oublie la semaine de
+  // l'utilisateur précédent ; le prochain affichage les rouvre pour la
+  // nouvelle session.
+  function _destroy() {
+    if (_weekUnsub) { _weekUnsub(); _weekUnsub = null; }
+    if (_templatesUnsub) { _templatesUnsub(); _templatesUnsub = null; }
+    _templatesLoaded = false;
+    _viewWeekKey = null;
+    _weekData = null;
+    _weekLoading = false;
   }
 
   function _loadWeek(weekKey) {
@@ -919,7 +932,7 @@
   window.MX = window.MX || {};
   window.MX.Pages = window.MX.Pages || {};
   window.MX.Pages.GestSemaine = {
-    render, _setTab, _prevWeek, _nextWeek, _goToday, _newWeek, _applyWeekTpl, _openWeek,
+    render, _destroy, _setTab, _prevWeek, _nextWeek, _goToday, _newWeek, _applyWeekTpl, _openWeek,
     _openLoadTemplateModal, _doLoadTemplate, _setAssignee, _removeInstance,
     _openCopyWeekModal, _doCopyWeek,
     _openTemplateEditor, _saveTemplateFromEditor, _deleteTemplateConfirm, _duplicateTemplateAction,

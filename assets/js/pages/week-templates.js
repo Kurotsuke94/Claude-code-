@@ -86,15 +86,42 @@
   }
 
   // ── Données ──────────────────────────────────────────────────────────────
+  // Un seul écouteur à la fois (_unsub). S'il est coupé par un refus (session
+  // changée, droits retirés), il est oublié et rouvert au prochain affichage.
+  // _gen invalide les réponses d'un écouteur appartenant à une session close.
+  let _gen = 0;
   function _ensureLoaded() {
-    if (_loaded) return;
-    _loaded = true;
+    if (_unsub) return;
+    const gen = ++_gen;
+    _loaded = false;
     _unsub = MX.DB.listenWeekTemplates(list => {
+      if (gen !== _gen) return;
       _list = (list || []).slice();
       _loaded = true;
       refresh();
+    }, () => {
+      if (gen !== _gen) return;
+      _unsub = null;
+      _loaded = false;
     });
   }
+  // Changement de session (app.js : « mx:session-changed ») : l'écouteur de
+  // l'ancienne session est fermé et TOUT l'état local est effacé (liste,
+  // brouillon, application en cours, détail) — aucun modèle ni brouillon d'un
+  // responsable ne reste en mémoire pour l'utilisateur suivant. Si l'onglet est
+  // affiché et que le nouvel utilisateur y a droit, la liste est rechargée.
+  function _resetSession() {
+    _gen++;
+    if (_unsub) { try { _unsub(); } catch (e) { /* écouteur déjà coupé */ } }
+    _unsub = null;
+    _loaded = false;
+    _list = [];
+    _view = 'list'; _draft = null; _dirty = false; _saving = false; _edError = ''; _conflict = null;
+    _ap = null; _detailId = null;
+    _catOpen.clear();
+    if (MX.state && MX.state.currentPage === 'gestion-semaine-tech' && _root()) _paint();
+  }
+  window.addEventListener('mx:session-changed', _resetSession);
 
   // ── Rendu ────────────────────────────────────────────────────────────────
   // html() : contenu initial de l'onglet (appelé par gestion-semaine-tech.js).
@@ -903,6 +930,8 @@
     newTemplate, editTemplate, save, cancelEdit, duplicate, setActive, archive,
     openApply, closeApply, viewTemplate, closeDetail,
     isEditing: () => _view === 'edit',
+    // État de l'écouteur (tests et diagnostic) : aucune donnée des modèles.
+    _state: () => ({ listening: !!_unsub, loaded: _loaded, count: _list.length, view: _view }),
     _setFilter, _setField, _setCol, _setDay, _toggleCell, _setMission, _addMission, _removeMission, _moveMission, _openCat, _closeCat,
     _removeColumn, _addColumn, _refreshColumn, _openCopyDay, _copyDay, _reloadDraft, _saveAsCopy,
     _chooseTpl, _shiftWeek, _loadPreview, _setConfirmed, _apply, _goToWeek, _setIncludeToday,

@@ -1676,8 +1676,149 @@
   // ci-dessous — permet de relancer la persistance quand la localisation est
   // modifiée en cours de session, pas seulement lors de la 1ère config.
   let _djuPersistState = { coordsKey: null, inFlight: false };
+
+  // ── CYCLE DE VIE DES ÉCOUTEURS (LOT 0) ──
+  // Les écouteurs globaux sont ouverts dès le démarrage (session anonyme).
+  // Firestore réévalue les règles à chaque changement de session : un écouteur
+  // refusé est définitivement coupé, et un écouteur resté ouvert garde le
+  // filtrage côté client de l'ancien utilisateur (ex. notifications). Ils sont
+  // donc ARRÊTÉS puis RELANCÉS à chaque changement de session (connexion PIN,
+  // déconnexion, connexion Administrateur, fin de session après changement de
+  // rôle) — jamais en double : setupListeners() arrête toujours les précédents.
+  // Les données déjà en mémoire (MX.state) sont conservées jusqu'à l'arrivée des
+  // nouvelles : rien ne disparaît de l'écran pendant la relance.
+  let _appUnsubs = [];
+  let _listenersStarted = false;
+  let _listenersKey = null; // identité + droits sous lesquels les écouteurs ont été ouverts
+  function _currentUid() { return (typeof auth !== 'undefined' && auth.currentUser && auth.currentUser.uid) || null; }
+  function _stopAppListeners() {
+    const list = _appUnsubs;
+    _appUnsubs = [];
+    list.forEach(off => { try { off(); } catch (e) { console.warn('[Écouteurs] arrêt impossible :', e); } });
+  }
+  // MX.DB vu par setupListeners : chaque désabonnement renvoyé par un listen*
+  // est mémorisé pour pouvoir être arrêté au prochain changement de session.
+  function _trackedDB(DB) {
+    return new Proxy(DB, {
+      get(target, key) {
+        const v = target[key];
+        if (typeof v !== 'function') return v;
+        if (typeof key === 'string' && key.indexOf('listen') === 0) {
+          return function () { const off = v.apply(target, arguments); if (typeof off === 'function') _appUnsubs.push(off); return off; };
+        }
+        return v.bind(target);
+      }
+    });
+  }
+
+  // ── INITIALISATIONS DU PREMIER LANCEMENT, TOLÉRANTES (LOT 0) ──
+  // Une écriture refusée (règles Firestore, session anonyme) ne doit plus
+  // empêcher le démarrage : l'échec est journalisé avec son nom et son code,
+  // l'application démarre, et une nouvelle tentative a lieu au prochain
+  // changement de session (droits éventuellement suffisants). Les fonctions
+  // d'initialisation n'écrivent que les documents ABSENTS : aucune donnée
+  // existante n'est jamais écrasée.
+  const _INITS = ['initDefaults', 'initDefaultBadges', 'initShiftTemplateDefaults'];
+  const _initFailed = new Set();
+  async function _runInit(name) {
+    try {
+      await MX.DB[name]();
+      if (_initFailed.delete(name)) console.info('[Initialisation] ' + name + ' : réussie après une nouvelle tentative.');
+    } catch (e) {
+      _initFailed.add(name);
+      console.error('[Initialisation] ' + name + ' a échoué (' + ((e && e.code) || 'erreur') + ') — démarrage poursuivi, nouvelle tentative au prochain changement de session :', e);
+    }
+  }
+  function _retryFailedInits() { return Promise.all(Array.from(_initFailed).map(_runInit)); }
+  window.MX._initStatus = () => ({ failed: Array.from(_initFailed) });
+
+  // Changement de session : relance des écouteurs, nouvelle tentative des
+  // initialisations en échec, puis événement « mx:session-changed » pour les
+  // modules qui gèrent leurs propres écouteurs (ex. Semaines types). Les
+  // transitions rapprochées (déconnexion → session anonyme → connexion PIN)
+  // sont regroupées : une seule relance, pour la session finale.
+  // IDENTITÉ + DROITS de la session : UID, claim « role » (session PIN) et claim
+  // « mxAdmin » (Administrateur). onIdTokenChanged prévient aussi d'un nouveau
+  // jeton portant le MÊME UID mais d'autres droits (ex. rôle changé par le
+  // serveur) ; un renouvellement normal du jeton (même clé) ne relance rien.
+  let _sessionTimer = null;
+  let _sessionSeq = 0;
+  async function _sessionKey() {
+    const u = (typeof auth !== 'undefined') ? auth.currentUser : null;
+    if (!u) return { key: 'aucune', claims: {} };
+    let claims = {};
+    try { claims = ((await u.getIdTokenResult()) || {}).claims || {}; }
+    catch (e) { console.warn('[Écouteurs] lecture des droits du jeton impossible :', e); }
+    const role = typeof claims.role === 'string' ? claims.role : '';
+    return { key: u.uid + '|' + role + '|' + (claims.mxAdmin === true ? 'mxAdmin' : ''), claims };
+  }
+  function _watchSession() {
+    if (_watchSession.on || typeof auth === 'undefined' || !auth.onAuthStateChanged) return;
+    _watchSession.on = true;
+    const schedule = () => { clearTimeout(_sessionTimer); _sessionTimer = setTimeout(_onSessionChanged, 350); };
+    auth.onAuthStateChanged(schedule);
+    if (typeof auth.onIdTokenChanged === 'function') auth.onIdTokenChanged(schedule);
+  }
+  // Rôle prouvé par le serveur (jeton PIN de l'utilisateur affiché) : il fait
+  // foi pour l'interface — le profil local n'affiche jamais un ancien rôle.
+  function _syncCurrentUserRole(claims) {
+    const cu = MX.state.currentUser;
+    if (!cu || !claims || !claims.userId || claims.userId !== cu.id || typeof claims.role !== 'string') return;
+    if (cu.role === claims.role && (cu.roleId || null) === (claims.roleId || null)) return;
+    MX.Auth.setCurrentUser(Object.assign({}, cu, { role: claims.role, rank: claims.role === 'responsable' ? 'responsable' : 'utilisateur', roleId: claims.roleId || null }));
+  }
+  // Administrateur dont le claim mxAdmin a été retiré pendant la session : même
+  // traitement qu'un compte e-mail sans droit à la connexion (auth.js) — la
+  // session est fermée ; la déconnexion déclenche ensuite la relance normale.
+  function _adminClaimLost(claims) {
+    const prov = claims && claims.firebase && claims.firebase.sign_in_provider;
+    return !!(MX.state.adminUser && prov === 'password' && claims.mxAdmin !== true);
+  }
+  async function _onSessionChanged() {
+    if (!_listenersStarted) return;
+    const seq = ++_sessionSeq;
+    const s = await _sessionKey();
+    if (seq !== _sessionSeq) return;          // un changement plus récent est déjà en cours de traitement
+    if (s.key === _listenersKey) return;       // même identité, mêmes droits (ex. renouvellement du jeton)
+    if (_adminClaimLost(s.claims)) {
+      console.warn('[Écouteurs] Droit Administrateur retiré — fermeture de la session.');
+      try { await auth.signOut(); } catch (e) { console.warn('[Écouteurs] déconnexion :', e); }
+      return;
+    }
+    _listenersKey = s.key;
+    console.info('[Écouteurs] Changement de session ou de droits — relance des écouteurs Firestore.');
+    _syncCurrentUserRole(s.claims);
+    setupListeners();
+    _retryFailedInits();
+    try { window.dispatchEvent(new CustomEvent('mx:session-changed', { detail: { uid: _currentUid() } })); }
+    catch (e) { console.warn('[Écouteurs] événement de session :', e); }
+    try { buildNav(); } catch (e) { console.warn('[Écouteurs] menu :', e); }
+    _resetPagesForSession();
+  }
+  // Pages : leurs écouteurs propres appartiennent à l'ancienne session (ils
+  // peuvent être coupés par un refus, ou montrer les données/droits de
+  // l'utilisateur précédent) — ils sont fermés, puis la page affichée est
+  // redessinée pour la nouvelle session (contrôles d'accès de la page compris :
+  // une page réservée renvoie vers l'accueil ou affiche « Accès réservé »).
+  const _SESSION_PAGES = ['OrgResp', 'MesMissions', 'Bible', 'Planning', 'Equipe', 'MxDoc', 'CtaVc', 'HeatingConfig', 'GestSemaine'];
+  function _resetPagesForSession() {
+    const P = MX.Pages || {};
+    _SESSION_PAGES.forEach(k => {
+      try { if (P[k] && typeof P[k]._destroy === 'function') P[k]._destroy(); }
+      catch (e) { console.warn('[Écouteurs] fermeture des écouteurs de la page ' + k + ' :', e); }
+    });
+    const cp = MX.state.currentPage;
+    if (cp) {
+      try { renderPage(cp); }
+      catch (e) { console.warn('[Écouteurs] réaffichage de la page ' + cp + ' :', e); }
+    }
+  }
+
   function setupListeners() {
-    const { DB, state, Pages } = MX;
+    _stopAppListeners();
+    _listenersStarted = true;
+    const { state, Pages } = MX;
+    const DB = _trackedDB(MX.DB);
 
     DB.listenWeek(data => {
       state.weekLabel = data.label || "";
@@ -2068,12 +2209,14 @@
       // products+messages / badges / shift_templates) et n'utilisent jamais
       // le résultat l'une de l'autre — lancées en parallèle plutôt qu'en
       // chaîne (perf V1), sans changement de leur logique interne.
-      await Promise.all([
-        MX.DB.initDefaults(),
-        MX.DB.initDefaultBadges(),
-        MX.DB.initShiftTemplateDefaults(),
-      ]);
+      // LOT 0 : chacune est tolérante (_runInit) — un refus n'empêche plus
+      // setupListeners() ni le reste du démarrage.
+      await Promise.all(_INITS.map(_runInit));
       setupListeners();
+      // Clé de la session sous laquelle les écouteurs viennent d'être ouverts :
+      // seul un changement d'identité ou de droits les relancera.
+      _listenersKey = (await _sessionKey()).key;
+      _watchSession();
       const _elapsed = performance.now() - _splashStart;
       await new Promise(r => setTimeout(r, Math.max(0, 2400 - _elapsed)));
     } catch (e) {

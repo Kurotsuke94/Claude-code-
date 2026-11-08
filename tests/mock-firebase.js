@@ -309,7 +309,13 @@
     var provider = u.__provider || (u.isAnonymous ? 'anonymous' : 'password');
     var claims   = u.__claims || {};
     u.getIdTokenResult = function () {
-      return Promise.resolve({ claims: Object.assign({ firebase: { sign_in_provider: provider } }, claims) });
+      return Promise.resolve({ claims: Object.assign({ firebase: { sign_in_provider: provider } }, u.__claims || claims) });
+    };
+    // Renouvellement du jeton (LOT 0) : mêmes claims, mais onIdTokenChanged est
+    // notifié — comme le vrai SDK lors d'un rafraîchissement.
+    u.getIdToken = function (force) {
+      if (force && typeof window.__mockFireToken === 'function') setTimeout(window.__mockFireToken, 0);
+      return Promise.resolve('jeton-mock');
     };
     return u;
   }
@@ -432,7 +438,14 @@
 
   var _authUser = _attachTokenResult(_loadAuthUser());
   var _authCbs = [];
-  function fireAuth() { _authCbs.forEach(function (cb) { cb(_authUser); }); }
+  // onIdTokenChanged (LOT 0) : notifié à chaque connexion/déconnexion (comme
+  // onAuthStateChanged) ET à chaque nouveau jeton du MÊME utilisateur
+  // (renouvellement, ou nouveaux claims posés par le serveur — simulés par
+  // window.__mockAuth._setTokenClaims(claims)).
+  var _tokenCbs = [];
+  function fireToken() { _tokenCbs.forEach(function (cb) { cb(_authUser); }); }
+  window.__mockFireToken = fireToken;
+  function fireAuth() { _authCbs.forEach(function (cb) { cb(_authUser); }); fireToken(); }
   var authMock = {
     get currentUser() { return _authUser; },
     setPersistence: function (mode) {
@@ -440,6 +453,15 @@
       return Promise.resolve();
     },
     onAuthStateChanged: function (cb) { _authCbs.push(cb); setTimeout(function () { cb(_authUser); }, 0); return function () {}; },
+    onIdTokenChanged: function (cb) { _tokenCbs.push(cb); setTimeout(function () { cb(_authUser); }, 0); return function () { var i = _tokenCbs.indexOf(cb); if (i >= 0) _tokenCbs.splice(i, 1); }; },
+    // Simule un NOUVEAU jeton du même utilisateur (même UID) avec d'autres claims
+    // (ex. rôle modifié par le serveur) : onIdTokenChanged seul est notifié.
+    _setTokenClaims: function (claims) {
+      if (!_authUser) return;
+      _authUser.__claims = Object.assign({}, _authUser.__claims || {}, claims || {});
+      _attachTokenResult(_authUser); _saveAuthUser();
+      setTimeout(fireToken, 0);
+    },
     signInAnonymously: function () {
       _authUser = _attachTokenResult({ uid: 'anon-' + Math.random().toString(36).slice(2), isAnonymous: true, email: null, __provider: 'anonymous' });
       _saveAuthUser();
