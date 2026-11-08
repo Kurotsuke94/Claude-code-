@@ -4,3 +4,8 @@ node_modules
 .claude/
 *-debug.log
 firestore-export/
+# Secrets locaux de l'émulateur Functions (ex. PIN_PEPPER de test) — jamais suivis
+functions/.secret.local
+*.secret.local
+# Paramètres locaux de l'émulateur Functions (tests) — jamais suivis
+functions/.env.local

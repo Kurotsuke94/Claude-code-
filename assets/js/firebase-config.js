@@ -10,6 +10,59 @@ const FIREBASE_CONFIG = {
 
 firebase.initializeApp(FIREBASE_CONFIG);
 
+// ── APP CHECK (Lot A.1) — activé IMMÉDIATEMENT après initializeApp ──
+// Les fonctions serveur PIN (verifyPin, setOwnPin, resetUserPin, initUserPin,
+// setUserRole, endSession) EXIGENT un jeton App Check : sans lui, aucune
+// connexion PIN n'est possible. Voir APP_CHECK.md.
+//  • Production (tout domaine autre que localhost/127.0.0.1) : fournisseur
+//    reCAPTCHA Enterprise avec la clé PUBLIQUE du site ci-dessous (ce n'est
+//    pas un secret : elle est conçue pour figurer dans le code client).
+//    Aucun jeton de débogage n'y est JAMAIS accepté (supprimé s'il existe).
+//  • Développement local (localhost/127.0.0.1 uniquement) : jeton de
+//    débogage App Check — valeur enregistrée dans la console Firebase et
+//    copiée dans localStorage « mx_appcheck_debug_token » ; à défaut, le SDK
+//    en génère un et l'affiche dans la console (à enregistrer).
+// Clé publique du site reCAPTCHA Enterprise — À RENSEIGNER (APP_CHECK.md,
+// étape 2). Vide : App Check inactif en production → connexion PIN refusée.
+const MX_APPCHECK_SITE_KEY = '';
+const MX_APPCHECK = (function () {
+  const st = { mode: 'inactif', activated: false };
+  try {
+    const host = (typeof location !== 'undefined') ? location.hostname : '';
+    const local = host === 'localhost' || host === '127.0.0.1';
+    const g = (typeof self !== 'undefined') ? self : window;
+    if (!local && g.FIREBASE_APPCHECK_DEBUG_TOKEN !== undefined) {
+      // Jamais de jeton de débogage hors développement local.
+      try { delete g.FIREBASE_APPCHECK_DEBUG_TOKEN; } catch (e) { g.FIREBASE_APPCHECK_DEBUG_TOKEN = undefined; }
+      console.warn('[AppCheck] Jeton de débogage ignoré hors développement local.');
+    }
+    if (typeof firebase.appCheck !== 'function') { st.mode = 'sdk-absent'; return st; }
+    if (local) {
+      let dbg = null;
+      try { dbg = localStorage.getItem('mx_appcheck_debug_token'); } catch (e) {}
+      g.FIREBASE_APPCHECK_DEBUG_TOKEN = dbg || true;
+      // En mode débogage, le SDK n'utilise pas le fournisseur : fournisseur
+      // neutre (aucun script reCAPTCHA chargé en local).
+      firebase.appCheck().activate(new firebase.appCheck.CustomProvider({
+        getToken: function () { return Promise.reject(new Error('Fournisseur inactif en développement local (jeton de débogage).')); }
+      }), true);
+      st.mode = 'debogage-local';
+    } else if (MX_APPCHECK_SITE_KEY) {
+      firebase.appCheck().activate(new firebase.appCheck.ReCaptchaEnterpriseProvider(MX_APPCHECK_SITE_KEY), true);
+      st.mode = 'recaptcha-enterprise';
+    } else {
+      console.error('[AppCheck] Clé du site reCAPTCHA Enterprise non configurée (MX_APPCHECK_SITE_KEY) — App Check inactif : la connexion PIN sera refusée par le serveur. Voir APP_CHECK.md.');
+      st.mode = 'non-configure';
+      return st;
+    }
+    st.activated = true;
+  } catch (e) {
+    console.error("[AppCheck] Échec de l'initialisation :", e);
+    st.mode = 'erreur';
+  }
+  return st;
+})();
+
 const db   = firebase.firestore();
 const auth = firebase.auth();
 
@@ -40,17 +93,19 @@ if (MX_LOCAL_DEV) {
   }
 }
 
-// Persistance SESSION (et non LOCAL, le défaut) : Maintix tourne sur des
-// postes potentiellement partagés (tablette/PC commun aux techniciens).
-// Une session Firebase Admin survit ainsi à un F5 (même onglet/navigateur)
-// mais est supprimée à la fermeture complète du navigateur — l'admin doit
-// se reconnecter à la prochaine ouverture. S'applique à toute l'instance
-// auth, y compris la connexion anonyme ci-dessous (sans conséquence : elle
-// est automatiquement recréée au boot si absente, voir onAuthStateChanged
-// juste en dessous, et aucun code ne dépend d'un UID anonyme stable).
-auth.setPersistence(firebase.auth.Auth.Persistence.SESSION).catch(function(e) {
-  console.warn('[Auth] setPersistence(SESSION) a échoué :', e);
-});
+// Persistance — choisie AU MOMENT DE CHAQUE CONNEXION (voir auth.js), plus
+// jamais imposée globalement ici au démarrage :
+//   • session Administrateur (e-mail/mot de passe) : SESSION, posée par
+//     login() juste avant signInWithEmailAndPassword — survit à un F5 mais
+//     pas à la fermeture du navigateur (postes partagés), comme avant ;
+//   • session PIN vérifiée par le serveur (custom token, verifyPin) : LOCAL,
+//     posée par confirmPin() juste avant signInWithCustomToken — conservée
+//     après fermeture de l'application, exactement comme l'habitude actuelle
+//     où l'utilisateur PIN reste connecté (décision validée). « Changer
+//     d'utilisateur » termine réellement cette session (clearCurrentUser).
+// Un setPersistence(SESSION) global au démarrage déplacerait une session PIN
+// LOCAL restaurée vers le stockage de l'onglet : elle serait perdue à la
+// fermeture suivante — d'où sa suppression ici.
 
 // Connexion anonyme Firebase Auth — nécessaire car les techniciens et
 // responsables s'authentifient uniquement par PIN Firestore (jamais via
@@ -133,6 +188,7 @@ try {
 window.MX.VAPID_KEY = VAPID_KEY;
 window.MX.messaging = messaging;
 window.MX.Functions = cloudFunctions;
+window.MX.AppCheck = MX_APPCHECK; // état App Check (diagnostic, lecture seule)
 
 // Handler foreground (app ouverte) — délégué à MX.Notifs.push quand disponible
 if (messaging) {

@@ -78,7 +78,7 @@ async function check(label, fn) {
   // ── Contextes ──
   const admin = testEnv.authenticatedContext('admin-uid', {
     email: 'admin@maintix.local',
-    firebase: { sign_in_provider: 'password' },
+    firebase: { sign_in_provider: 'password' }, mxAdmin: true,
   });
   const responsable = testEnv.authenticatedContext('pinuser_resp1', {
     firebase: { sign_in_provider: 'custom' },

@@ -40,7 +40,11 @@ const fs = require('fs');
 const path = require('path');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
 
-const RULES_PATH = path.join(__dirname, '..', 'firestore.rules.draft-claims-migration');
+// Sécurisation PIN (réactivation) : les règles users / users_private /
+// pin_attempts du brouillon ont été intégrées à firestore.rules (fichier qui
+// sera réellement déployé) — ce test vérifie désormais CE fichier, et non
+// plus le brouillon firestore.rules.draft-claims-migration, jamais déployé.
+const RULES_PATH = path.join(__dirname, '..', 'firestore.rules');
 const FUNCTIONS_DIR = path.join(__dirname, '..', 'functions');
 
 let failures = 0;
@@ -61,7 +65,7 @@ async function check(label, fn) {
 
   const adminCtx = testEnv.authenticatedContext('admin-uid', {
     email: 'admin@maintix.local',
-    firebase: { sign_in_provider: 'password' },
+    firebase: { sign_in_provider: 'password' }, mxAdmin: true,
   });
   const responsable = testEnv.authenticatedContext('pinuser_resp1', {
     firebase: { sign_in_provider: 'custom' }, role: 'responsable', userId: 'resp1',
@@ -123,8 +127,13 @@ async function check(label, fn) {
     assertFails(unauth.firestore().collection('users_private').doc('tech1').get()));
 
   console.log('\n--- B. users_private : écriture correctement restreinte ---');
-  await check('B.1 Technicien PEUT mettre à jour SON PROPRE pin (self-service)', () =>
-    assertSucceeds(technicien.firestore().collection('users_private').doc('tech1').update({ pin: 'nouveauhash' })));
+  // LOT A (sécurisation PIN, décision validée) : users_private est désormais
+  // ENTIÈREMENT fermé aux navigateurs (lecture ET écriture) — les PIN passent
+  // par les fonctions serveur setOwnPin / resetUserPin / initUserPin. Les
+  // contrôles B/D qui attendaient une écriture client AUTORISÉE attendent donc
+  // désormais un REFUS (libellés marqués « LOT A »). Les refus existants restent.
+  await check('B.1 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Technicien PEUT mettre à jour SON PROPRE pin (self-service)', () =>
+    assertFails(technicien.firestore().collection('users_private').doc('tech1').update({ pin: 'nouveauhash' })));
   await check('B.2 Technicien NE PEUT PAS mettre à jour le pin d\'un AUTRE utilisateur', () =>
     assertFails(technicien.firestore().collection('users_private').doc('tech2').update({ pin: 'vole' })));
   await check('B.3 Technicien NE PEUT PAS glisser un autre champ dans son propre users_private', () =>
@@ -138,30 +147,30 @@ async function check(label, fn) {
   // utilisateur de la liste. La règle métier réelle (section A.2) est :
   // un Responsable PEUT réinitialiser le PIN d'un TECHNICIEN, mais JAMAIS
   // celui d'un AUTRE RESPONSABLE (ni celui de l'Admin).
-  await check('B.4 Responsable PEUT réinitialiser le pin d\'un TECHNICIEN (gestion d\'équipe, déjà exposée par admin.js:saveUsers)', () =>
-    assertSucceeds(responsable.firestore().collection('users_private').doc('tech1').update({ pin: 'resp-reinit-tech' })));
+  await check('B.4 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Responsable PEUT réinitialiser le pin d\'un TECHNICIEN (gestion d\'équipe, déjà exposée par admin.js:saveUsers)', () =>
+    assertFails(responsable.firestore().collection('users_private').doc('tech1').update({ pin: 'resp-reinit-tech' })));
   await check('B.4b Responsable NE PEUT PAS réinitialiser le pin d\'un AUTRE RESPONSABLE (ex. Kevin ne peut pas changer le PIN d\'Alban)', () =>
     assertFails(responsable.firestore().collection('users_private').doc('resp2').update({ pin: 'resp1-essaie-resp2' })));
   await check('B.4c Symétrique de B.4b : l\'AUTRE Responsable ne peut pas non plus réinitialiser le premier (Alban ne peut pas changer le PIN de Kevin)', () =>
     assertFails(responsable2.firestore().collection('users_private').doc('resp1').update({ pin: 'resp2-essaie-resp1' })));
-  await check('B.4d Ce même second Responsable PEUT réinitialiser le pin d\'un technicien (non-régression, la restriction ne vise QUE les autres Responsables)', () =>
-    assertSucceeds(responsable2.firestore().collection('users_private').doc('tech2').update({ pin: 'resp2-reinit-tech2' })));
-  await check('B.4e Responsable PEUT mettre à jour SON PROPRE pin (self-service, symétrique au technicien — B.1)', () =>
-    assertSucceeds(responsable.firestore().collection('users_private').doc('resp1').update({ pin: 'resp1-change-soi-meme' })));
+  await check('B.4d [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Ce même second Responsable PEUT réinitialiser le pin d\'un technicien (non-régression, la restriction ne vise QUE les autres Responsables)', () =>
+    assertFails(responsable2.firestore().collection('users_private').doc('tech2').update({ pin: 'resp2-reinit-tech2' })));
+  await check('B.4e [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Responsable PEUT mettre à jour SON PROPRE pin (self-service, symétrique au technicien — B.1)', () =>
+    assertFails(responsable.firestore().collection('users_private').doc('resp1').update({ pin: 'resp1-change-soi-meme' })));
   await check('B.4f Responsable NE PEUT PAS glisser un autre champ en réinitialisant le pin d\'un technicien (mêmes garanties que le self-service)', () =>
     assertFails(responsable.firestore().collection('users_private').doc('tech2').update({ pin: 'x', role: 'responsable' })));
-  await check('B.5 Admin PEUT réinitialiser le pin de n\'importe quel technicien', () =>
-    assertSucceeds(adminCtx.firestore().collection('users_private').doc('tech1').update({ pin: 'admin-reset' })));
-  await check('B.5b Admin PEUT AUSSI réinitialiser le pin d\'un Responsable (seul rôle à le pouvoir)', () =>
-    assertSucceeds(adminCtx.firestore().collection('users_private').doc('resp2').update({ pin: 'admin-reset-resp' })));
+  await check('B.5 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Admin PEUT réinitialiser le pin de n\'importe quel technicien', () =>
+    assertFails(adminCtx.firestore().collection('users_private').doc('tech1').update({ pin: 'admin-reset' })));
+  await check('B.5b [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Admin PEUT AUSSI réinitialiser le pin d\'un Responsable (seul rôle à le pouvoir)', () =>
+    assertFails(adminCtx.firestore().collection('users_private').doc('resp2').update({ pin: 'admin-reset-resp' })));
   await check('B.6 Utilisateur non authentifié NE PEUT RIEN écrire dans users_private', () =>
     assertFails(unauth.firestore().collection('users_private').doc('tech1').update({ pin: 'intrus' })));
 
   console.log('\n--- D. users_private : création self-service quand le document est ABSENT ---');
-  await check('D.1 Technicien PEUT créer SON PROPRE users_private (document absent, 1ère connexion/PIN pas encore migré)', () =>
-    assertSucceeds(technicien3.firestore().collection('users_private').doc('tech3').set({ pin: 'premierhash' })));
-  await check('D.2 Une fois créé, le même technicien PEUT le mettre à jour normalement (non-régression avec B.1)', () =>
-    assertSucceeds(technicien3.firestore().collection('users_private').doc('tech3').update({ pin: 'secondhash' })));
+  await check('D.1 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Technicien PEUT créer SON PROPRE users_private (document absent, 1ère connexion/PIN pas encore migré)', () =>
+    assertFails(technicien3.firestore().collection('users_private').doc('tech3').set({ pin: 'premierhash' })));
+  await check('D.2 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Une fois créé, le même technicien PEUT le mettre à jour normalement (non-régression avec B.1)', () =>
+    assertFails(technicien3.firestore().collection('users_private').doc('tech3').update({ pin: 'secondhash' })));
 
   // Un nouveau compte "tech4" (document absent) pour tester les refus sans
   // retoucher tech3 (déjà créé ci-dessus par D.1/D.2).
@@ -186,8 +195,8 @@ async function check(label, fn) {
     assertFails(unauth.firestore().collection('users_private').doc('tech4').set({ pin: 'intrus-creation' })));
   await check('D.7 Un jeton forgé (sign_in_provider incohérent avec le claim userId) NE PEUT PAS créer users_private (document absent)', () =>
     assertFails(forgedAnonyme.firestore().collection('users_private').doc('tech3').set({ pin: 'forge-creation' })));
-  await check('D.8 Admin PEUT créer users_private pour N\'IMPORTE QUEL utilisateur (document absent) — non-régression', () =>
-    assertSucceeds(adminCtx.firestore().collection('users_private').doc('tech4').set({ pin: 'admin-cree' })));
+  await check('D.8 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Admin PEUT créer users_private pour N\'IMPORTE QUEL utilisateur (document absent) — non-régression', () =>
+    assertFails(adminCtx.firestore().collection('users_private').doc('tech4').set({ pin: 'admin-cree' })));
 
   // D.9/D.10 : même règle métier Responsable qu'en section B (update),
   // mais côté CRÉATION (document encore absent) — branche de code
@@ -197,8 +206,8 @@ async function check(label, fn) {
     await ctx.firestore().collection('users').doc('tech6').set({ name: 'Tech Six', role: 'technicien' });
     await ctx.firestore().collection('users').doc('resp3').set({ name: 'Resp Trois', role: 'responsable' });
   });
-  await check('D.9 Responsable PEUT créer le users_private d\'un TECHNICIEN dont le document est absent', () =>
-    assertSucceeds(responsable.firestore().collection('users_private').doc('tech6').set({ pin: 'resp-cree-tech6' })));
+  await check('D.9 [LOT A : écriture navigateur désormais REFUSÉE — PIN via fonctions serveur] Responsable PEUT créer le users_private d\'un TECHNICIEN dont le document est absent', () =>
+    assertFails(responsable.firestore().collection('users_private').doc('tech6').set({ pin: 'resp-cree-tech6' })));
   await check('D.10 Responsable NE PEUT PAS créer le users_private d\'un AUTRE RESPONSABLE dont le document est absent', () =>
     assertFails(responsable.firestore().collection('users_private').doc('resp3').set({ pin: 'resp1-essaie-resp3' })));
 
@@ -211,6 +220,8 @@ async function check(label, fn) {
   process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8090';
   process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
   process.env.GCLOUD_PROJECT = 'maintix-rules-test';
+  // LOT A : verifyPin exige la clé secrète PIN_PEPPER (Secret Manager en production) — valeur de TEST uniquement.
+  process.env.PIN_PEPPER = process.env.PIN_PEPPER || 'test-pepper-maintix-emulateur-0123456789abcdef';
 
   const adminSdk = require(path.join(FUNCTIONS_DIR, 'node_modules', 'firebase-admin'));
   // functions/index.js appelle admin.initializeApp() lui-même en haut du
@@ -225,7 +236,8 @@ async function check(label, fn) {
     await fdb.collection('pin_attempts').doc(userId).delete().catch(() => {});
   }
   function call(userId, pin, callerUid) {
-    return fns.verifyPin.run({ data: { userId, pin }, auth: callerUid ? { uid: callerUid } : null });
+    // app : jeton App Check vérifié par Firebase (Lot A.1 — obligatoire).
+    return fns.verifyPin.run({ data: { userId, pin }, auth: callerUid ? { uid: callerUid } : null, app: { appId: '1:98524288307:web:681d2df0c7ac216caf9a46' } });
   }
   async function callExpectError(userId, pin, callerUid) {
     try { await call(userId, pin, callerUid); return null; }

@@ -25,21 +25,81 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ────────────────────────────────────────────────────────────────────────
-    // HELPER : Administrateur Firebase Auth
-    // Exclut explicitement le provider "anonymous" : depuis l'ajout de la
-    // connexion anonyme (bootstrap client pour les techniciens/responsables
-    // PIN, voir firebase-config.js), request.auth != null seul ne suffit
-    // plus à identifier un Administrateur — il faut vérifier qu'il s'agit
-    // d'une vraie session e-mail/mot de passe.
+    // HELPER : Administrateur EXPLICITEMENT AUTORISÉ (correctif B1)
+    // Deux conditions cumulatives :
+    //   • session e-mail / mot de passe (sign_in_provider == 'password') —
+    //     jamais anonyme, jamais PIN (custom token), jamais autre fournisseur ;
+    //   • claim mxAdmin == true, posé UNIQUEMENT par l'Admin SDK
+    //     (scripts/set-admin-claim.js, exécuté par le propriétaire du projet).
+    //     Aucun navigateur ne peut l'écrire ; verifyPin ne l'émet jamais.
+    // Un compte e-mail ordinaire — même à l'adresse vérifiée — n'a AUCUN droit
+    // Administrateur. Même politique côté serveur : functions/pin-auth.js
+    // (_isTrustedAdmin) et côté interface : assets/js/auth.js.
     // ────────────────────────────────────────────────────────────────────────
     function isAdmin() {
       return request.auth != null
-          && request.auth.token.firebase.sign_in_provider != 'anonymous';
+          && request.auth.token.firebase.sign_in_provider == 'password'
+          && request.auth.token.get('mxAdmin', false) == true;
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    // HELPER : Super-admin — UN seul compte Firebase Auth, en dur ici (pas de
-    // custom claims/Cloud Functions dans ce projet). Restreint l'écriture des
+    // SÉCURISATION PIN — rôles vérifiés par le SERVEUR (functions/index.js:
+    // verifyPin). Le PIN est vérifié côté serveur (Admin SDK, users_private),
+    // qui émet un custom token portant les claims { role, userId } :
+    // sign_in_provider == 'custom', claims NON modifiables par le client.
+    // ⚠ isAdmin() ci-dessus DOIT exclure 'custom' : sinon toute session PIN
+    // (technicien compris) passerait pour Administrateur partout.
+    // ────────────────────────────────────────────────────────────────────────
+    // LOT A — session PIN VALIDE : ouverte depuis moins de 30 jours
+    // (auth_time, posé par Firebase, non modifiable) et NON révoquée :
+    //   • sessionsValidAfter (setUserRole : toutes les sessions de l'utilisateur) ;
+    //   • devicesValidAfter.<uid> (endSession : cet appareil seulement).
+    // Valeurs écrites uniquement par les fonctions serveur (users_private est
+    // fermé aux navigateurs) ; get() des règles n'est pas soumis à ce blocage.
+    function pinSessionValid() {
+      let p = /databases/$(database)/documents/users_private/$(request.auth.token.userId);
+      return request.auth != null
+          && request.auth.token.firebase.sign_in_provider == 'custom'
+          && ('userId' in request.auth.token)
+          && ('auth_time' in request.auth.token)
+          && request.time.toMillis() - request.auth.token.auth_time * 1000 < 30 * 24 * 3600 * 1000
+          // Fiche privée OBLIGATOIRE (créée par verifyPin à chaque connexion) :
+          // sans elle, aucune révocation vérifiable → session refusée.
+          && exists(p)
+          // Appareil ENREGISTRÉ par verifyPin (uid de session = clé de devices).
+          && request.auth.uid in get(p).data.get('devices', {})
+          && request.auth.token.auth_time >= get(p).data.get('sessionsValidAfter', 0)
+          && request.auth.token.auth_time >= get(p).data.get(['devicesValidAfter', request.auth.uid], 0);
+    }
+    function isPinRole(r) {
+      return request.auth != null
+          && request.auth.token.firebase.sign_in_provider == 'custom'
+          && ('role' in request.auth.token)
+          && request.auth.token.role == r
+          && pinSessionValid();
+    }
+    function isResponsableOrAdmin() {
+      return isAdmin() || isPinRole('responsable');
+    }
+    // Rôle RÉEL actuel de la fiche users/{userId} (relu à chaque requête) :
+    // un claim est figé jusqu'à la reconnexion ; cette relecture rend une
+    // rétrogradation immédiate pour les écritures qui l'utilisent.
+    function _isResponsable(userId) {
+      let p = /databases/$(database)/documents/users/$(userId);
+      return exists(p)
+          && (get(p).data.get('rank', '') == 'responsable' || get(p).data.get('role', '') == 'responsable');
+    }
+    function isLiveResponsableOrAdmin() {
+      return isAdmin()
+          || (isPinRole('responsable')
+              && ('userId' in request.auth.token)
+              && _isResponsable(request.auth.token.userId));
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // HELPER : Super-admin — Administrateur AUTORISÉ (isAdmin : claim mxAdmin)
+    // ET compte du propriétaire (adresse en dur). L'adresse seule ne donne
+    // aucun droit (correctif B1). Restreint l'écriture des
     // documents explicitement réservés au Super Admin : config/adminSession
     // (révocation forcée des sessions admin) et config/navigation_visibility
     // (visibilité des menus par profil). N'utiliser ce helper QUE pour ces
@@ -87,9 +147,12 @@ service cloud.firestore {
     // modules) a sa propre règle Super-Admin-only plus bas — sans cette
     // exclusion, N'IMPORTE QUEL admin Firebase pourrait la modifier via ce
     // bloc générique, contournant silencieusement la restriction.
+    // docId != 'adminSession' : même raison (révocation forcée des sessions
+    // admin, règle Super-Admin-only plus bas). Lecture inchangée : la règle
+    // dédiée l'autorise déjà à tous (vérification périodique par auth.js).
     match /config/{docId} {
       allow read: if true;
-      allow create, update: if isAdmin() && docId != 'navigation_visibility';
+      allow create, update: if isAdmin() && docId != 'navigation_visibility' && docId != 'adminSession';
       // delete : interdit — aucune suppression de config
 
       // Sous-collection : config/maintenance/deploy_log
@@ -130,8 +193,10 @@ service cloud.firestore {
     // révocation forcée des sessions Firebase Admin résiduelles sur un
     // poste partagé — voir auth.js). Lecture libre (tout admin doit pouvoir
     // vérifier sa propre version périodiquement) ; écriture réservée au
-    // SEUL super-admin — plus restrictif que /config/{docId} (isAdmin()),
-    // donc prend le pas dessus pour ce document précis.
+    // SEUL super-admin. Les règles s'additionnent (OU logique) : le bloc
+    // /config/{docId} ci-dessus exclut donc explicitement ce docId de son
+    // « allow create, update » — sinon tout Administrateur pourrait l'écrire.
+    // Vérifié par tests/firestore_rules_admin_claims_test.js (émulateur).
     match /config/adminSession {
       allow read: if true;
       allow create, update: if isSuperAdmin();
@@ -160,10 +225,41 @@ service cloud.firestore {
     // Mise à jour : libre (mise à jour profil, planningOrder, avatarUrl, PIN)
     // Suppression : Admin uniquement (panneau admin)
     match /users/{userId} {
+      // Lecture publique conservée (sélecteur de profil avant connexion) —
+      // le PIN n'y figure plus (users_private) après la migration.
       allow read: if true;
       allow create: if isAdmin();
-      allow update: if true;
+      // Plus jamais de champ « pin » dans users. Rôles (role/rank/roleId) :
+      // modifiables UNIQUEMENT par la fonction serveur setUserRole
+      // (Administrateur), qui révoque aussi les sessions — aucun navigateur,
+      // Administrateur compris, ne peut les écrire directement.
+      // Responsable/Admin : autres champs des fiches de l'équipe. Utilisateur
+      // PIN (session valide) : SA fiche uniquement. Session anonyme : refusée.
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId'])
+        && (
+          isResponsableOrAdmin()
+          || (
+            pinSessionValid()
+            && request.auth.token.userId == userId
+          )
+        );
       allow delete: if isAdmin();
+    }
+
+    // ── users_private : PIN (format v2 scrypt + sel + clé secrète), dates de
+    // révocation et appareils — AUCUN accès navigateur (lecture ET écriture).
+    // Tout passe par les fonctions serveur verifyPin / setOwnPin /
+    // resetUserPin / initUserPin / setUserRole / endSession (Admin SDK).
+    match /users_private/{userId} {
+      allow read, write: if false;
+    }
+
+    // ── Compteurs anti-force brute de verifyPin : serveur uniquement ──
+    match /pin_attempts/{docId} {
+      allow read, write: if false;
+    }
+    match /pin_attempts_by_caller/{docId} {
+      allow read, write: if false;
     }
 
     // ── ROLES ────────────────────────────────────────────────────────────────

@@ -45,7 +45,11 @@ const SEED_USERS = `
       { id: 'dorian', name: 'Dorian', role: 'technicien',  rank: 'utilisateur', pin: '3333' },
       { id: 'bryan',  name: 'Bryan',  role: 'technicien',  rank: 'utilisateur', pin: '4444' },
     ];
-    for (var i = 0; i < P.length; i++) await db.collection('users').doc(P[i].id).set({ name: P[i].name, role: P[i].role, rank: P[i].rank, pin: P[i].pin, color: null });
+    // Sécurisation PIN : le PIN vit dans users_private (lu par verifyPin), plus jamais dans users.
+    for (var i = 0; i < P.length; i++) {
+      await db.collection('users').doc(P[i].id).set({ name: P[i].name, role: P[i].role, rank: P[i].rank, color: null });
+      await db.collection('users_private').doc(P[i].id).set({ pin: P[i].pin });
+    }
   };`;
 
 async function bootPage(page) {

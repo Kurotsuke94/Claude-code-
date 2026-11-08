@@ -388,10 +388,10 @@
           </div>
           <div>
             <div class="aplbl">Code PIN</div>
-            <input class="fi fi-sm" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="10"
-              placeholder="${/^[0-9a-f]{64}$/.test(u.pin||'') ? 'PIN configuré — saisir pour modifier' : 'ex: 1234'}"
-              value="${/^[0-9a-f]{64}$/.test(u.pin||'') ? '' : esc(u.pin||'')}"
-              oninput="MX.Pages.Admin.updUser('${esc(u.id)}','pin',this.value)"
+            <input class="fi fi-sm" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8"
+              placeholder="Nouveau PIN — laisser vide pour ne pas changer"
+              value="${esc(u._newPin||'')}"
+              oninput="MX.Pages.Admin.updUser('${esc(u.id)}','_newPin',this.value)"
               style="font-family:var(--ffm);letter-spacing:4px">
           </div>
           <div>
@@ -1283,17 +1283,52 @@
     ]);
   }
   async function saveUsers() {
+    const roleRefused = [], pinErrors = [];
     try {
       for (const u of (MX.state.users || [])) {
-        let pin = u.pin || '';
-        // Hash if it's a new plain-text PIN (not already a SHA-256 hex)
-        if (pin && !/^[0-9a-f]{64}$/.test(pin)) {
-          pin = await MX.hashPin(pin);
+        // LOT A : le rôle (role/roleId) n'est plus écrit par le navigateur —
+        // seule la fonction serveur setUserRole (Administrateur) peut le
+        // modifier, en révoquant les sessions de l'utilisateur concerné.
+        await MX.DB.updateUser(u.id, { name: u.name||"", color: u.color||"" });
+        const fresh = MX.DB.getUserSnapshot ? await MX.DB.getUserSnapshot(u.id) : null;
+        const freshRole = fresh ? ((fresh.rank === 'responsable' || fresh.role === 'responsable') ? 'responsable' : 'technicien') : null;
+        const wantRole = u.role === 'responsable' ? 'responsable' : 'technicien';
+        if (fresh && (freshRole !== wantRole || (fresh.roleId || '') !== (u.roleId || ''))) {
+          if (MX.Auth.isAdmin()) {
+            await MX.DB.setUserRole(u.id, wantRole, u.roleId || null);
+          } else {
+            roleRefused.push(u.name || u.id);
+            u.role = freshRole; u.roleId = fresh.roleId || '';
+          }
         }
-        await MX.DB.updateUser(u.id, { name: u.name||"", role: u.role||"technicien", pin, color: u.color||"" });
+        // Le hash du PIN vit désormais dans users_private/{id} (non lisible
+        // par le client, voir firestore.rules.draft-claims-migration) — plus
+        // jamais dans le document users/{id} ci-dessus. u.pin ne reflète
+        // donc plus un hash existant relu depuis Firestore (ce document ne
+        // le contient plus) : il ne porte quelque chose que si l'admin a
+        // SAISI un nouveau PIN dans le champ de cette ligne (voir
+        // updUser('pin', v) et le placeholder "PIN configuré — saisir pour
+        // modifier" plus bas, qui laisse volontairement value="" tant que
+        // rien n'est tapé). Un champ vide signifie donc toujours "ne pas
+        // changer" — écrire quoi que ce soit dans ce cas écraserait le PIN
+        // existant par du vide, pour TOUS les utilisateurs à chaque
+        // enregistrement.
+        // LOT A : nouveau PIN SAISI uniquement (champ _newPin, jamais relu
+        // depuis Firestore) — transmis au serveur qui le hache (scrypt).
+        if (u._newPin) {
+          if (!/^[0-9]{4,8}$/.test(u._newPin)) { pinErrors.push(u.name || u.id); continue; }
+          await MX.DB.updateUserPin(u.id, u._newPin);
+          delete u._newPin;
+        }
       }
-      MX.toast("Profils enregistrés ✓");
-    } catch (e) { MX.toast("Erreur", true); }
+      if (roleRefused.length) MX.toast("Rôle non modifié (réservé à l'Administrateur) : " + roleRefused.join(', '), true);
+      else if (pinErrors.length) MX.toast('PIN invalide (4 à 8 chiffres) : ' + pinErrors.join(', '), true);
+      else MX.toast("Profils enregistrés ✓");
+      render();
+    } catch (e) {
+      const code = (e && e.code) || '';
+      MX.toast(/permission-denied/.test(code) ? "Action refusée par le serveur (droits insuffisants)" : "Erreur", true);
+    }
   }
 
   function togAlert(sl) {

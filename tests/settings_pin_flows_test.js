@@ -210,7 +210,7 @@ function clickModalButton(page, labelSubstr) {
     await adminLogin(page, 'admin@maintix.local');
     await page.evaluate(() => {
       MX.state.users = [
-        { id: 'dorian', name: 'Dorian', role: 'technicien', color: null, pin: '4444' }, // admin saisit un nouveau PIN
+        { id: 'dorian', name: 'Dorian', role: 'technicien', color: null, _newPin: '4444' }, // admin saisit un nouveau PIN (LOT A : champ _newPin, envoyé au serveur resetUserPin)
       ];
     });
     await page.evaluate(async () => { await MX.Pages.Admin.saveUsers(); });

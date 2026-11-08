@@ -57,11 +57,11 @@ async function check(label, fn) {
 
   const superAdmin = testEnv.authenticatedContext('super-uid', {
     email: 'keyzeur94460@hotmail.fr',
-    firebase: { sign_in_provider: 'password' },
+    firebase: { sign_in_provider: 'password' }, mxAdmin: true,
   });
   const otherAdmin = testEnv.authenticatedContext('other-uid', {
     email: 'autre-admin@maintix.local',
-    firebase: { sign_in_provider: 'password' },
+    firebase: { sign_in_provider: 'password' }, mxAdmin: true,
   });
   // Représente indifféremment Responsable OU Technicien (voir note en tête
   // de fichier) — session Firebase Auth anonyme, comme tout utilisateur PIN.

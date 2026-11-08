@@ -319,6 +319,9 @@
     }, 60);
   }
 
+  // LOT A : le PIN actuel est vérifié ET le nouveau enregistré par UN SEUL
+  // appel serveur (setOwnPin, via MX.DB.changeOwnPin) — le navigateur ne
+  // hache ni n'écrit plus jamais un PIN (users_private fermé aux clients).
   async function _confirmChangePin() {
     const cu = MX.state.currentUser;
     if (!cu) return;
@@ -328,28 +331,21 @@
     const errEl   = document.getElementById('stt-pin-err');
     const showErr = msg => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
 
-    const stored = cu.pin || '';
-    const isHashed = stored.length === 64;
-    const curHash = await MX.hashPin(curVal);
-    const valid   = isHashed ? (curHash === stored) : (curVal === stored);
-    if (!valid) { showErr('PIN actuel incorrect'); return; }
-    if (newVal.length < 4) { showErr('Le nouveau PIN doit avoir au moins 4 chiffres'); return; }
+    if (!/^[0-9]{4,8}$/.test(newVal)) { showErr('Le nouveau PIN doit comporter 4 à 8 chiffres'); return; }
     if (newVal !== confVal) { showErr('Les deux nouveaux PIN ne correspondent pas'); return; }
-
-    const newHash = await MX.hashPin(newVal);
     try {
       MX.syncStart && MX.syncStart();
-      await MX.DB.updateUser(cu.id, { pin: newHash });
-      const u = (MX.state.users || []).find(u => u.id === cu.id);
-      if (u) u.pin = newHash;
-      cu.pin = newHash;
-      localStorage.setItem('mx_user', JSON.stringify(cu));
+      await MX.DB.changeOwnPin(curVal, newVal);
       MX.syncEnd && MX.syncEnd();
       MX.closeModal();
       MX.toast('PIN modifié avec succès');
-    } catch(err) {
+    } catch (ex) {
       MX.syncFail && MX.syncFail();
-      showErr('Erreur lors de la mise à jour');
+      const code = (ex && ex.code) || '';
+      if (/resource-exhausted/.test(code)) showErr((ex && ex.message) || 'Trop de tentatives — réessayez plus tard.');
+      else if (/unauthenticated/.test(code)) showErr('Session expirée — reconnectez-vous avec votre PIN.');
+      else if (/unavailable|deadline-exceeded|internal|failed-precondition/.test(code)) showErr('Connexion impossible. Vérifiez votre réseau et réessayez.');
+      else showErr('PIN actuel incorrect');
     }
   }
 
@@ -384,19 +380,19 @@
     const errEl  = document.getElementById('stt-rpin-err');
     const showErr = msg => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
     if (!uid) { showErr('Sélectionnez un utilisateur'); return; }
-    if (newVal.length < 4) { showErr('Le PIN doit avoir au moins 4 chiffres'); return; }
-    const newHash = await MX.hashPin(newVal);
+    if (!/^[0-9]{4,8}$/.test(newVal)) { showErr('Le PIN doit comporter 4 à 8 chiffres'); return; }
     try {
       MX.syncStart && MX.syncStart();
-      await MX.DB.updateUser(uid, { pin: newHash });
-      const u = (MX.state.users || []).find(u => u.id === uid);
-      if (u) u.pin = newHash;
+      await MX.DB.updateUserPin(uid, newVal); // LOT A : haché et enregistré par le serveur (resetUserPin)
       MX.syncEnd && MX.syncEnd();
       MX.closeModal();
       MX.toast('PIN réinitialisé');
-    } catch(err) {
+    } catch (ex) {
       MX.syncFail && MX.syncFail();
-      showErr('Erreur lors de la mise à jour');
+      const code = (ex && ex.code) || '';
+      if (/permission-denied/.test(code)) showErr((ex && ex.message) || 'Action non autorisée.');
+      else if (/unauthenticated/.test(code)) showErr('Session expirée — reconnectez-vous avec votre PIN.');
+      else showErr('Erreur lors de la mise à jour');
     }
   }
 

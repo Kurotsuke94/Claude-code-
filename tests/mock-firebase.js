@@ -351,7 +351,9 @@
     return _sha256HexMock(pin).then(function (enteredHash) {
       var storedPin = privateDoc ? String(privateDoc.pin || '') : '';
       var match;
-      if (/^[0-9a-f]{64}$/.test(storedPin)) match = !!userDoc && enteredHash === storedPin;
+      // LOT A : format v2 simulé (« v2-mock$<sha> ») prioritaire, puis ancien format.
+      if (privateDoc && typeof privateDoc.pinHash === 'string' && privateDoc.pinHash.indexOf('v2-mock$') === 0) match = !!userDoc && privateDoc.pinHash === 'v2-mock$' + enteredHash;
+      else if (/^[0-9a-f]{64}$/.test(storedPin)) match = !!userDoc && enteredHash === storedPin;
       else match = !!userDoc && pin === storedPin;
       if (!match) {
         var err = new Error('PIN incorrect.');
@@ -364,12 +366,65 @@
       return { data: { token: 'mock-custom-token:' + JSON.stringify(claims) } };
     });
   }
+  // ── LOT A : fonctions PIN/rôles simulées (flux client uniquement) ──
+  // Reproduisent les DROITS et les données écrites par functions/pin-auth.js
+  // (empreinte simulée « v2-mock$<sha> » + empreinte historique conservée en
+  // transition), pour exercer les écrans Réglages/Administration. La preuve de
+  // sécurité réelle est faite sur émulateur (tests/pin_v2_functions_test.js).
+  function _mockErr(code, msg) { var e = new Error(msg); e.code = 'functions/' + code; return e; }
+  function _mockCaller() {
+    var u = _authUser;
+    if (!u) return { kind: 'none' };
+    if (u.__provider === 'anonymous') return { kind: 'anonymous' };
+    if (u.__provider === 'custom') return { kind: 'pin', userId: (u.__claims || {}).userId, role: (u.__claims || {}).role };
+    // CORRECTIF B1 : Administrateur = e-mail/mot de passe + claim mxAdmin.
+    if (u.__provider === 'password' && (u.__claims || {}).mxAdmin === true) return { kind: 'admin' };
+    return { kind: 'ordinary' };
+  }
+  function _mockStore(coll) { return ((window.__mockDb && window.__mockDb._debugStore) || {})[coll] || {}; }
+  function _mockWritePin(userId, pin) {
+    return _sha256HexMock(pin).then(function (sha) {
+      return window.__mockDb.collection('users_private').doc(userId).set({ pinHash: 'v2-mock$' + sha, pinAlgo: 'v2-mock', pin: sha }, { merge: true });
+    });
+  }
+  function _mockActorOk(targetId) {
+    var c = _mockCaller();
+    var target = _mockStore('users')[targetId];
+    if (!target) return Promise.reject(_mockErr('not-found', 'Utilisateur introuvable.'));
+    if (c.kind === 'admin') return Promise.resolve();
+    if (c.kind !== 'pin' || c.role !== 'responsable' || _normalizeRoleMock(_mockStore('users')[c.userId] || {}) !== 'responsable') return Promise.reject(_mockErr('permission-denied', 'Action réservée aux responsables.'));
+    if (_normalizeRoleMock(target) === 'responsable') return Promise.reject(_mockErr('permission-denied', "Seul l'Administrateur peut réinitialiser le PIN d'un responsable."));
+    return Promise.resolve();
+  }
+  var _mockFns = {
+    verifyPin: function (d) { return _mockVerifyPin(d); },
+    setOwnPin: function (d) {
+      var c = _mockCaller();
+      if (c.kind !== 'pin') return Promise.reject(_mockErr('unauthenticated', 'Session PIN requise.'));
+      return _mockVerifyPin({ userId: c.userId, pin: d.currentPin }).then(function () { return _mockWritePin(c.userId, d.newPin); }).then(function () { return { data: { ok: true } }; });
+    },
+    resetUserPin: function (d) { return _mockActorOk(d.userId).then(function () { return _mockWritePin(d.userId, d.pin); }).then(function () { return { data: { ok: true } }; }); },
+    initUserPin: function (d) {
+      var p = _mockStore('users_private')[d.userId];
+      if (p && (p.pinHash || p.pin)) return Promise.reject(_mockErr('already-exists', 'Ce compte a déjà un PIN.'));
+      return _mockActorOk(d.userId).then(function () { return _mockWritePin(d.userId, d.pin); }).then(function () { return { data: { ok: true } }; });
+    },
+    setUserRole: function (d) {
+      if (_mockCaller().kind !== 'admin') return Promise.reject(_mockErr('permission-denied', "Seul l'Administrateur peut modifier les rôles."));
+      var upd = { role: d.role, rank: d.role === 'responsable' ? 'responsable' : 'utilisateur' };
+      if (d.roleId) upd.roleId = d.roleId;
+      return window.__mockDb.collection('users').doc(d.userId).set(upd, { merge: true }).then(function () { return { data: { ok: true, revokedSessions: 1 } }; });
+    },
+    endSession: function () { return Promise.resolve({ data: { ok: true, revoked: _mockCaller().kind === 'pin' } }); },
+  };
   function functionsFn() {
     return {
       httpsCallable: function (name) {
         return function (data) {
-          if (name !== 'verifyPin') return Promise.reject(new Error('mock: fonction callable inconnue ' + name));
-          return _mockVerifyPin(data);
+          if (!_mockFns[name]) return Promise.reject(new Error('mock: fonction callable inconnue ' + name));
+          if (!window.__mockFnCalls) window.__mockFnCalls = [];
+          window.__mockFnCalls.push(name);
+          return _mockFns[name](data || {});
         };
       },
     };
@@ -391,8 +446,14 @@
       setTimeout(fireAuth, 0);
       return Promise.resolve({ user: _authUser });
     },
+    // CORRECTIF B1 : les claims du compte e-mail viennent de
+    // window.__mockAuthClaims[email] s'il est défini (ex. {} = compte e-mail
+    // ORDINAIRE, sans droit) ; sinon le compte de test est un Administrateur
+    // AUTORISÉ ({ mxAdmin: true }), comme après scripts/set-admin-claim.js.
     signInWithEmailAndPassword: function (email) {
-      _authUser = _attachTokenResult({ uid: 'admin-uid', isAnonymous: false, email: email, __provider: 'password' });
+      var reg = (typeof window !== 'undefined' && window.__mockAuthClaims) || {};
+      var adminClaims = Object.prototype.hasOwnProperty.call(reg, email) ? (reg[email] || {}) : { mxAdmin: true };
+      _authUser = _attachTokenResult({ uid: 'admin-uid', isAnonymous: false, email: email, __provider: 'password', __claims: adminClaims });
       _saveAuthUser();
       setTimeout(fireAuth, 0);
       return Promise.resolve({ user: _authUser });

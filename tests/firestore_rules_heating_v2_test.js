@@ -39,7 +39,7 @@ async function check(label, fn) {
     firestore: { rules: fs.readFileSync(RULES_PATH, 'utf8'), host: '127.0.0.1', port: 8090 },
   });
 
-  const admin = testEnv.authenticatedContext('v2-admin-uid', { email: 'admin@maintix.local', firebase: { sign_in_provider: 'password' } });
+  const admin = testEnv.authenticatedContext('v2-admin-uid', { email: 'admin@maintix.local', firebase: { sign_in_provider: 'password' }, mxAdmin: true });
   const responsable = testEnv.authenticatedContext('v2-pinuser-resp1', { firebase: { sign_in_provider: 'custom' }, role: 'responsable', userId: 'v2resp1' });
   const technicien = testEnv.authenticatedContext('v2-pinuser-tech1', { firebase: { sign_in_provider: 'custom' }, role: 'technicien', userId: 'v2tech1' });
   const anonyme = testEnv.authenticatedContext('v2-anon-uid', { firebase: { sign_in_provider: 'anonymous' } });
