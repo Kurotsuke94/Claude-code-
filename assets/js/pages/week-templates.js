@@ -37,6 +37,7 @@
     'has-activity': 'Notes / photos / transferts — protégé',
     'activity-unknown': 'Protégé',
     'today-excluded': 'Aujourd\'hui — non modifié',
+    'holiday': 'Jour férié — Soir week/JFL uniquement',
   };
 
   let _list = [];            // tous les modèles (archivés compris)

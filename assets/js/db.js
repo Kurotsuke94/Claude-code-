@@ -1527,6 +1527,43 @@
   // [clé], transferTaskIds: [id], coveredTaskIds: [id] } — clés
   // "jour_instance_tâche", voir collectWeekActivity(). Sans ces données, une
   // instance candidate au remplacement est ignorée ('activity-unknown').
+  // ── TRANSITION SEMAINES TYPES ──
+  // Rôle d'un créneau déduit de son nom : un créneau « Matin (Lundi) » ou issu
+  // d'un modèle de créneau supprimé est reconnu comme le Matin du jour.
+  // Ordre important : « Soir week/JFL » est un JFL, pas un Soir.
+  function _wtRole(name) {
+    const n = _wtStr(name).toLowerCase();
+    if (/jfl|week-?end/.test(n)) return 'jfl';
+    if (/matin/.test(n)) return 'matin';
+    if (/journ/.test(n)) return 'journee';
+    if (/soir/.test(n)) return 'soir';
+    return '';
+  }
+  // Jours fériés NATIONAUX français, calculés pour chaque année (Pâques : algorithme
+  // de Meeus/Jones/Butcher). Région Alsace-Moselle (Vendredi saint, 26/12) prévue
+  // par la refonte, NON activée.
+  const _wtHolCache = {};
+  function _wtFrHolidays(year) {
+    if (_wtHolCache[year]) return _wtHolCache[year];
+    const a = year % 19, b = Math.floor(year / 100), c = year % 100, d = Math.floor(b / 4), e = b % 4;
+    const f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
+    const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const month = Math.floor((h + l - 7 * m + 114) / 31), day = ((h + l - 7 * m + 114) % 31) + 1;
+    const easter = new Date(year, month - 1, day, 12);
+    const plus = n => { const x = new Date(easter); x.setDate(x.getDate() + n); return _wtLocalDateStr(x); };
+    const p = s => year + '-' + s;
+    const map = {};
+    map[p('01-01')] = 'Jour de l\'An'; map[plus(1)] = 'Lundi de Pâques'; map[p('05-01')] = 'Fête du Travail';
+    map[p('05-08')] = 'Victoire 1945'; map[plus(39)] = 'Ascension'; map[plus(50)] = 'Lundi de Pentecôte';
+    map[p('07-14')] = 'Fête nationale'; map[p('08-15')] = 'Assomption'; map[p('11-01')] = 'Toussaint';
+    map[p('11-11')] = 'Armistice 1918'; map[p('12-25')] = 'Noël';
+    _wtHolCache[year] = map;
+    return map;
+  }
+  function frHolidayOf(dateStr) {
+    const y = parseInt(_wtStr(dateStr).slice(0, 4), 10);
+    return y ? (_wtFrHolidays(y)[dateStr] || '') : '';
+  }
   function _wtInstanceState(inst) {
     const tasks = inst.tasks || [];
     const done = tasks.filter(t => t.done).length;
@@ -1559,10 +1596,24 @@
       const dateStr = dateFor(weekKey, dayId);
       const isToday = dateStr === todayStr;
       const list = days[dayId] || [];
+      // Jours passés : les règles « semaine/jour passés » restent prioritaires.
+      const hol = (weekPast || dateStr < todayStr) ? '' : frHolidayOf(dateStr);
       ((tpl && tpl.columns) || []).forEach(col => {
-        const cell = (tpl.days && tpl.days[dayId] && tpl.days[dayId][col.key]) || { active: false, missions: [] };
+        let cell = (tpl.days && tpl.days[dayId] && tpl.days[dayId][col.key]) || { active: false, missions: [] };
+        let cellDayId = dayId;
+        // Jour férié : uniquement Soir week/JFL (configuration du samedi) ; les
+        // créneaux standards ne sont jamais ajoutés (aucun créneau existant retiré).
+        if (hol) {
+          if (_wtRole(col.name) === 'jfl') {
+            cellDayId = 'samedi';
+            cell = (tpl.days && tpl.days.samedi && tpl.days.samedi[col.key]) || { active: false, missions: [] };
+          } else if (cell.active) {
+            items.push({ dayId, dateStr, columnKey: col.key, columnName: col.name, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: 0, action: 'skip', reason: 'holiday', holiday: hol });
+            return;
+          }
+        }
         if (!cell.active) { inactive++; return; }
-        const base = { dayId, dateStr, columnKey: col.key, columnName: col.name, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: (cell.missions || []).length };
+        const base = { dayId, dateStr, columnKey: col.key, columnName: col.name, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: (cell.missions || []).length, cellDayId };
         const skip = (reason, extra) => items.push(Object.assign(base, { action: 'skip', reason }, extra || {}));
         if (weekPast) return skip('past-week');
         if (dateStr < todayStr) return skip('past-day');
@@ -1576,7 +1627,11 @@
           if (ended === null) return skip('today-no-schedule');
           if (ended) return skip('slot-ended');
         }
-        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId);
+        // Même modèle d'origine OU même rôle (Matin/Journée/Soir/JFL) : un créneau
+        // déjà présent ce jour-là n'est jamais dupliqué, même si son modèle
+        // d'origine a été supprimé ou renommé.
+        const colRole = _wtRole(col.name);
+        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId || (colRole && _wtRole(i.name) === colRole));
         if (!same.length) { items.push(Object.assign(base, { action: 'add', reason: 'absent' })); return; }
         const states = same.map(_wtInstanceState);
         if (states.indexOf('started') !== -1) return skip('started', { existingInstanceId: same[states.indexOf('started')].id });
@@ -1756,7 +1811,7 @@
         if (!daysOut[it.dayId]) daysOut[it.dayId] = ((wkDoc && wkDoc.days && wkDoc.days[it.dayId]) || []).slice();
         const list = daysOut[it.dayId];
         const col = colByKey[it.columnKey];
-        const cell = tpl.days[it.dayId][it.columnKey];
+        const cell = tpl.days[it.cellDayId || it.dayId][it.columnKey];
         const fresh = {
           templateId: col.sourceShiftTemplateId,
           name: col.name, icon: col.icon || '', color: col.color || WT_DEFAULT_COLOR,
@@ -2707,6 +2762,7 @@
   // ── EXPORT ──
   window.MX = window.MX || {};
   window.MX.DB = {
+    frHolidayOf,
     initDefaults, unsubAll,
     listenWeek, listenTeams, listenAlerts, listenAssignments,
     listenChecks, listenTasks, listenAllTasks, listenProducts, listenMessages,

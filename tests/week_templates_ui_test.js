@@ -88,6 +88,16 @@ async function addMission(page, dayId, key, text) {
   await page.waitForTimeout(80);
 }
 
+// HORLOGE FIXE — ce test applique des semaines types aux semaines suivant
+// « aujourd'hui » (prochaine, +2, +3) et compte les créneaux créés. Depuis la
+// règle « jour férié : Soir week/JFL uniquement » (transition semaines types),
+// ces comptes dépendraient du calendrier (ex. semaine du 11 novembre). Le
+// navigateur démarre donc à une date fixe SANS jour férié sur la période
+// couverte (juin 2026), puis le temps s'écoule normalement. Les jours fériés
+// sont testés par tests/week_templates_transition_test.js.
+const FIXED_NOW = new Date('2026-06-01T10:00:00');
+async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); await page.clock.resume(); }
+
 (async () => {
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
 
@@ -95,6 +105,7 @@ async function addMission(page, dayId, key, text) {
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     const page = await ctx.newPage();
+    await fixClock(page);
     const errs = await bootPage(page);
     await pinLogin(page, 'kevin', '1111');
     await openTab(page);
@@ -334,6 +345,7 @@ async function addMission(page, dayId, key, text) {
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     const page = await ctx.newPage();
+    await fixClock(page);
     const errs = await bootPage(page);
     await pinLogin(page, 'kevin', '1111');
     const W = await weekKeys(page);
@@ -533,6 +545,7 @@ async function addMission(page, dayId, key, text) {
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
     const page = await ctx.newPage();
+    await fixClock(page);
     const errs = await bootPage(page);
     await pinLogin(page, 'kevin', '1111');
     await openTab(page);
@@ -568,6 +581,7 @@ async function addMission(page, dayId, key, text) {
   {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
     const page = await ctx.newPage();
+    await fixClock(page);
     const errs = await bootPage(page);
     await pinLogin(page, 'alban', '8888');
     await openTab(page);

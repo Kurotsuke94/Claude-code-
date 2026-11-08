@@ -52,9 +52,20 @@ async function bootPage(page) {
   return { pageErrors };
 }
 
+// HORLOGE FIXE — ce test calcule ses semaines à partir d'« aujourd'hui »
+// (w1 = +7 jours … w5 = +35 jours). Depuis la règle « jour férié : Soir
+// week/JFL uniquement » (transition semaines types), le résultat dépendrait du
+// calendrier (ex. semaine du 11 novembre). Le navigateur démarre donc à une
+// date fixe SANS jour férié sur toute la période couverte (1er juin → 12 juillet
+// 2026), puis le temps s'écoule normalement. Les jours fériés sont testés par
+// tests/week_templates_transition_test.js.
+const FIXED_NOW = new Date('2026-06-01T10:00:00');
+async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); await page.clock.resume(); }
+
 (async () => {
   const browser = await chromium.launch();
   const page = await browser.newPage({ serviceWorkers: 'block' });
+  await fixClock(page);
   const { pageErrors } = await bootPage(page);
   await page.waitForFunction(() => Object.keys((window.__mockDb._debugStore.shift_templates) || {}).length >= 3, undefined, { timeout: 10000 });
 
