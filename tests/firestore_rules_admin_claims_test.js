@@ -30,6 +30,7 @@ const OWNER = 'keyzeur94460@hotmail.fr';
     await db.collection('roles').doc('r1').set({ name: 'Profil' });
     await db.collection('missions').doc('m1').set({ title: 'M' });
     await db.collection('config').doc('general').set({ v: 1 });
+    await db.collection('week_templates').doc('wt1').set({ name: 'S', active: true, archived: false, version: 1, order: 1, columns: [{ id: 'c' }], days: { lundi: [] } });
   });
   const pw = (uid, extra) => env.authenticatedContext(uid, Object.assign({ firebase: { sign_in_provider: 'password' } }, extra));
   const P = {
@@ -45,6 +46,7 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   };
   const ADMIN = pw('u-admin', { email: 'admin@maintix.local', mxAdmin: true });
   const OWNER_ADMIN = pw('u-owner', { email: OWNER, mxAdmin: true });
+  const tpl = { name: 'N', active: true, archived: false, version: 1, order: 2, columns: [{ id: 'c' }], days: { mardi: [] } };
   // Opérations réservées à l'Administrateur dans les règles.
   const ADMIN_OPS = [
     ['écrire un profil de droits (roles)', (c) => c.firestore().collection('roles').doc('r1').update({ name: 'X' })],
@@ -66,6 +68,15 @@ const OWNER = 'keyzeur94460@hotmail.fr';
     for (const [op, fn] of ADMIN_OPS) await check('1 ' + LABELS[k] + ' : ' + op + ' → REFUSÉ', () => assertFails(fn(P[k])));
   }
 
+  console.log('\n--- 2. Semaines types : Responsable oui, comptes non autorisés non ---');
+  for (const k of ['ordinaire', 'ordinaireVerifie', 'proprietaireSansDroit', 'anonymeFauxDroit', 'technicien']) {
+    await check('2 ' + LABELS[k] + ' : lecture des Semaines types REFUSÉE', () => assertFails(P[k].firestore().collection('week_templates').doc('wt1').get()));
+  }
+  await check('2 Responsable PIN (Kevin) : lit et crée une Semaine type (droits Responsable conservés)', async () => {
+    await assertSucceeds(P.responsableKevin.firestore().collection('week_templates').doc('wt1').get());
+    await assertSucceeds(P.responsableKevin.firestore().collection('week_templates').doc('k1').set(tpl));
+  });
+
   console.log('\n--- 3. Technicien et Responsable ne peuvent pas s\'attribuer de droits ---');
   await check('3.1 Technicien : s\'attribuer le rôle responsable REFUSÉ', () => assertFails(P.technicien.firestore().collection('users').doc('jordan').update({ role: 'responsable', rank: 'responsable' })));
   await check('3.2 Technicien : écrire un champ mxAdmin / admin dans sa fiche ne donne aucun droit (refusé pour roles ensuite)', async () => {
@@ -78,6 +89,7 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   for (const [op, fn] of ADMIN_OPS.slice(0, 5)) await check('4 Admin autorisé (e-mail + mxAdmin) : ' + op + ' → AUTORISÉ', () => assertSucceeds(fn(ADMIN)));
   await check('4 Admin autorisé (autre que le propriétaire) : session admin super-admin → REFUSÉ', () => assertFails(ADMIN_OPS[5][1](ADMIN)));
   await check('4 Propriétaire AVEC mxAdmin : session admin (super-admin) → AUTORISÉ', () => assertSucceeds(ADMIN_OPS[5][1](OWNER_ADMIN)));
+  await check('4 Admin autorisé : Semaines types lisibles', () => assertSucceeds(ADMIN.firestore().collection('week_templates').doc('wt1').get()));
   await check('4 Admin autorisé : users_private reste fermée (aucun accès navigateur)', () => assertFails(ADMIN.firestore().collection('users_private').doc('kevin').get()));
 
   console.log('\n--- 5. config/adminSession : écriture Super-admin UNIQUEMENT (document existant) ---');

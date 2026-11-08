@@ -214,6 +214,7 @@ const WRONG = '0000';
     // Horodatages Admin SDK → nombres (types non transférables entre SDK) ; le reste à l'identique.
     const plain = (o) => JSON.parse(JSON.stringify(o, (k, v) => (v && typeof v === 'object' && typeof v.toMillis === 'function') ? v.toMillis() : v));
     for (const c of ['users', 'users_private']) for (const d of (await db.collection(c).get()).docs) await x.firestore().collection(c).doc(d.id).set(plain(d.data()));
+    await x.firestore().collection('week_templates').doc('wt1').set({ name: 'Semaine', active: true, archived: false, version: 1, order: 1, columns: [{ id: 'c' }], days: { lundi: [] } });
   });
   const nowS = Math.floor(Date.now() / 1000);
   // Session = uid d'appareil réellement émis par verifyPin + claims du jeton.
@@ -227,6 +228,7 @@ const WRONG = '0000';
   const kev = ctxFor(K), alb = ctxFor(A), tech = ctxFor(T3);
   const anon = env.authenticatedContext('anon-x', { firebase: { sign_in_provider: 'anonymous' } });
   const adm = env.authenticatedContext('admin-uid', { email: 'admin@maintix.local', firebase: { sign_in_provider: 'password' }, mxAdmin: true });
+  const tpl = { name: 'Nouvelle', active: true, archived: false, version: 1, order: 2, columns: [{ id: 'c' }], days: { mardi: [] } };
   await (async () => {
     const chk = async (label, fn) => { try { await fn(); ok(label, true); } catch (e) { ok(label, false, String(e.message).slice(0, 120)); } };
     await chk('8.1 users_private : lecture REFUSÉE à Kevin (responsable)', () => assertFails(kev.firestore().collection('users_private').doc(K.id).get()));
@@ -237,9 +239,14 @@ const WRONG = '0000';
     await chk('8.6 Technicien : réécrire un champ pin dans users REFUSÉ', () => assertFails(tech.firestore().collection('users').doc(T3.id).update({ pin: 'abc' })));
     await chk('8.7 Technicien : modifier la fiche d\'un autre REFUSÉ', () => assertFails(tech.firestore().collection('users').doc(T1.id).update({ color: 'red' })));
     await chk('8.8 Technicien : modifier SA fiche (hors rôle/PIN) autorisé', () => assertSucceeds(tech.firestore().collection('users').doc(T3.id).update({ planningOrder: 3 })));
+    await chk('8.9 Semaines types : Kevin crée un modèle', () => assertSucceeds(kev.firestore().collection('week_templates').doc('k1').set(tpl)));
+    await chk('8.10 Semaines types : Alban lit et modifie', async () => { await assertSucceeds(alb.firestore().collection('week_templates').doc('wt1').get()); await assertSucceeds(alb.firestore().collection('week_templates').doc('wt1').update({ name: 'Semaine A', version: 2 })); });
+    await chk('8.11 Semaines types : technicien REFUSÉ (lecture et écriture)', async () => { await assertFails(tech.firestore().collection('week_templates').doc('wt1').get()); await assertFails(tech.firestore().collection('week_templates').doc('t1').set(tpl)); });
+    await chk('8.12 Semaines types : ancienne session anonyme REFUSÉE', () => assertFails(anon.firestore().collection('week_templates').doc('wt1').get()));
     const forged = env.authenticatedContext('pinuser_tech-3-fictif__faux', { firebase: { sign_in_provider: 'custom' }, auth_time: nowS, role: 'responsable', userId: T3.id });
     await chk('8.13 Jeton falsifié (rôle responsable, appareil non enregistré) : fiche d\'un autre ET sa « propre » fiche REFUSÉES', async () => { await assertFails(forged.firestore().collection('users').doc(T1.id).update({ color: 'blue' })); await assertFails(forged.firestore().collection('users').doc(T3.id).update({ planningOrder: 5 })); });
     await chk('8.13b Témoin : vrai responsable (Kevin, appareil enregistré) modifie la fiche d\'un autre (même opération) AUTORISÉ', () => assertSucceeds(kev.firestore().collection('users').doc(T1.id).update({ color: 'blue' })));
+    await chk('8.14 Semaines types : jeton falsifié (appareil non enregistré) REFUSÉ ; témoin : vrai responsable (Kevin) lit le modèle', async () => { await assertFails(forged.firestore().collection('week_templates').doc('wt1').get()); await assertSucceeds(kev.firestore().collection('week_templates').doc('wt1').get()); });
   })();
   await env.cleanup();
 

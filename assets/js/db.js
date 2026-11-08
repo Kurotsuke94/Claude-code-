@@ -1463,7 +1463,7 @@
   //   skip     — raisons : 'past-week' | 'past-day' | 'slot-ended' |
   //              'today-no-schedule' | 'already-present' | 'today-no-replace' |
   //              'started' | 'completed' | 'customized' | 'has-activity' |
-  //              'activity-unknown'
+  //              'activity-unknown' | 'today-excluded' (opts.skipToday, Lot 2)
   // Aujourd'hui : uniquement des AJOUTS, et seulement pour un créneau dont
   // l'heure de fin n'est pas passée (horaire inconnu -> refus prudent) ;
   // jamais de remplacement le jour même.
@@ -1510,6 +1510,11 @@
         const skip = (reason, extra) => items.push(Object.assign(base, { action: 'skip', reason }, extra || {}));
         if (weekPast) return skip('past-week');
         if (dateStr < todayStr) return skip('past-day');
+        // Lot 2 : journée en cours exclue sur demande (opts.skipToday). Les
+        // techniciens y cochent leurs missions en direct (et hors ligne) avec
+        // des écritures non transactionnelles de la liste du jour : ne pas
+        // toucher à ce jour supprime tout risque d'écrasement croisé.
+        if (isToday && o.skipToday) return skip('today-excluded');
         if (isToday) {
           const ended = _wtSlotEnded(col, nowTime);
           if (ended === null) return skip('today-no-schedule');
@@ -1644,6 +1649,17 @@
       const raw = tplSnap.data() || {};
       if (raw.archived === true) throw _wtErr('archived', 'Ce modèle est archivé : il ne peut pas être appliqué.');
       if (raw.active === false) throw _wtErr('inactive', 'Ce modèle est désactivé : activez-le avant de l\'appliquer.');
+      // Lot 2 : version lue à l'aperçu (facultative, rétrocompatible). Si le
+      // modèle a été modifié entre l'aperçu et la confirmation, l'application
+      // est refusée au lieu d'appliquer un contenu que le responsable n'a pas vu.
+      if (typeof o.expectedVersion === 'number') {
+        const curVersion = typeof raw.version === 'number' ? raw.version : 0;
+        if (curVersion !== o.expectedVersion) {
+          throw _wtErr('version-conflict',
+            'Ce modèle a été modifié depuis l\'aperçu' + (raw.updatedBy ? ' par ' + raw.updatedBy : '') + '. Recalculez l\'aperçu avant d\'appliquer.',
+            { currentVersion: curVersion, expectedVersion: o.expectedVersion, updatedBy: raw.updatedBy || '' });
+        }
+      }
       let tpl;
       try { tpl = normalizeWeekTemplate(_wtClone(raw)); }
       catch (e) { throw _wtErr('invalid-week-template', 'Modèle invalide, application refusée : ' + e.message); }
@@ -1672,6 +1688,7 @@
       }
       const preview = previewWeekTemplateApplication(wkDoc, tpl, weekKey, {
         todayDateStr: todayStr, nowTime, replaceNotStarted: !!o.replaceNotStarted, activity,
+        skipToday: !!o.skipToday,
       });
       const todo = preview.items.filter(it => it.action !== 'skip');
       if (!todo.length) return Object.assign({ written: false }, preview);

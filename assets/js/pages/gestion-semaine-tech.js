@@ -21,7 +21,7 @@
   const ICONS   = ['☀️', '🌤', '🌙', '🎉', '🟢', '🚨', '🔧', '⭐', '🏖️', '🌡️', '📦', '🏨'];
 
   let _viewWeekKey   = null;   // weekKey actuellement affiché
-  let _tab           = 'week'; // 'week' | 'templates' | 'shifts'
+  let _tab           = 'week'; // 'week' | 'templates' | 'shifts' | 'weektpl' (Semaines types, voir week-templates.js)
   let _weekData       = null;  // doc week_slots courant (ou null si jamais préparé)
   let _weekLoading     = false;
   let _weekUnsub        = null; // abonnement propre à cet écran, indépendant de celui d'app.js
@@ -78,13 +78,16 @@
     if (!_canEdit()) { MX.showPage('home'); return; }
     const mc = document.getElementById('main-content');
     if (!mc) return;
+    // Onglet Semaines types déjà affiché : mise à jour EN PLACE (le module
+    // décide lui-même ; l'éditeur n'est jamais redessiné pendant une saisie).
+    if (_tab === 'weektpl' && MX.Pages.WeekTpl && document.getElementById('wt-root')) { MX.Pages.WeekTpl.refresh(); return; }
 
     if (!_resizeBound) {
       _resizeBound = true;
       let t = null;
       window.addEventListener('resize', function () {
         clearTimeout(t);
-        t = setTimeout(function () { _rerenderIfActive(); }, 200);
+        t = setTimeout(function () { if (_tab === 'weektpl') return; _rerenderIfActive(); }, 200); // Semaines types : mise en page 100 % CSS (clavier mobile = resize)
       });
     }
 
@@ -109,6 +112,7 @@
     h += _tabBtn('week',      '<i class="fas fa-user-clock"></i> Planning semaine');
     h += _tabBtn('templates', '<i class="fas fa-layer-group"></i> Modèles de créneaux');
     h += _tabBtn('shifts',    '<i class="fas fa-gear"></i> Configuration des horaires');
+    h += _tabBtn('weektpl',   '<i class="fas fa-calendar-week"></i> Semaines types');
     h += '</div>';
 
     if (_tab === 'week') {
@@ -125,6 +129,9 @@
         h += '<button class="primary-btn" style="width:auto;background:var(--orange);border-color:var(--orange)" onclick="MX.Pages.GestSemaine._newWeek()"><i class="fas fa-plus"></i> Nouvelle semaine</button>';
       }
       h += '<button class="cl-quick-btn" style="width:auto" onclick="MX.Pages.GestSemaine._openCopyWeekModal()"><i class="fas fa-copy"></i> Copier la semaine</button>';
+      if (!_isPastWeek(_viewWeekKey) && MX.Pages.WeekTpl) {
+        h += '<button class="cl-quick-btn" style="width:auto" onclick="MX.Pages.GestSemaine._applyWeekTpl()"><i class="fas fa-wand-magic-sparkles"></i> Appliquer une semaine type</button>';
+      }
       if (_weekData) {
         h += '<button class="cl-quick-btn gst-repart-btn' + (_showMissions ? ' gst-repart-btn--active' : '') + '" style="width:auto' + (_showMissions ? ';background:var(--cyan-dim);color:var(--cyan);border-color:var(--cyan-border)' : '') + '" onclick="MX.Pages.GestSemaine._toggleShowMissions()"><i class="fas ' + (_showMissions ? 'fa-square-check' : 'fa-square') + '"></i> Répartition des missions</button>';
       }
@@ -155,6 +162,8 @@
       h += _renderTemplatesTab();
     } else if (_tab === 'shifts') {
       h += _renderShiftsConfigTab();
+    } else if (_tab === 'weektpl') {
+      h += '<div id="wt-root">' + (MX.Pages.WeekTpl ? MX.Pages.WeekTpl.html() : '') + '</div>';
     }
 
     h += '</div>';
@@ -168,7 +177,14 @@
       '" style="' + (act ? 'background:var(--cyan-dim);color:var(--cyan);border-color:var(--cyan-border)' : '') +
       '" onclick="MX.Pages.GestSemaine._setTab(\'' + id + '\')">' + label + '</button>';
   }
-  function _setTab(t) { _tab = t; render(); }
+  function _setTab(t) {
+    // Modifications non enregistrées d'une semaine type : confirmation avant de quitter l'onglet.
+    if (_tab === 'weektpl' && t !== 'weektpl' && MX.Pages.WeekTpl) { MX.Pages.WeekTpl.confirmLeave(function () { _tab = t; render(); }); return; }
+    _tab = t; render();
+  }
+  // Semaines types : ouvre l'application sur la semaine affichée / revient au planning d'une semaine.
+  function _applyWeekTpl() { if (!_canEdit()) return; _tab = 'weektpl'; MX.Pages.WeekTpl.openApply(null, _wk()); render(); }
+  function _openWeek(weekKey) { if (!_canEdit()) return; _tab = 'week'; _switchWeek(weekKey); }
   function _toggleShowMissions() { _showMissions = !_showMissions; render(); }
 
   // ── WEEK NAVIGATION ──────────────────────────────────────────────────────
@@ -903,7 +919,7 @@
   window.MX = window.MX || {};
   window.MX.Pages = window.MX.Pages || {};
   window.MX.Pages.GestSemaine = {
-    render, _setTab, _prevWeek, _nextWeek, _goToday, _newWeek,
+    render, _setTab, _prevWeek, _nextWeek, _goToday, _newWeek, _applyWeekTpl, _openWeek,
     _openLoadTemplateModal, _doLoadTemplate, _setAssignee, _removeInstance,
     _openCopyWeekModal, _doCopyWeek,
     _openTemplateEditor, _saveTemplateFromEditor, _deleteTemplateConfirm, _duplicateTemplateAction,

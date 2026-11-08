@@ -588,6 +588,51 @@ service cloud.firestore {
       allow read, create, update: if true;
     }
 
+    // ── GESTION SEMAINE TECH — WEEK_TEMPLATES (semaines types, Lot 2) ─────────
+    // SÉCURISATION PIN : lecture et écriture réservées aux responsables dont
+    // le rôle est PROUVÉ par le serveur (claim role de verifyPin) ET encore
+    // valide dans users/{userId} (relu à chaque requête), et aux
+    // Administrateurs. Technicien, session anonyme ou sans session : refusés,
+    // y compris par appel direct aux API Firebase / console du navigateur.
+    // Garanties serveur :
+    //   • lecture/écriture : responsable vérifié ou Administrateur uniquement ;
+    //   • aucune suppression (archivage uniquement) ;
+    //   • création en version 1, non archivée ;
+    //   • chaque modification incrémente la version d'exactement 1 (une écriture
+    //     qui ignorerait le contrôle de version de db.js est refusée) ;
+    //   • un modèle archivé ne peut plus être modifié : seuls l'archivage /
+    //     la réactivation (champs archived*, version, updated*) sont permis ;
+    //   • champs, types et plafonds contrôlés (nom ≤ 80, description ≤ 300,
+    //     1 à 12 créneaux, 7 jours au plus, aucun champ inconnu).
+    match /week_templates/{docId} {
+      function isValidWeekTemplate(d) {
+        return d.keys().hasAll(['name', 'active', 'archived', 'version', 'order', 'columns', 'days'])
+          && d.keys().hasOnly(['name', 'description', 'active', 'archived', 'version', 'order', 'columns', 'days',
+                               'createdAt', 'createdBy', 'updatedAt', 'updatedBy', 'archivedAt', 'archivedBy'])
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 80
+          && (!('description' in d) || (d.description is string && d.description.size() <= 300))
+          && d.active is bool
+          && d.archived is bool
+          && d.version is int && d.version >= 1
+          && d.order is number
+          && d.columns is list && d.columns.size() >= 1 && d.columns.size() <= 12
+          && d.days is map
+          && d.days.keys().hasOnly(['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche']);
+      }
+      allow read: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin()
+        && isValidWeekTemplate(request.resource.data)
+        && request.resource.data.version == 1
+        && request.resource.data.archived == false;
+      allow update: if isLiveResponsableOrAdmin()
+        && isValidWeekTemplate(request.resource.data)
+        && request.resource.data.version == resource.data.get('version', 0) + 1
+        && (resource.data.get('archived', false) == false
+            || request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['archived', 'archivedAt', 'archivedBy', 'version', 'updatedAt', 'updatedBy']));
+      allow delete: if false;
+    }
+
     // ── CTA/VC — CONSEILLER CHAUFFAGE (DJU, circuits, relevés, recommandations) ──
     // ⚠ RÈGLES TEMPORAIRES — environnement de test fermé, sans données
     // sensibles (validé explicitement par l'utilisateur pour accélérer les

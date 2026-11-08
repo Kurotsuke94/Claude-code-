@@ -153,12 +153,15 @@ const srv = http.createServer((req, res) => {
   // Règle : isResponsableOrAdmin() || (pinSessionValid() && SA propre fiche). Chaque refus a un témoin
   // positif sur la MÊME opération (refus dû à la session/au rôle, pas à un refus général).
   const UPD = (id, v) => `await db.collection('users').doc('${id}').update({ secProbe: ${v} });`;
+  const TPL = `const cols = MX.DB.buildWeekTemplateColumns([{ id: 's1', name: 'Matin', start: '08:00', end: '16:30', color: '#FDE047', active: true }]);
+    const days = MX.DB.emptyWeekTemplateDays(cols); days.lundi[cols[0].key] = { active: true, missions: [{ text: 'Ronde' }] };`;
 
   // ═══ 1. Démarrage : session anonyme, aucun droit protégé ═══
   let page = await open();
   let id0 = await identity(page);
   ok('1.1 Démarrage : session anonyme (sélecteur de profil), aucun rôle', id0 && id0.anonymous && !id0.role);
   ok('1.2 Avant connexion (session anonyme) : modifier une fiche users REFUSÉ (session PIN exigée)', (await tryOp(page, UPD('jordan', 1))) === 'permission-denied');
+  ok('1.2c Avant connexion : lecture des semaines types REFUSÉE', (await tryOp(page, `await db.collection('week_templates').limit(1).get();`)) === 'permission-denied');
   ok('1.3 Le PIN n\'est plus lisible : users/{id} ne contient aucun pin, users_private refusé',
     (await ev(page, () => (MX.state.users || []).every(u => u.pin === undefined))) && (await tryOp(page, `await db.collection('users_private').doc('jordan').get();`)) === 'permission-denied');
 
@@ -185,6 +188,9 @@ const srv = http.createServer((req, res) => {
   ok('3.1 Technicien (Jordan) connecté par PIN — même saisie qu\'aujourd\'hui', lj.cu === 'jordan' && !lj.err);
   ok('3.2 Rôle attribué PAR LE SERVEUR : jeton custom, role=technicien, userId=jordan', idJ && idJ.provider === 'custom' && idJ.role === 'technicien' && idJ.userId === 'jordan', JSON.stringify(idJ));
   ok('3.2b Témoin : technicien connecté modifie SA fiche (même opération que 1.2) AUTORISÉ', (await tryOp(page, UPD('jordan', 2))) === 'ok');
+  ok('3.3 Technicien : lecture des semaines types REFUSÉE', (await tryOp(page, `await db.collection('week_templates').limit(1).get();`)) === 'permission-denied');
+  ok('3.4 Technicien : création via l\'app (MX.DB.addWeekTemplate) REFUSÉE par le serveur', (await tryOp(page, TPL + `await MX.DB.addWeekTemplate({ name: 'Pirate', columns: cols, days }, 'Jordan');`)) === 'permission-denied');
+  ok('3.5 Technicien : écriture DIRECTE dans week_templates (console) REFUSÉE', (await tryOp(page, TPL + `await db.collection('week_templates').doc('x').set({ order: 0, name: 'Pirate', active: true, archived: false, version: 1, columns: cols, days });`)) === 'permission-denied');
   ok('3.6 Technicien : se donner le rôle responsable (users) REFUSÉ', (await tryOp(page, `await db.collection('users').doc('jordan').update({ role: 'responsable', rank: 'responsable' });`)) === 'permission-denied');
   ok('3.7 Technicien : Gestion semaine tech inaccessible dans l\'interface', await ev(page, async () => { MX.showPage('gestion-semaine-tech'); await new Promise(r => setTimeout(r, 400)); return MX.state.currentPage !== 'gestion-semaine-tech'; }));
 
@@ -201,6 +207,7 @@ const srv = http.createServer((req, res) => {
   ok('4.3 Profil local falsifié (Kevin dans localStorage) : ignoré, le jeton serveur (Jordan) fait foi', idF && idF.userId === 'jordan' && idF.cu !== 'kevin', JSON.stringify(idF));
   const r44 = { autre: await tryOp(page, UPD('dorian', 3)), kevin: await tryOp(page, UPD('kevin', 3)), sienne: await tryOp(page, UPD('jordan', 3)) };
   ok('4.4 …et toujours AUCUN droit responsable côté serveur (fiches de Dorian et de Kevin REFUSÉES ; témoin : SA fiche autorisée, session valide)', r44.autre === 'permission-denied' && r44.kevin === 'permission-denied' && r44.sienne === 'ok', JSON.stringify(r44));
+  ok('4.4c …ni création de semaine type (addWeekTemplate) côté serveur', (await tryOp(page, TPL + `await MX.DB.addWeekTemplate({ name: 'Pirate', columns: cols, days }, 'Kevin');`)) === 'permission-denied');
 
   // ═══ 5. Changement d'utilisateur / déconnexion ═══
   // LOT A : la déconnexion attend d'abord la révocation serveur (endSession, 2,5 s max).
@@ -210,12 +217,34 @@ const srv = http.createServer((req, res) => {
   const idOut = await identity(page);
   ok('5.1 « Changer d\'utilisateur » : session PIN terminée, retour à la session anonyme', idOut && idOut.anonymous && !idOut.role && !idOut.cu, JSON.stringify(idOut));
   ok('5.2 Après déconnexion : droits retirés (SA fiche, autorisée en 4.4, désormais REFUSÉE)', (await tryOp(page, UPD('jordan', 4))) === 'permission-denied');
+  ok('5.2c Après déconnexion : droits retirés (lecture semaines types refusée)', (await tryOp(page, `await db.collection('week_templates').limit(1).get();`)) === 'permission-denied');
 
   // ═══ 6. Connexion PIN d'un responsable ═══
   const lk = await pinLogin(page, 'kevin', '1111');
   const idK = await identity(page);
   ok('6.1 Responsable (Kevin) connecté par PIN, role=responsable vérifié serveur', lk.cu === 'kevin' && idK.provider === 'custom' && idK.role === 'responsable', JSON.stringify(idK));
   ok('6.1b Témoin : responsable modifie la fiche d\'un autre membre (même opération que 4.4) AUTORISÉ', (await tryOp(page, UPD('dorian', 5))) === 'ok');
+  const created = await ev(page, async (tpl) => { try { const c = new Function('return (async () => {' + tpl + ' return await MX.DB.addWeekTemplate({ name: \'Semaine Kevin\', columns: cols, days }, \'Kevin\'); })()'); return await c(); } catch (e) { return 'ERR ' + (e.code || e.message); } }, TPL);
+  ok('6.2 Responsable : créer une semaine type AUTORISÉ', created && !/^ERR/.test(created), created);
+  const ops = await ev(page, async (id) => {
+    const r = {}; const v = async () => (await db.collection('week_templates').doc(id).get()).data().version;
+    const run = async (k, f) => { try { await f(); r[k] = 'ok'; } catch (e) { r[k] = e.code || e.message; } };
+    await run('update', async () => { const t = (await db.collection('week_templates').doc(id).get()).data(); t.name = 'Renommée'; await MX.DB.updateWeekTemplate(id, t, 'Kevin'); });
+    await run('deactivate', async () => MX.DB.setWeekTemplateActive(id, false, await v(), 'Kevin'));
+    await run('activate', async () => MX.DB.setWeekTemplateActive(id, true, await v(), 'Kevin'));
+    await run('duplicate', async () => MX.DB.duplicateWeekTemplate(id, 'Kevin'));
+    await run('archive', async () => MX.DB.archiveWeekTemplate(id, true, await v(), 'Kevin'));
+    await run('unarchive', async () => MX.DB.archiveWeekTemplate(id, false, await v(), 'Kevin'));
+    return r;
+  }, created);
+  ok('6.3 Responsable : modifier, désactiver, activer, dupliquer, archiver, réactiver — tout AUTORISÉ', Object.values(ops).every(x => x === 'ok'), JSON.stringify(ops));
+  await ev(page, async () => { MX.showPage('gestion-semaine-tech'); await new Promise(r => setTimeout(r, 400)); MX.Pages.GestSemaine._setTab('weektpl'); await new Promise(r => setTimeout(r, 800)); });
+  ok('6.4 Interface Semaines types : la liste s\'affiche pour le responsable (lecture autorisée)', await ev(page, () => /Semaine Kevin|Renommée/.test((document.getElementById('wt-root') || {}).textContent || '')));
+  // Rétrogradation : rôle retiré dans la fiche pendant que la session est ouverte.
+  await adb.collection('users').doc('kevin').update({ role: 'technicien', rank: 'utilisateur' });
+  ok('6.5 Rôle retiré pendant la session : écriture REFUSÉE immédiatement (rôle relu par les règles)', (await tryOp(page, TPL + `await MX.DB.addWeekTemplate({ name: 'Après rétrogradation', columns: cols, days }, 'Kevin');`)) === 'permission-denied');
+  await adb.collection('users').doc('kevin').update({ role: 'responsable', rank: 'responsable' });
+  ok('6.6 Rôle rétabli : écriture de nouveau autorisée', (await tryOp(page, TPL + `await MX.DB.addWeekTemplate({ name: 'Rétabli', columns: cols, days }, 'Kevin');`)) === 'ok');
 
   // ═══ 7. Fonctionnalités existantes avec le vrai SDK + règles ═══
   const wk = await ev(page, () => MX.weekKeyOf(new Date()));
@@ -274,6 +303,7 @@ const srv = http.createServer((req, res) => {
     return { isAdmin: MX.Auth.isAdmin(), provider: t.signInProvider };
   });
   ok('8.1 Administrateur (e-mail/mot de passe) : connexion inchangée', adm.isAdmin && adm.provider === 'password', JSON.stringify(adm));
+  ok('8.2 Administrateur : écriture semaines types autorisée', (await tryOp(page, TPL + `await MX.DB.addWeekTemplate({ name: 'Admin', columns: cols, days }, 'admin');`)) === 'ok');
   const jPriv2 = (await adb.collection('users_private').doc('jordan').get()).data();
   ok('8.3 « Changer d\'utilisateur » a révoqué la session de l\'appareil de Jordan CÔTÉ SERVEUR (endSession)', Object.keys(jPriv2.devicesValidAfter || {}).some(k => k.indexOf('pinuser_jordan__') === 0), JSON.stringify(jPriv2.devicesValidAfter || {}));
 
@@ -290,11 +320,13 @@ const srv = http.createServer((req, res) => {
   ok('10.1 Kevin connecté (autre appareil), responsable', kl.cu === 'kevin' && (await identity(pK)).role === 'responsable');
   const r102 = { autre: await tryOp(pK, UPD('dorian', 6)), sienne: await tryOp(pK, UPD('kevin', 6)) };
   ok('10.2 Témoin : Kevin (avant rétrogradation) modifie la fiche d\'un autre membre et SA fiche : AUTORISÉ', r102.autre === 'ok' && r102.sienne === 'ok', JSON.stringify(r102));
+  ok('10.2c Kevin écrit une semaine type (avant rétrogradation)', (await tryOp(pK, TPL + `await MX.DB.addWeekTemplate({ name: 'Avant', columns: cols, days }, 'Kevin');`)) === 'ok');
   await new Promise(r => setTimeout(r, 1200));
   const sr = await ev(page, async () => { try { return await MX.DB.setUserRole('kevin', 'technicien', null); } catch (e) { return { err: e.code }; } });
   ok('10.3 Administrateur : rétrograde Kevin via setUserRole (sessions révoquées)', sr && sr.ok === true, JSON.stringify(sr));
   const r104 = { autre: await tryOp(pK, UPD('dorian', 7)), sienne: await tryOp(pK, UPD('kevin', 7)) };
   ok('10.4 Kevin (jeton encore « responsable ») : écritures de 10.2 REFUSÉES IMMÉDIATEMENT (session révoquée, même SA fiche)', r104.autre === 'permission-denied' && r104.sienne === 'permission-denied', JSON.stringify(r104));
+  ok('10.4c Kevin (jeton encore « responsable ») : écriture de semaine type REFUSÉE IMMÉDIATEMENT', (await tryOp(pK, TPL + `await MX.DB.addWeekTemplate({ name: 'Après', columns: cols, days }, 'Kevin');`)) === 'permission-denied');
   // (En production, Firebase refuse en plus le renouvellement du jeton révoqué ;
   // l'émulateur Auth n'applique pas cette révocation — non testable ici.)
   await ev(pK, async () => { await MX.Auth.checkPinSessionRoleNow(); });
@@ -307,6 +339,7 @@ const srv = http.createServer((req, res) => {
   const idK2 = await identity(pK);
   const r107 = { autre: await tryOp(pK, UPD('dorian', 8)), sienne: await tryOp(pK, UPD('kevin', 8)) };
   ok('10.7 Reconnexion de Kevin : nouveau rôle (technicien), plus de droits responsable (fiche d\'un autre REFUSÉE ; témoin : SA fiche autorisée)', kl2.cu === 'kevin' && idK2.role === 'technicien' && r107.autre === 'permission-denied' && r107.sienne === 'ok', JSON.stringify(r107));
+  ok('10.7c …et lecture des semaines types REFUSÉE (rôle technicien)', (await tryOp(pK, `await db.collection('week_templates').limit(1).get();`)) === 'permission-denied');
   await ev(page, async () => MX.DB.setUserRole('kevin', 'responsable', null));
   ok('10.8 Rôle rétabli par l\'Administrateur', (await adb.collection('users').doc('kevin').get()).data().role === 'responsable');
   await ctxK.close();
