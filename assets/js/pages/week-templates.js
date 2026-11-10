@@ -37,7 +37,9 @@
     'has-activity': 'Notes / photos / transferts — protégé',
     'activity-unknown': 'Protégé',
     'today-excluded': 'Aujourd\'hui — non modifié',
+    'missing-missions': 'Sera complété',
     'holiday': 'Jour férié — Soir week/JFL uniquement',
+    'legacy-not-completed': 'Préparé avant la V2 — non complété',
   };
 
   let _list = [];            // tous les modèles (archivés compris)
@@ -76,8 +78,23 @@
     return p.length === 3 ? parseInt(p[2], 10) + ' ' + (M[parseInt(p[1], 10) - 1] || '') : '';
   }
   function _hours(c) { return (c.start || c.end) ? (c.start || '?') + ' – ' + (c.end || '?') : 'Horaire libre'; }
+  function _isV2(t) { return !!(MX.DB.isWeekTemplateV2 && MX.DB.isWeekTemplateV2(t)); }
   function _cellStats(tpl) {
     let cells = 0, active = 0, missions = 0;
+    if (_isV2(tpl)) {
+      // V2 : postes standards du lundi au vendredi + Soir week/JFL (liste commune
+      // comptée UNE fois) les samedis et dimanches.
+      (_days() || []).forEach(d => (tpl.columns || []).forEach(c => {
+        const cell = (tpl.days && tpl.days[d.id] && tpl.days[d.id][c.key]) || {};
+        const weekend = d.we === true;
+        if (c.role === 'jfl' ? !weekend : weekend) return;
+        cells++;
+        if (cell.active) { active++; if (c.role !== 'jfl') missions += (cell.missions || []).length; }
+      }));
+      const jfl = (tpl.columns || []).find(c => c.role === 'jfl');
+      missions += ((jfl && jfl.missions) || []).length;
+      return { cells, active, missions };
+    }
     (_days() || []).forEach(d => (tpl.columns || []).forEach(c => {
       const cell = (tpl.days && tpl.days[d.id] && tpl.days[d.id][c.key]) || {};
       cells++;
@@ -119,6 +136,9 @@
     _list = [];
     _view = 'list'; _draft = null; _dirty = false; _saving = false; _edError = ''; _conflict = null;
     _ap = null; _detailId = null;
+    _v2Gen++;
+    Object.keys(_v2Stores).forEach(k => { delete _v2Stores[k]; });
+    Object.assign(_v2, { id: null, pending: {}, error: '', editing: null, adding: null, drag: null, stale: false });
     _catOpen.clear();
     if (MX.state && MX.state.currentPage === 'gestion-semaine-tech' && _root()) _paint();
   }
@@ -133,6 +153,7 @@
     _ensureLoaded();
     _installGuards();
     if (_view === 'edit' && _draft) { setTimeout(_placeBar, 0); return _renderEditor(); }
+    if (_view === 'edit2' && _v2.id) return _renderEditor2();
     if (_view === 'apply' && _ap) return _renderApply();
     if (_view === 'detail' && _detailId) return _renderDetail();
     return _renderList();
@@ -142,6 +163,9 @@
     const r = _root();
     if (!r) return;
     if (_view === 'edit') { _paintRemoteBanner(); return; }
+    // Éditeur V2 : mise à jour en direct (autre responsable), SAUF pendant une
+    // saisie — elle est reportée à la fin de la saisie (texte et focus préservés).
+    if (_view === 'edit2') { if (_v2Busy()) { _v2.stale = true; return; } _repaint2(); return; }
     if (_view === 'apply') { _paintApplyStale(); return; }
     r.innerHTML = html();
   }
@@ -178,13 +202,15 @@
   function _card(t) {
     const st = _status(t);
     const s = _cellStats(t);
-    const drift = MX.DB.diffWeekTemplateColumns(t, _shiftTpls()).filter(d => d.status !== 'ok');
+    // V2 : noms/couleurs/horaires PROPRES à la semaine type (écart voulu avec les
+    // modèles de créneaux) — pas d'avertissement d'écart.
+    const drift = _isV2(t) ? [] : MX.DB.diffWeekTemplateColumns(t, _shiftTpls()).filter(d => d.status !== 'ok');
     const pill = st === 'archived' ? '<span class="wt-pill is-archived">Archivée</span>'
       : st === 'inactive' ? '<span class="wt-pill is-inactive">Désactivée</span>'
       : '<span class="wt-pill is-active">Active</span>';
     const id = esc(t.id);
-    let h = '<article class="wt-card is-' + st + '" data-tpl="' + id + '">';
-    h += '<div class="wt-card-hd"><div class="wt-card-name">' + esc(t.name || 'Sans nom') + '</div>' + pill + '</div>';
+    let h = '<article class="wt-card is-' + st + '" data-tpl="' + id + '"' + (_isV2(t) ? ' data-v2="1"' : '') + '>';
+    h += '<div class="wt-card-hd"><div class="wt-card-name">' + esc(t.name || 'Sans nom') + '</div>' + (_isV2(t) ? '<span class="wt-pill wt-pill--v2" title="Semaine type par jour et par poste">V2</span>' : '') + pill + '</div>';
     if (t.description) h += '<div class="wt-card-desc">' + esc(t.description) + '</div>';
     h += '<div class="wt-cols">' + (t.columns || []).map(c =>
       '<span class="wt-col-chip" style="--wt-col:' + _safeColor(c.color) + '">' + (c.icon ? esc(c.icon) + ' ' : '') + esc(c.name) + '</span>').join('') + '</div>';
@@ -244,6 +270,12 @@
       + '</div></div>';
     h += '<div class="wt-cols">' + (t.columns || []).map(c =>
       '<span class="wt-col-chip" style="--wt-col:' + _safeColor(c.color) + '">' + (c.icon ? esc(c.icon) + ' ' : '') + esc(c.name) + ' · ' + esc(_hours(c)) + '</span>').join('') + '</div>';
+    if (_isV2(t)) {
+      // V2 : même grille que l'éditeur, en lecture seule.
+      let clean;
+      try { clean = MX.DB.normalizeWeekTemplate(_clone(t)); } catch (e) { return h + '<div class="wt-alert is-error"><i class="fas fa-circle-exclamation"></i><div>' + esc(e.message) + '</div></div></div>'; }
+      return h + _renderGrid2(clean, true) + '</div>';
+    }
     h += '<div class="wt-detail-days">';
     (_days() || []).forEach(d => {
       const cells = (t.columns || []).map(c => ({ c, cell: (t.days && t.days[d.id] && t.days[d.id][c.key]) || {} })).filter(x => x.cell.active);
@@ -266,18 +298,44 @@
   async function setActive(id, active) {
     if (!_can()) return _deny();
     const t = _byId(id); if (!t) return;
+    // UN SEUL MODÈLE ACTIF : activer un modèle alors que d'autres sont actifs
+    // demande une confirmation claire ; les autres sont DÉSACTIVÉS (jamais
+    // archivés ni supprimés, réactivables à tout moment).
+    if (active) {
+      const others = _list.filter(x => x.id !== id && x.archived !== true && x.active !== false);
+      if (others.length) {
+        const exp = {}; [t].concat(others).forEach(x => { exp[x.id] = typeof x.version === 'number' ? x.version : 0; });
+        MX.showModal('Changer de semaine type active ?',
+          'Une seule semaine type peut être active. Activer « ' + (t.name || '') + ' » désactivera : ' + others.map(x => '« ' + (x.name || 'Sans nom') + ' »').join(', ')
+          + '. Rien n\'est supprimé : les modèles désactivés restent consultables et réactivables. Les semaines déjà préparées ne sont pas modifiées.',
+          [{ label: '<i class="fas fa-toggle-on"></i> Activer', cls: 'confirm', fn: async () => {
+            try {
+              const r = await MX.DB.activateWeekTemplateExclusive(id, _actor(), exp);
+              MX.toast('Semaine type activée' + (r.deactivated.length ? ' — ' + r.deactivated.length + ' autre' + (r.deactivated.length > 1 ? 's' : '') + ' désactivée' + (r.deactivated.length > 1 ? 's' : '') : ''));
+            } catch (e) { _showError(e); }
+          } }, { label: 'Annuler', cls: 'cancel' }]);
+        return;
+      }
+    }
     try {
       await MX.DB.setWeekTemplateActive(id, !!active, t.version, _actor());
       MX.toast(active ? 'Semaine type activée' : 'Semaine type désactivée');
     } catch (e) { _showError(e); }
   }
+  // UN SEUL MODÈLE ACTIF (audit) : autres modèles actifs non archivés.
+  function _othersActive(id) { return _list.filter(x => x.id !== id && x.archived !== true && x.active !== false); }
   function archive(id, archived) {
     if (!_can()) return _deny();
     const t = _byId(id); if (!t) return;
     const run = async () => {
       try {
-        await MX.DB.archiveWeekTemplate(id, !!archived, t.version, _actor());
-        MX.toast(archived ? 'Semaine type archivée' : 'Semaine type réactivée');
+        const v = await MX.DB.archiveWeekTemplate(id, !!archived, t.version, _actor(), { deactivate: true });
+        if (!archived && t.active !== false && _othersActive(id).length) {
+          await MX.DB.setWeekTemplateActive(id, false, v, _actor());
+          MX.toast('Semaine type réactivée (désactivée : une seule semaine type peut être active)');
+        } else {
+          MX.toast(archived ? 'Semaine type archivée' : 'Semaine type réactivée');
+        }
       } catch (e) { _showError(e); }
     };
     if (!archived) return run();
@@ -287,7 +345,11 @@
   }
   async function duplicate(id) {
     if (!_can()) return _deny();
-    try { await MX.DB.duplicateWeekTemplate(id, _actor()); MX.toast('Copie créée'); }
+    try {
+      const inactive = _list.some(x => x.archived !== true && x.active !== false);
+      await MX.DB.duplicateWeekTemplate(id, _actor(), { inactive });
+      MX.toast(inactive ? 'Copie créée (désactivée : une seule semaine type peut être active)' : 'Copie créée');
+    }
     catch (e) { _showError(e); }
   }
   function _showError(e) {
@@ -298,6 +360,10 @@
   // ── Éditeur ──────────────────────────────────────────────────────────────
   function newTemplate() {
     if (!_can()) return _deny();
+    // Une semaine type V2 existe : la nouvelle reprend SES postes (aucun modèle
+    // de créneau créé ni modifié), sans missions.
+    const ref = _v2Reference();
+    if (ref) return _newTemplateV2(ref);
     const cols = MX.DB.buildWeekTemplateColumns(_shiftTpls());
     _draft = { id: null, version: 0, name: '', description: '', active: true, columns: cols, days: MX.DB.emptyWeekTemplateDays(cols) };
     _openEditor();
@@ -306,6 +372,7 @@
     if (!_can()) return _deny();
     const t = _byId(id); if (!t) return;
     if (t.archived === true) { MX.toast('Réactivez cette semaine type avant de la modifier', true); return; }
+    if (_isV2(t)) return _openEditor2(id);
     let clean;
     try { clean = MX.DB.normalizeWeekTemplate(_clone(t)); }
     catch (e) { _showError(e); return; }
@@ -333,7 +400,10 @@
   // de l'onglet du navigateur : avertissement natif (beforeunload).
   // Raccourci Ctrl/Cmd+S : enregistrer pendant l'édition.
   let _guardsInstalled = false;
-  function _hasUnsaved() { return _view === 'edit' && _dirty && MX.state.currentPage === 'gestion-semaine-tech'; }
+  function _hasUnsaved() {
+    if (MX.state.currentPage !== 'gestion-semaine-tech') return false;
+    return (_view === 'edit' && _dirty) || (_view === 'edit2' && _v2HasUnsaved());
+  }
   function _installGuards() {
     if (_guardsInstalled || typeof MX.showPage !== 'function') return;
     _guardsInstalled = true;
@@ -347,7 +417,9 @@
       return origShowPage.apply(this, args);
     };
     window.addEventListener('beforeunload', function (e) {
-      if (!_hasUnsaved()) return;
+      // Fermeture de l'onglet du navigateur : un enregistrement V2 encore en
+      // cours (même éditeur fermé) serait interrompu — avertissement natif.
+      if (!_hasUnsaved() && !_v2AnySaving()) return;
       e.preventDefault();
       e.returnValue = '';
     });
@@ -649,14 +721,23 @@
     catch (e) { _edError = e.message; _repaintEditor(); _scrollTop(); return; }
     _saving = true; _repaintEditor();
     try {
-      if (!_draft.id) {
-        await MX.DB.addWeekTemplate(clean, _actor());
-        MX.toast('Semaine type créée');
+      // UN SEUL MODÈLE ACTIF : si la case « active » demanderait un deuxième modèle
+      // actif, l'enregistrement se fait SANS l'activer ; l'activation passe ensuite
+      // par la confirmation habituelle (les autres seront désactivés).
+      const editedId = _draft.id;
+      const wasActive = editedId ? (_byId(editedId) || {}).active !== false : false;
+      const wantsActive = clean.active !== false && !wasActive && _othersActive(editedId).length > 0;
+      if (wantsActive) clean.active = false;
+      let newId = editedId;
+      if (!editedId) {
+        newId = await MX.DB.addWeekTemplate(clean, _actor());
+        MX.toast(wantsActive ? 'Semaine type créée (désactivée : une seule semaine type peut être active)' : 'Semaine type créée');
       } else {
-        await MX.DB.updateWeekTemplate(_draft.id, Object.assign({}, clean, { version: _draft.version }), _actor());
+        await MX.DB.updateWeekTemplate(editedId, Object.assign({}, clean, { version: _draft.version }), _actor());
         MX.toast('Semaine type enregistrée');
       }
       _saving = false; _dirty = false; _draft = null; _view = 'list'; _paint(); _scrollTop();
+      if (wantsActive) setTimeout(() => { if (_byId(newId)) setActive(newId, true); }, 400);
     } catch (e) {
       _saving = false;
       if (e && e.code === 'version-conflict') _conflict = e.message;
@@ -679,10 +760,518 @@
   function cancelEdit() { confirmLeave(() => { _draft = null; _view = 'list'; _paint(); _scrollTop(); }); }
   // Garde-fou modifications non enregistrées (aussi appelé au changement d'onglet).
   function confirmLeave(proceed) {
+    if (_view === 'edit2') {
+      // V2 : tout est enregistré immédiatement. Un enregistrement EN COURS n'est
+      // jamais annulé : il se termine en arrière-plan (R2). Seul un échec déjà
+      // affiché mérite une confirmation (jamais d'abandon silencieux).
+      if (!_v2HasErrors()) {
+        const bg = _v2HasUnsaved();
+        _closeEditor2(); proceed();
+        if (bg) MX.toast('Enregistrement en cours : il se termine en arrière-plan. Vous serez prévenu en cas d\'échec.');
+        return true;
+      }
+      MX.showModal('Quitter malgré tout ?', 'Une modification n\'a pas pu être enregistrée. Si vous quittez, elle sera abandonnée (non enregistrée). Les enregistrements encore en cours, eux, se poursuivent.',
+        [{ label: 'Quitter', cls: 'confirm', fn: () => { _closeEditor2(); proceed(); } }, { label: 'Rester', cls: 'cancel' }]);
+      return false;
+    }
     if (_view !== 'edit' || !_dirty) { proceed(); return true; }
     MX.showModal('Abandonner les modifications ?', 'Les changements non enregistrés de cette semaine type seront perdus.',
       [{ label: 'Abandonner', cls: 'confirm', fn: () => { _dirty = false; _draft = null; _view = 'list'; proceed(); } }, { label: 'Continuer l\'édition', cls: 'cancel' }]);
     return false;
+  }
+
+  // ══ ÉDITEUR SEMAINE TYPE V2 — grille 7 jours, comme le Planning semaine ══
+  // Chaque action (ajouter, modifier, supprimer, déplacer, réordonner, activer
+  // un poste, régler un poste) est ENREGISTRÉE IMMÉDIATEMENT par
+  // MX.DB.updateWeekTemplateMission (transaction qui relit la dernière version :
+  // deux responsables sur deux postes différents ne perdent rien). Une action en
+  // cours est affichée « Enregistrement… » ; un échec est affiché clairement
+  // (bandeau rouge + « Réessayer ») et la modification n'est JAMAIS présentée
+  // comme enregistrée. Le Planning semaine réel (gestion-semaine-tech.js) n'est
+  // ni modifié ni appelé : seul son style visuel est repris.
+  // Soir week/JFL : UNE liste commune, affichée sur la carte du samedi ET du
+  // dimanche (et servie les jours fériés) — modifier l'une modifie l'autre.
+  const _v2 = { id: null, pending: {}, error: '', editing: null, adding: null, drag: null, stale: false, seq: 0 };
+  const ROLE_ORDER = ['matin', 'journee', 'soir'];
+
+  function _v2Reference() {
+    // Semaine type V2 de référence : active d'abord, puis la plus récente non archivée.
+    const v2 = _list.filter(t => t.archived !== true && _isV2(t));
+    return v2.find(t => t.active !== false) || v2[0] || null;
+  }
+  function _v2Tpl() {
+    const raw = _byId(_v2.id);
+    if (!raw) return null;
+    try { return MX.DB.normalizeWeekTemplate(_clone(raw)); } catch (e) { return { __error: e.message }; }
+  }
+  // R2 — Les opérations en cours sont suivies PAR SEMAINE TYPE (_v2Stores), pas
+  // par ouverture de l'éditeur : quitter l'éditeur n'annule ni n'efface un
+  // enregistrement en cours ; il se termine en arrière-plan (succès silencieux,
+  // échec RÉEL notifié et conservé pour « Réessayer » au retour dans l'éditeur).
+  // _v2Gen invalide les réponses d'une session close (aucune fuite d'état).
+  let _v2Gen = 0;
+  const _v2Stores = {};
+  function _v2StoreFor(id) { return id ? (_v2Stores[id] || (_v2Stores[id] = {})) : {}; }
+  function _v2AnySaving() { return Object.keys(_v2Stores).some(id => Object.values(_v2Stores[id]).some(p => p.status === 'saving')); }
+  function _v2ErrorText(store) {
+    const e = Object.values(store || {}).find(p => p.status === 'error');
+    return e ? 'Échec de l\'enregistrement : ' + (e.msg || 'Erreur inattendue.') + ' La modification n\'a PAS été enregistrée.' : '';
+  }
+  function _v2Refresh(store) {
+    if (_view !== 'edit2' || _v2.pending !== store) return;   // éditeur fermé ou autre semaine type : rien à redessiner
+    if (_v2Busy()) _v2.stale = true; else _repaint2();
+  }
+  function _v2FindM(t, id) {
+    if (!t || t.__error || !id) return null;
+    for (const c of (t.columns || [])) { const m = c.role === 'jfl' && (c.missions || []).find(x => x.id === id); if (m) return m; }
+    for (const d of Object.keys(t.days || {})) for (const k of Object.keys(t.days[d] || {})) { const m = ((t.days[d][k] || {}).missions || []).find(x => x.id === id); if (m) return m; }
+    return null;
+  }
+  // Libellé lisible d'une opération (liste des échecs).
+  function _v2OpLabel(op) {
+    const o = op || {};
+    const m = o.missionId ? _v2FindM(_v2Tpl(), o.missionId) : null;
+    const txt = o.text || (m && m.text) || '';
+    const q = txt ? ' de « ' + txt + ' »' : ' d\'une tâche';
+    switch (o.type) {
+      case 'add': return 'Ajout' + q;
+      case 'edit': return 'Modification' + q;
+      case 'remove': return txt ? 'Suppression' + q : '';
+      case 'move': return txt ? 'Déplacement' + q : '';
+      case 'toggle': return 'Activation / désactivation d\'un poste';
+      case 'meta': return 'Nom ou description de la semaine type';
+      case 'column': return 'Réglage d\'un poste';
+    }
+    return '';
+  }
+  function _v2HasUnsaved() { return Object.values(_v2.pending).some(p => p.status === 'saving' || p.status === 'error'); }
+  function _v2HasErrors() { return Object.values(_v2.pending).some(p => p.status === 'error'); }
+  // Saisie ou glisser en cours : aucun redessin (il serait perdu / interromprait
+  // le glisser) — reporté à la fin de l'action (_v2.stale).
+  function _v2Busy() { return _v2InputActive() || !!_v2.drag; }
+  function _v2InputActive() {
+    const a = document.activeElement;
+    return !!(a && a.closest && a.closest('#wt2-root') && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'));
+  }
+  function _openEditor2(id) {
+    // Retour dans l'éditeur : on retrouve les enregistrements encore en cours et
+    // les échecs survenus après la fermeture (avec « Réessayer »).
+    const store = _v2StoreFor(id);
+    Object.assign(_v2, { id, pending: store, error: _v2ErrorText(store), editing: null, adding: null, drag: null, stale: false });
+    _view = 'edit2';
+    _paint(); _scrollTop();
+  }
+  function _closeEditor2() {
+    // Échecs déjà affichés : abandonnés à la sortie (confirmé par l'utilisateur).
+    // Enregistrements EN COURS : conservés, ils se terminent en arrière-plan.
+    const id = _v2.id, store = _v2.pending;
+    Object.keys(store).forEach(k => { if (store[k].status === 'error') delete store[k]; });
+    if (id && _v2Stores[id] === store && !Object.keys(store).length) delete _v2Stores[id];
+    Object.assign(_v2, { id: null, pending: {}, error: '', editing: null, adding: null, drag: null, stale: false });
+    _view = 'list';
+  }
+  function closeEditor2() { confirmLeave(() => { _paint(); _scrollTop(); }); }
+  function _repaint2(focusSel) {
+    const mc = document.getElementById('main-content');
+    const st = mc ? mc.scrollTop : 0;
+    _v2.stale = false;
+    _paint();
+    if (mc) mc.scrollTop = st;
+    if (focusSel) { const f = document.querySelector(focusSel); if (f) { f.focus(); if (f.select && f.value) f.select(); } }
+  }
+  function _v2Msg(e) {
+    const code = (e && e.code) || '';
+    if (code === 'unavailable' || /offline|network|réseau|fetch/i.test((e && e.message) || '')) return 'Connexion impossible avec le serveur.';
+    if (code === 'permission-denied') return 'Action refusée : droits insuffisants ou session expirée.';
+    return (e && e.message) || 'Erreur inattendue.';
+  }
+
+  // Exécute UNE opération et suit son état (key = identifiant de l'état affiché).
+  // R2 : la semaine type, son suivi (store) et la session sont capturés au
+  // lancement — la réponse est rangée au bon endroit même si l'éditeur a été
+  // fermé, rouvert ou remplacé entre-temps (jamais de faux échec, jamais d'erreur JS).
+  async function _v2Run(key, op) {
+    if (!_can()) return _deny();
+    const tplId = _v2.id, store = _v2.pending, gen = _v2Gen;
+    if (!tplId) return false;
+    const prev = store[key];
+    const entry = { status: 'saving', op, retry: !!(prev && prev.status === 'error'), label: _v2OpLabel(op) || (prev && prev.label) || '' };
+    store[key] = entry;
+    _v2.error = _v2ErrorText(store);
+    if (_view === 'edit2') _repaint2();   // affichage immédiat de « Enregistrement… » (comportement d'origine)
+    let res = null, err = null;
+    try { res = await MX.DB.updateWeekTemplateMission(tplId, op, _actor()); } catch (e) { err = e; }
+    if (gen !== _v2Gen) return !err;   // session changée : rien à afficher pour le nouvel utilisateur
+    if (!err) {
+      entry.status = 'saved';
+      // R3 : nouvel essai d'une opération qui avait en fait DÉJÀ abouti (réponse
+      // perdue) — rien n'est écrit une seconde fois, et on le dit clairement.
+      if (entry.retry && res && res.unchanged) { entry.already = true; MX.toast('Déjà enregistrée : la modification avait bien été prise en compte'); }
+      // L'état « enregistré » disparaît peu après (la mise à jour en direct
+      // affiche alors la donnée enregistrée).
+      setTimeout(() => { if (gen === _v2Gen && store[key] === entry) { delete store[key]; _v2Refresh(store); } }, 1200);
+    } else {
+      entry.status = 'error'; entry.msg = _v2Msg(err);
+      const visible = _view === 'edit2' && _v2.pending === store;
+      if (!visible && store[key] === entry && !_v2Stores[tplId]) _v2Stores[tplId] = store; // conservé pour « Réessayer » au retour
+      const t = _byId(tplId);
+      MX.toast(visible ? 'Modification NON enregistrée' : 'Modification NON enregistrée' + (t && t.name ? ' (semaine type « ' + t.name + ' »)' : '') + ' — rouvrez la semaine type pour réessayer', true);
+    }
+    if (_v2.pending === store) _v2.error = _v2ErrorText(store);
+    _v2Refresh(store);
+    return !err;
+  }
+  // R3 : « Réessayer » ne relance QUE une opération en échec — un second clic
+  // (opération déjà relancée, état « Enregistrement… ») est ignoré. L'opération
+  // est rejouée telle quelle : ajout par identifiant (jamais en double),
+  // suppression et déplacement idempotents (jamais exécutés deux fois).
+  function _v2Retry(key) { const p = _v2.pending[key]; if (!p || p.status !== 'error') return; _v2Run(key, p.op); }
+  function _v2Dismiss(key) { const p = _v2.pending[key]; if (!p || p.status !== 'error') return; delete _v2.pending[key]; _v2.error = _v2ErrorText(_v2.pending); _repaint2(); }
+
+  // ── Rendu ──
+  function _renderEditor2() {
+    const t = _v2Tpl();
+    if (!t) return '<div class="wt-wrap"><div class="wt-empty">' + (_loaded ? '<i class="fas fa-spinner fa-spin"></i> Chargement de la semaine type…' : 'Chargement…') + '</div><div class="wt-hd-actions"><button type="button" class="wt-btn" onclick="MX.Pages.WeekTpl.closeEditor2()"><i class="fas fa-arrow-left"></i> Retour</button></div></div>';
+    if (t.__error) return '<div class="wt-wrap"><div class="wt-alert is-error"><i class="fas fa-circle-exclamation"></i><div>' + esc(t.__error) + '</div></div></div>';
+    const raw = _byId(_v2.id);
+    const st = _status(raw);
+    const s = _cellStats(t);
+    let h = '<div class="wt-wrap wt2" id="wt2-root" data-tpl="' + esc(_v2.id) + '">';
+    h += '<div class="wt-ed-top"><button type="button" class="wt-btn wt-btn--ghost" onclick="MX.Pages.WeekTpl.closeEditor2()"><i class="fas fa-arrow-left"></i> Retour</button>'
+      + '<div class="wt-ttl"><i class="fas fa-calendar-week"></i> Semaine type</div>'
+      + '<span class="wt2-saved" id="wt2-state">' + (_v2HasUnsaved() ? '<i class="fas fa-spinner fa-spin"></i> Enregistrement…' : '<i class="fas fa-check"></i> Enregistrement automatique') + '</span></div>';
+    if (_v2.error) {
+      // R3 — échecs SANS ligne visible pour « Réessayer » (réglage, nom, ou tâche
+      // qui n'apparaît plus : ex. suppression dont seule la réponse a été perdue) :
+      // listés ici, chacun avec « Réessayer » / « Abandonner ».
+      const orphans = Object.keys(_v2.pending).filter(k => {
+        const p = _v2.pending[k];
+        if (p.status !== 'error') return false;
+        const o = p.op || {};
+        if (o.type === 'add') return !!_v2FindM(t, o.missionId);          // la ligne « Non enregistrée » n'est plus affichée
+        if (k.indexOf('m:') === 0) return !_v2FindM(t, o.missionId);      // la tâche n'est plus affichée
+        return true;
+      });
+      h += '<div class="wt-alert is-error" id="wt2-error" role="alert"><i class="fas fa-triangle-exclamation"></i><div>' + esc(_v2.error)
+        + (orphans.length ? '<div class="wt2-err-list">' + orphans.map(k => {
+          const p = _v2.pending[k];
+          return '<div class="wt2-err-item" data-pending="' + esc(k) + '"><span>' + esc(p.label || 'Modification') + '</span>'
+            + '<button type="button" class="wt-btn wt-btn--sm" onclick="this.disabled=true;MX.Pages.WeekTpl._v2Retry(\'' + esc(k) + '\')">Réessayer</button>'
+            + '<button type="button" class="wt-icon-btn" title="Abandonner" onclick="MX.Pages.WeekTpl._v2Dismiss(\'' + esc(k) + '\')"><i class="fas fa-xmark"></i></button></div>';
+        }).join('') + '</div>' : '')
+        + '</div></div>';
+    }
+    h += '<div class="wt2-meta">'
+      + '<label class="wt-lbl" for="wt2-name">Nom</label><input id="wt2-name" class="fi" maxlength="80" value="' + esc(t.name) + '" onchange="MX.Pages.WeekTpl._v2Meta(\'name\',this.value)">'
+      + '<label class="wt-lbl" for="wt2-desc">Description <span>(facultatif)</span></label><input id="wt2-desc" class="fi" maxlength="300" value="' + esc(t.description || '') + '" onchange="MX.Pages.WeekTpl._v2Meta(\'description\',this.value)">'
+      + '<div class="wt2-meta-line"><span class="wt-pill ' + (st === 'active' ? 'is-active">Active' : st === 'inactive' ? 'is-inactive">Désactivée' : 'is-archived">Archivée') + '</span>'
+      + '<span><b>' + s.missions + '</b> missions</span>'
+      + '<span class="wt2-legend"><i class="fas fa-link"></i> Soir week/JFL : liste commune aux samedis, dimanches et jours fériés</span></div>'
+      + '</div>';
+    h += _renderPostSettings2(t);
+    h += _renderGrid2(t, false);
+    h += '</div>';
+    return h;
+  }
+  function _renderPostSettings2(t) {
+    let h = '<details class="wt2-settings"><summary><i class="fas fa-sliders"></i> Réglages des postes (nom, horaires, couleur)</summary><div class="wt2-settings-body">';
+    t.columns.forEach(c => {
+      const k = esc(c.key);
+      h += '<div class="wt2-set-row" style="--wt-col:' + _safeColor(c.color) + '" data-col="' + k + '">'
+        + '<input class="fi fi-sm" maxlength="60" value="' + esc(c.name) + '" aria-label="Nom du poste" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'name\',this.value)">'
+        + '<input type="time" class="fi fi-sm" value="' + esc(c.start) + '" aria-label="Début" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'start\',this.value)">'
+        + '<input type="time" class="fi fi-sm" value="' + esc(c.end) + '" aria-label="Fin" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'end\',this.value)">'
+        + '<div class="wt-palette" role="radiogroup" aria-label="Couleur">' + PALETTE.concat(['#9CA3AF']).filter((p, i, a) => a.indexOf(p) === i).map(p =>
+          '<button type="button" role="radio" aria-checked="' + (p.toLowerCase() === String(c.color).toLowerCase()) + '" class="wt-swatch' + (p.toLowerCase() === String(c.color).toLowerCase() ? ' is-sel' : '') + '" style="background:' + p + '" title="' + p + '" onclick="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'color\',\'' + p + '\')"></button>').join('') + '</div>'
+        + '</div>';
+    });
+    return h + '<div class="wt-sec-help">Ces réglages sont propres à la semaine type : les modèles de créneaux ne sont pas modifiés.</div></div></details>';
+  }
+  function _renderGrid2(t, readOnly) {
+    const colsByRole = {};
+    t.columns.forEach(c => { colsByRole[c.role] = c; });
+    let h = '<div class="wt2-grid' + (readOnly ? ' is-ro' : '') + '">';
+    _days().forEach(d => {
+      h += '<section class="wt2-day" data-day="' + esc(d.id) + '"><div class="wt2-day-hd">' + esc(d.l) + (d.we ? '<span class="wt2-we">Week-end</span>' : '') + '</div>';
+      if (d.we) {
+        if (colsByRole.jfl) h += _renderCard2(t, d.id, colsByRole.jfl, readOnly);
+      } else {
+        ROLE_ORDER.forEach(r => { if (colsByRole[r]) h += _renderCard2(t, d.id, colsByRole[r], readOnly); });
+      }
+      h += '</section>';
+    });
+    return h + '</div>';
+  }
+  function _renderCard2(t, dayId, col, readOnly) {
+    const shared = col.role === 'jfl';
+    const cell = (t.days[dayId] && t.days[dayId][col.key]) || { active: false, missions: [] };
+    const list = shared ? (col.missions || []) : (cell.missions || []);
+    const active = cell.active === true;
+    const k = esc(col.key), dd = esc(dayId);
+    let h = '<div class="wt2-card' + (active ? '' : ' is-off') + (shared ? ' is-shared' : '') + '" style="--wt-col:' + _safeColor(col.color) + '" data-day="' + dd + '" data-col="' + k + '" data-role="' + esc(col.role) + '"'
+      + (readOnly ? '' : ' ondragover="MX.Pages.WeekTpl._v2DragOver(event)" ondragleave="MX.Pages.WeekTpl._v2DragLeave(event)" ondrop="MX.Pages.WeekTpl._v2Drop(event,\'' + dd + '\',\'' + k + '\',-1)"') + '>';
+    h += '<div class="wt2-card-hd' + (!shared && !readOnly ? ' has-switch' : '') + '"><span class="wt2-ico">' + esc(col.icon || '') + '</span><span class="wt2-name">' + esc(col.name) + '</span>'
+      + (!shared && !readOnly ? '<label class="wt-switch wt-switch--sm" title="Poste actif ce jour-là"><input type="checkbox" ' + (active ? 'checked' : '') + ' aria-label="' + esc(col.name) + ' actif le ' + dd + '" onchange="MX.Pages.WeekTpl._v2Toggle(\'' + dd + '\',\'' + k + '\',this.checked)"><span></span></label>' : '')
+      + '</div>';
+    h += '<div class="wt2-hours">' + esc(_hours(col)) + '</div>';
+    if (shared) h += '<div class="wt2-shared" title="Même liste le samedi, le dimanche et les jours fériés"><i class="fas fa-link"></i> Liste commune · samedi, dimanche, jours fériés</div>';
+    if (!active && !shared) h += '<div class="wt2-off">Poste inactif ce jour : il ne sera pas créé.</div>';
+    h += '<div class="wt2-tasks">';
+    if (!list.length && !readOnly) h += '<div class="wt2-none">Aucune tâche</div>';
+    if (!list.length && readOnly) h += '<div class="wt2-none">Aucune tâche</div>';
+    list.forEach((m, i) => { h += _renderTask2(m, i, dayId, col, readOnly, shared); });
+    // Ajouts en cours / en échec (pas encore présents dans les données enregistrées).
+    Object.keys(_v2.pending).forEach(key => {
+      const p = _v2.pending[key];
+      if (!p.op || p.op.type !== 'add' || p.op.colKey !== col.key || (!shared && p.op.dayId !== dayId)) return;
+      if (list.some(m => m.id === p.op.missionId)) return;   // déjà visible dans les données enregistrées
+      h += '<div class="wt2-task is-' + p.status + '" data-pending="' + esc(key) + '"><span class="wt2-text">' + esc(p.op.text) + '</span>'
+        + (p.status === 'saved' ? '<span class="wt2-badge is-ok"><i class="fas fa-check"></i>' + (p.already ? ' Déjà enregistrée' : '') + '</span>'
+          : p.status === 'saving' ? '<span class="wt2-badge"><i class="fas fa-spinner fa-spin"></i> Enregistrement…</span>'
+          : '<span class="wt2-badge is-err" role="alert"><i class="fas fa-triangle-exclamation"></i> Non enregistrée</span>'
+          + '<button type="button" class="wt-btn wt-btn--sm" onclick="this.disabled=true;MX.Pages.WeekTpl._v2Retry(\'' + esc(key) + '\')">Réessayer</button>'
+          + '<button type="button" class="wt-icon-btn" title="Abandonner" onclick="MX.Pages.WeekTpl._v2Dismiss(\'' + esc(key) + '\')"><i class="fas fa-xmark"></i></button>')
+        + '</div>';
+    });
+    h += '</div>';
+    if (!readOnly) {
+      const isAdding = _v2.adding && _v2.adding.colKey === col.key && _v2.adding.dayId === dayId;
+      if (isAdding) {
+        h += '<div class="wt2-add"><input id="wt2-add-input" class="fi fi-sm" maxlength="200" placeholder="Nom de la tâche…" aria-label="Nouvelle tâche"'
+          + ' onkeydown="if(event.key===\'Enter\'){event.preventDefault();MX.Pages.WeekTpl._v2AddCommit()}else if(event.key===\'Escape\'){event.preventDefault();MX.Pages.WeekTpl._v2AddCancel()}">'
+          + '<button type="button" class="wt-btn wt-btn--primary wt-btn--sm" onclick="MX.Pages.WeekTpl._v2AddCommit()"><i class="fas fa-check"></i></button>'
+          + '<button type="button" class="wt-icon-btn" title="Fermer" onclick="MX.Pages.WeekTpl._v2AddCancel()"><i class="fas fa-xmark"></i></button></div>';
+      } else {
+        h += '<button type="button" class="wt2-add-btn" onclick="MX.Pages.WeekTpl._v2AddOpen(\'' + dd + '\',\'' + k + '\')"><i class="fas fa-plus"></i> Ajouter une tâche</button>';
+      }
+    }
+    return h + '</div>';
+  }
+  function _renderTask2(m, i, dayId, col, readOnly, shared) {
+    const mid = esc(m.id);
+    const p = _v2.pending['m:' + m.id];
+    if (readOnly) return '<div class="wt2-task"><span class="wt2-text">' + esc(m.text) + '</span></div>';
+    if (_v2.editing === m.id) {
+      return '<div class="wt2-task is-editing"><input id="wt2-edit-input" class="fi fi-sm" maxlength="200" value="' + esc(m.text) + '" aria-label="Modifier la tâche"'
+        + ' onkeydown="if(event.key===\'Enter\'){event.preventDefault();MX.Pages.WeekTpl._v2EditCommit(\'' + mid + '\')}else if(event.key===\'Escape\'){event.preventDefault();MX.Pages.WeekTpl._v2EditCancel()}">'
+        + '<button type="button" class="wt-btn wt-btn--primary wt-btn--sm" title="Enregistrer" onclick="MX.Pages.WeekTpl._v2EditCommit(\'' + mid + '\')"><i class="fas fa-check"></i></button>'
+        + '<button type="button" class="wt-icon-btn" title="Annuler" onclick="MX.Pages.WeekTpl._v2EditCancel()"><i class="fas fa-xmark"></i></button></div>';
+    }
+    const shown = p && p.op && p.op.type === 'edit' && p.status !== 'saved' ? p.op.text : m.text;
+    const cls = p ? ' is-' + p.status : '';
+    // Glisser-déposer PAR LA POIGNÉE uniquement (aucun glisser accidentel en
+    // cliquant sur le texte ou un bouton) ; toute la ligne reste une cible de dépôt.
+    let h = '<div class="wt2-task' + cls + '" data-mid="' + mid + '" data-index="' + i + '"'
+      + ' ondragover="MX.Pages.WeekTpl._v2DragOver(event)" ondrop="event.stopPropagation();MX.Pages.WeekTpl._v2Drop(event,\'' + esc(dayId) + '\',\'' + esc(col.key) + '\',' + i + ')">'
+      + '<span class="wt2-grip" draggable="true" title="Glisser pour réordonner ou déplacer" aria-hidden="true"'
+      + ' ondragstart="MX.Pages.WeekTpl._v2DragStart(event,\'' + mid + '\',' + (shared ? 'true' : 'false') + ')" ondragend="MX.Pages.WeekTpl._v2DragEnd()"><i class="fas fa-grip-vertical"></i></span>'
+      + '<span class="wt2-text">' + esc(shown) + '</span>';
+    // Nouvel essai en cours : état « Enregistrement… » explicite (le bouton
+    // « Réessayer » disparaît, aucun second lancement possible).
+    if (p && p.status === 'saving') h += '<span class="wt2-badge" title="Enregistrement…"><i class="fas fa-spinner fa-spin"></i>' + (p.retry ? ' Enregistrement…' : '') + '</span>';
+    if (p && p.status === 'saved' && p.already) h += '<span class="wt2-badge is-ok"><i class="fas fa-check"></i> Déjà enregistrée</span>';
+    if (p && p.status === 'error') {
+      h += '<span class="wt2-badge is-err" role="alert" title="' + esc(p.msg || '') + '"><i class="fas fa-triangle-exclamation"></i> Non enregistré</span>'
+        + '<button type="button" class="wt-btn wt-btn--sm" onclick="this.disabled=true;MX.Pages.WeekTpl._v2Retry(\'m:' + mid + '\')">Réessayer</button>'
+        + '<button type="button" class="wt-icon-btn" title="Abandonner" onclick="MX.Pages.WeekTpl._v2Dismiss(\'m:' + mid + '\')"><i class="fas fa-xmark"></i></button>';
+    } else {
+      // Ordinateur : bouton « ⋯ » ouvrant le menu d'actions (aucune place prise dans
+      // les colonnes étroites). Téléphone : actions toujours visibles (CSS).
+      h += '<button type="button" class="wt-icon-btn wt2-more" title="Actions" aria-label="Actions sur la tâche" aria-haspopup="true" onclick="MX.Pages.WeekTpl._v2Menu(event,\'' + mid + '\')"><i class="fas fa-ellipsis"></i></button>'
+        + '<span class="wt2-acts">'
+        + '<button type="button" class="wt-icon-btn" title="Modifier" aria-label="Modifier la tâche" onclick="MX.Pages.WeekTpl._v2EditOpen(\'' + mid + '\')"><i class="fas fa-pen"></i></button>'
+        + '<button type="button" class="wt-icon-btn" title="Déplacer vers…" aria-label="Déplacer la tâche" onclick="MX.Pages.WeekTpl._v2MoveMenu(\'' + mid + '\')"><i class="fas fa-arrows-up-down-left-right"></i></button>'
+        + '<button type="button" class="wt-icon-btn" title="Supprimer" aria-label="Supprimer la tâche" onclick="MX.Pages.WeekTpl._v2Remove(\'' + mid + '\')"><i class="fas fa-trash"></i></button>'
+        + '</span>';
+    }
+    return h + '</div>';
+  }
+
+  // ── Actions ──
+  function _v2Find(missionId) {
+    const t = _v2Tpl(); if (!t || t.__error) return null;
+    for (const c of t.columns) {
+      if (c.role === 'jfl') { const i = (c.missions || []).findIndex(m => m.id === missionId); if (i !== -1) return { t, col: c, dayId: null, index: i, mission: c.missions[i], shared: true }; }
+    }
+    for (const d of _days()) for (const c of t.columns) {
+      const cell = t.days[d.id] && t.days[d.id][c.key];
+      const i = cell ? (cell.missions || []).findIndex(m => m.id === missionId) : -1;
+      if (i !== -1) return { t, col: c, dayId: d.id, index: i, mission: cell.missions[i], shared: false };
+    }
+    return null;
+  }
+  // Menu « ⋯ » d'une tâche (ordinateur) : un seul ouvert à la fois ; fermé par
+  // un clic ailleurs ou Échap.
+  function _v2Menu(ev, missionId) {
+    if (ev) ev.stopPropagation();
+    const row = document.querySelector('.wt2-task[data-mid="' + missionId + '"]');
+    const open = row && !row.classList.contains('is-open');
+    document.querySelectorAll('.wt2-task.is-open').forEach(r => r.classList.remove('is-open'));
+    if (open) row.classList.add('is-open');
+  }
+  document.addEventListener('click', (e) => { if (!(e.target.closest && e.target.closest('.wt2-more'))) document.querySelectorAll('.wt2-task.is-open').forEach(r => r.classList.remove('is-open')); }, true);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') document.querySelectorAll('.wt2-task.is-open').forEach(r => r.classList.remove('is-open')); });
+  function _v2AddOpen(dayId, colKey) { _v2.adding = { dayId, colKey }; _v2.editing = null; _repaint2('#wt2-add-input'); }
+  function _v2AddCancel() { _v2.adding = null; _repaint2(); }
+  function _v2AddCommit() {
+    const inp = document.getElementById('wt2-add-input');
+    const text = inp ? inp.value.trim() : '';
+    if (!text || !_v2.adding) { if (inp) inp.focus(); return; }
+    const missionId = MX.uuid();
+    const a = _v2.adding;
+    if (inp) inp.value = '';
+    // La saisie reste ouverte pour enchaîner plusieurs tâches ; l'ajout est
+    // affiché « Enregistrement… » jusqu'à confirmation du serveur.
+    _v2Run('add:' + missionId, { type: 'add', dayId: a.dayId, colKey: a.colKey, text, missionId }).then(() => {
+      const f = document.getElementById('wt2-add-input'); if (f) f.focus();
+    });
+    setTimeout(() => { const f = document.getElementById('wt2-add-input'); if (f) f.focus(); }, 0);
+  }
+  function _v2EditOpen(missionId) { _v2.editing = missionId; _v2.adding = null; _repaint2('#wt2-edit-input'); }
+  function _v2EditCancel() { _v2.editing = null; _repaint2(); }
+  function _v2EditCommit(missionId) {
+    const inp = document.getElementById('wt2-edit-input');
+    const text = inp ? inp.value.trim() : '';
+    const f = _v2Find(missionId);
+    _v2.editing = null;
+    if (!f || !text || text === f.mission.text) { if (!text) MX.toast('Le texte de la tâche est obligatoire', true); _repaint2(); return; }
+    _v2Run('m:' + missionId, { type: 'edit', missionId, text });
+  }
+  function _v2Remove(missionId) {
+    const f = _v2Find(missionId); if (!f) return;
+    const where = f.shared ? 'de la liste commune Soir week/JFL (samedi, dimanche et jours fériés)' : 'du ' + f.dayId + ' · ' + f.col.name;
+    MX.showModal('Supprimer cette tâche ?', '« ' + f.mission.text + ' » sera retirée ' + where + ' de la semaine type. Les semaines déjà préparées ne sont pas modifiées.',
+      [{ label: '<i class="fas fa-trash"></i> Supprimer', cls: 'confirm', fn: () => _v2Run('m:' + missionId, { type: 'remove', missionId }) }, { label: 'Annuler', cls: 'cancel' }]);
+  }
+  function _v2Toggle(dayId, colKey, on) { _v2Run('t:' + dayId + ':' + colKey, { type: 'toggle', dayId, colKey, active: !!on }); }
+  function _v2Meta(field, value) { _v2Run('meta:' + field, { type: 'meta', [field]: value }); }
+  function _v2Col(colKey, field, value) { _v2Run('col:' + colKey + ':' + field, Object.assign({ type: 'column', colKey }, { [field]: value })); }
+
+  // Déplacement (glisser-déposer et menu) : confirmation explicite si la tâche
+  // QUITTE la liste commune Soir week/JFL (retirée du samedi, du dimanche et des
+  // jours fériés).
+  function _v2DoMove(missionId, toDayId, toColKey, toIndex) {
+    const f = _v2Find(missionId); if (!f) return;
+    const t = f.t;
+    const target = t.columns.find(c => c.key === toColKey);
+    if (!target) return;
+    const sameList = (f.shared && target.role === 'jfl') || (!f.shared && f.col.key === toColKey && f.dayId === toDayId);
+    const op = { type: 'move', missionId, toDayId, toColKey };
+    if (sameList) {
+      // Position FINALE après retrait de la tâche de sa place actuelle.
+      const len = _v2ListLen(t, toDayId, target);
+      const fin = toIndex < 0 ? len - 1 : (toIndex > f.index ? toIndex - 1 : toIndex);
+      if (fin === f.index) return;                          // aucun changement
+      op.toIndex = fin;
+    } else if (toIndex >= 0) {
+      op.toIndex = toIndex;
+    }
+    const run = () => _v2Run('m:' + missionId, op);
+    if (f.shared && target.role !== 'jfl') {
+      MX.showModal('Retirer de la liste commune Soir week/JFL ?',
+        '« ' + f.mission.text + ' » sera RETIRÉE de toute la configuration commune Soir week/JFL : elle ne sera plus prévue ni le samedi, ni le dimanche, ni les jours fériés. Elle sera placée dans ' + toDayId + ' · ' + target.name + '.',
+        [{ label: 'Déplacer', cls: 'confirm', fn: run }, { label: 'Annuler', cls: 'cancel' }]);
+      return;
+    }
+    run();
+  }
+  function _v2ListLen(t, dayId, col) { return col.role === 'jfl' ? (col.missions || []).length : ((t.days[dayId] && t.days[dayId][col.key] && t.days[dayId][col.key].missions) || []).length; }
+  // Sécurité : si le navigateur ne signale jamais la fin d'un glisser (pointeur
+  // sorti de la fenêtre…), l'éditeur est libéré après 5 s sans mouvement de
+  // glisser — il ne reste jamais bloqué sans mise à jour.
+  let _v2DragWatch = null;
+  document.addEventListener('dragover', () => { if (_v2.drag) _v2.drag.lastOver = Date.now(); }, true);
+  function _v2DragStart(ev, missionId, shared) {
+    _v2.drag = { missionId, shared, lastOver: Date.now() };
+    clearInterval(_v2DragWatch);
+    _v2DragWatch = setInterval(() => {
+      if (!_v2.drag) { clearInterval(_v2DragWatch); return; }
+      if (Date.now() - _v2.drag.lastOver > 5000) { clearInterval(_v2DragWatch); _v2DragEnd(); }
+    }, 1000);
+    try { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', missionId); } catch (e) { /* navigateurs anciens */ }
+    const root = document.getElementById('wt2-root'); if (root) root.classList.add('is-dragging');
+  }
+  // Fin du glisser (événement émis par la poignée d'origine, APRÈS le dépôt) :
+  // le déplacement mémorisé au dépôt n'est exécuté qu'ici — la grille n'est
+  // jamais redessinée pendant que le navigateur termine son glisser.
+  function _v2DragEnd() {
+    const d = _v2.drag;
+    _v2.drag = null;
+    document.querySelectorAll('.wt2-card.is-over').forEach(el => el.classList.remove('is-over'));
+    const root = document.getElementById('wt2-root'); if (root) root.classList.remove('is-dragging');
+    if (d && d.drop) { _v2DoMove(d.missionId, d.drop.dayId, d.drop.colKey, d.drop.index); return; }
+    // Glisser abandonné (lâché hors cible) : appliquer le redessin reporté.
+    if (d && _v2.stale) setTimeout(() => { if (_view === 'edit2' && !_v2Busy() && _v2.stale) _repaint2(); }, 0);
+  }
+  function _v2DragOver(ev) {
+    if (!_v2.drag) return;
+    ev.preventDefault();
+    const card = ev.target && ev.target.closest && ev.target.closest('.wt2-card');
+    if (card) card.classList.add('is-over');
+  }
+  function _v2DragLeave(ev) {
+    const card = ev.currentTarget;
+    if (card && (!ev.relatedTarget || !card.contains(ev.relatedTarget))) card.classList.remove('is-over');
+  }
+  function _v2Drop(ev, dayId, colKey, index) {
+    if (!_v2.drag) return;
+    ev.preventDefault();
+    // Destination mémorisée ; le déplacement est exécuté à la fin du glisser
+    // (_v2DragEnd). Sécurité : si la fin n'est jamais signalée, on termine ici.
+    const drag = _v2.drag;
+    drag.drop = { dayId, colKey, index: typeof index === 'number' ? index : -1 };
+    setTimeout(() => { if (_v2.drag === drag) _v2DragEnd(); }, 400);
+  }
+  // Menu « Déplacer vers… » (seule méthode au doigt sur téléphone/tablette).
+  function _v2MoveMenu(missionId) {
+    const f = _v2Find(missionId); if (!f) return;
+    const t = f.t;
+    const opts = [];
+    _days().forEach(d => {
+      if (d.we) return;
+      t.columns.filter(c => c.role !== 'jfl').sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role))
+        .forEach(c => opts.push({ v: d.id + '|' + c.key, l: d.l + ' · ' + c.name }));
+    });
+    const jfl = t.columns.find(c => c.role === 'jfl');
+    if (jfl) opts.push({ v: 'samedi|' + jfl.key, l: jfl.name + ' — liste commune (samedi, dimanche, jours fériés)' });
+    const cur = f.shared ? 'samedi|' + f.col.key : f.dayId + '|' + f.col.key;
+    MX.showModal({
+      title: 'Déplacer vers…',
+      sub: '« ' + esc(f.mission.text) + ' »',
+      body: '<label class="wt-lbl" for="wt2-move-dest">Jour et poste</label><select id="wt2-move-dest" class="fi">'
+        + opts.map(o => '<option value="' + esc(o.v) + '"' + (o.v === cur ? ' selected' : '') + '>' + esc(o.l) + '</option>').join('') + '</select>'
+        + '<label class="wt-lbl" for="wt2-move-pos">Position</label><select id="wt2-move-pos" class="fi"><option value="end">À la fin de la liste</option><option value="start">En tête de liste</option></select>',
+      actions: [
+        { label: '<i class="fas fa-arrows-up-down-left-right"></i> Déplacer', cls: 'confirm', fn: () => {
+          const dest = (document.getElementById('wt2-move-dest') || {}).value || '';
+          const pos = (document.getElementById('wt2-move-pos') || {}).value;
+          const [dayId, colKey] = dest.split('|');
+          if (dayId && colKey) _v2DoMove(missionId, dayId, colKey, pos === 'start' ? 0 : -1);
+        } },
+        { label: 'Annuler', cls: 'cancel' },
+      ],
+    });
+  }
+  // Nouvelle semaine type V2 : reprend les postes de la semaine type de
+  // référence, sans missions ; créée immédiatement, puis ouverte.
+  function _newTemplateV2(ref) {
+    MX.showModal({
+      title: 'Nouvelle semaine type',
+      sub: 'Elle reprend les postes de « ' + esc(ref.name) + ' » (noms, horaires, couleurs), sans tâches.',
+      body: '<label class="wt-lbl" for="wt2-new-name">Nom</label><input id="wt2-new-name" class="fi" maxlength="80" placeholder="Ex. Semaine été">',
+      actions: [
+        { label: '<i class="fas fa-plus"></i> Créer', cls: 'confirm', fn: async () => {
+          const name = ((document.getElementById('wt2-new-name') || {}).value || '').trim() || 'Nouvelle semaine type';
+          try {
+            const tpl = MX.DB.blankWeekTemplateV2From(MX.DB.normalizeWeekTemplate(_clone(ref)), { name, active: false });
+            const id = await MX.DB.addWeekTemplate(tpl, _actor());
+            MX.toast('Semaine type créée (désactivée)');
+            _openEditor2(id);
+          } catch (e) { _showError({ message: 'Création impossible : ' + _v2Msg(e) }); }
+        } },
+        { label: 'Annuler', cls: 'cancel' },
+      ],
+    });
   }
 
   // ── Application (aperçu + confirmation explicite) ───────────────────────
@@ -717,7 +1306,7 @@
       _ap.preview = MX.DB.previewWeekTemplateApplication(wkDoc, tpl, _ap.weekKey, { skipToday: !_ap.includeToday });
       _ap.tplVersion = typeof t.version === 'number' ? t.version : 0;
       _ap.tplName = t.name;
-      _ap.drift = MX.DB.diffWeekTemplateColumns(t, _shiftTpls()).filter(x => x.status !== 'ok');
+      _ap.drift = _isV2(t) ? [] : MX.DB.diffWeekTemplateColumns(t, _shiftTpls()).filter(x => x.status !== 'ok');
     } catch (e) { _ap.error = (e && e.message) || 'Aperçu impossible.'; }
     _ap.loading = false;
     if (_view === 'apply') _paint();
@@ -730,8 +1319,15 @@
     let h = '<div class="wt-wrap wt-ap">';
     h += '<div class="wt-ed-top"><button type="button" class="wt-btn wt-btn--ghost" onclick="MX.Pages.WeekTpl.closeApply()"><i class="fas fa-arrow-left"></i> Retour</button>'
       + '<div class="wt-ttl">Appliquer une semaine type</div></div>';
-    h += '<div class="wt-mode"><i class="fas fa-shield-halved"></i><div><b>Mode « Compléter »</b> : seuls les créneaux absents sont ajoutés. Aucun créneau existant n\'est remplacé ni supprimé ; '
-      + 'les techniciens affectés, les coches, notes, photos et transferts sont conservés. Les jours passés ne sont jamais modifiés.</div></div>';
+    const apTpl = a.tplId ? _byId(a.tplId) : null;
+    h += (apTpl && _isV2(apTpl))
+      // R1 — texte STRICTEMENT conforme au comportement réel (voir _wtPreviewV2).
+      ? '<div class="wt-mode"><i class="fas fa-shield-halved"></i><div><b>Mode « Compléter »</b> : les postes absents sont créés. '
+        + 'Un poste créé par une semaine type V2 reçoit <b>uniquement les nouvelles missions du modèle</b> : une mission qu\'il a déjà reçue puis qui a été supprimée ou déplacée à la main n\'est jamais réajoutée. '
+        + 'Un poste préparé avant la V2 (ou créé à la main) <b>ne reçoit aucune mission</b> : les missions du modèle qui lui manquent sont seulement signalées, car on ne peut pas savoir si elles ont été retirées volontairement. '
+        + 'Aucune mission existante n\'est modifiée, décochée ni supprimée ; les techniciens affectés, notes, photos et transferts sont conservés. Les jours passés ne sont jamais modifiés.</div></div>'
+      : '<div class="wt-mode"><i class="fas fa-shield-halved"></i><div><b>Mode « Compléter »</b> : seuls les créneaux absents sont ajoutés. Aucun créneau existant n\'est remplacé ni supprimé ; '
+        + 'les techniciens affectés, les coches, notes, photos et transferts sont conservés. Les jours passés ne sont jamais modifiés.</div></div>';
 
     // 1. Semaine type
     h += '<section class="wt-sec"><div class="wt-sec-ttl">1. Semaine type</div>';
@@ -770,7 +1366,11 @@
   function _renderPreview(p, wkDoc) {
     const days = (wkDoc && wkDoc.days) || {};
     const addItems = p.items.filter(i => i.action === 'add');
-    const missions = addItems.reduce((s, i) => s + (i.missionsCount || 0), 0);
+    // V2 : postes existants complétés des seules missions jamais reçues.
+    const completeItems = p.items.filter(i => i.action === 'complete');
+    const missions = p.v2 ? (p.counts.missionsAdded || 0) : addItems.reduce((s, i) => s + (i.missionsCount || 0), 0);
+    const removedInfo = p.items.reduce((s, i) => s + ((i.removedFromModel || []).length), 0);
+    const renamedInfo = p.items.reduce((s, i) => s + ((i.renamedInModel || []).length), 0);
     const prot = p.items.filter(i => i.action === 'skip' && ['started', 'completed', 'customized', 'has-activity', 'activity-unknown'].indexOf(i.reason) !== -1).length;
     const kept = _days().reduce((s, d) => s + (days[d.id] || []).length, 0);
     let h = '';
@@ -779,6 +1379,7 @@
     }
     h += '<div class="wt-sum">'
       + '<div class="wt-sum-k is-add"><b>' + addItems.length + '</b><span>créneau' + (addItems.length > 1 ? 'x' : '') + ' à créer</span></div>'
+      + (p.v2 ? '<div class="wt-sum-k is-add"><b>' + completeItems.length + '</b><span>poste' + (completeItems.length > 1 ? 's' : '') + ' complété' + (completeItems.length > 1 ? 's' : '') + '</span></div>' : '')
       + '<div class="wt-sum-k"><b>' + missions + '</b><span>missions ajoutées</span></div>'
       + '<div class="wt-sum-k is-keep"><b>' + kept + '</b><span>créneau' + (kept > 1 ? 'x' : '') + ' existant' + (kept > 1 ? 's' : '') + ' conservé' + (kept > 1 ? 's' : '') + '</span></div>'
       + '<div class="wt-sum-k is-prot"><b>' + prot + '</b><span>protégé' + (prot > 1 ? 's' : '') + ' (commencés, terminés…)</span></div>'
@@ -796,13 +1397,32 @@
       its.forEach(it => {
         const col = (_byId(_ap.tplId) || { columns: [] }).columns.find(c => c.key === it.columnKey) || {};
         const isAdd = it.action === 'add';
-        const lbl = isAdd ? 'Sera créé' : (SKIP_LABELS[it.reason] || 'Ignoré');
-        const cls = isAdd ? 'is-add' : (['started', 'completed', 'customized', 'has-activity', 'activity-unknown'].indexOf(it.reason) !== -1 ? 'is-prot' : 'is-skip');
+        const isComplete = it.action === 'complete';
+        const lbl = isAdd ? 'Sera créé' : isComplete ? '+' + it.missionIds.length + ' mission' + (it.missionIds.length > 1 ? 's' : '') : (SKIP_LABELS[it.reason] || 'Ignoré');
+        const cls = (isAdd || isComplete) ? 'is-add' : (['started', 'completed', 'customized', 'has-activity', 'activity-unknown'].indexOf(it.reason) !== -1 ? 'is-prot' : 'is-skip');
         const ex = it.existingInstanceId ? existing.find(i => i.id === it.existingInstanceId) : null;
         h += '<div class="wt-pv-row ' + cls + '" data-action="' + it.action + '" data-reason="' + esc(it.reason) + '" style="--wt-col:' + _safeColor(col.color) + '">'
           + '<span class="wt-pv-name">' + (col.icon ? esc(col.icon) + ' ' : '') + esc(it.columnName) + '</span>'
-          + '<span class="wt-pv-meta">' + (isAdd ? it.missionsCount + ' mission' + (it.missionsCount > 1 ? 's' : '') + ' · non attribué' : (ex ? _instMeta(ex) : '')) + '</span>'
+          + '<span class="wt-pv-meta">' + (isAdd ? it.missionsCount + ' mission' + (it.missionsCount > 1 ? 's' : '') + ' · non attribué'
+            : isComplete ? esc(it.missionsToAdd.join(' · ')) + (ex ? ' — ' + _instMeta(ex) + ' (conservé)' : '')
+            : (ex ? _instMeta(ex) : '')) + '</span>'
           + '<span class="wt-pv-badge">' + esc(lbl) + '</span></div>';
+        if ((it.removedFromModel || []).length) {
+          h += '<div class="wt-pv-info"><i class="fas fa-circle-info"></i> Retirée' + (it.removedFromModel.length > 1 ? 's' : '') + ' du modèle mais conservée' + (it.removedFromModel.length > 1 ? 's' : '') + ' dans cette semaine : ' + esc(it.removedFromModel.join(' · ')) + '</div>';
+        }
+        if ((it.renamedInModel || []).length) {
+          h += '<div class="wt-pv-info"><i class="fas fa-circle-info"></i> Intitulé modifié dans le modèle, <b>non réécrit</b> dans cette semaine : '
+            + esc(it.renamedInModel.map(x => '« ' + x.current + ' » (modèle : « ' + x.model + ' »)').join(' · ')) + '</div>';
+        }
+        // R1 — poste sans provenance : rien n'est ajouté, on dit quoi et pourquoi.
+        if (it.reason === 'legacy-not-completed' && (it.notAdded || []).length) {
+          h += '<div class="wt-pv-info" data-info="legacy"><i class="fas fa-circle-info"></i> <b>Non ajoutée' + (it.notAdded.length > 1 ? 's' : '') + '</b> (poste préparé avant la V2 : impossible de savoir si ' + (it.notAdded.length > 1 ? 'elles ont été retirées' : 'elle a été retirée') + ' volontairement) : '
+            + esc(it.notAdded.join(' · ')) + '. Ajoutez-' + (it.notAdded.length > 1 ? 'les' : 'la') + ' depuis le Planning semaine si nécessaire.</div>';
+        }
+        // R5 — poste terminé qui reçoit une mission non cochée.
+        if (isComplete && it.wasCompleted) {
+          h += '<div class="wt-pv-info is-warn" data-info="reopened"><i class="fas fa-rotate-left"></i> <b>Poste terminé : il repassera « en cours »</b> (nouvelle mission à faire). Les missions déjà cochées restent cochées ; le technicien affecté ne change pas.</div>';
+        }
       });
       const touched = new Set(its.map(i => i.existingInstanceId).filter(Boolean));
       existing.filter(i => !touched.has(i.id)).forEach(i => {
@@ -813,11 +1433,21 @@
       h += '</div>';
     });
     h += '</div>';
-    if (!addItems.length) {
-      h += '<div class="wt-alert is-warn"><i class="fas fa-circle-info"></i><div>Aucun créneau à créer pour cette semaine : tout est déjà présent, protégé ou passé.</div></div>';
+    if (renamedInfo) h += '<div class="wt-alert" data-info="renamed"><i class="fas fa-circle-info"></i><div>' + renamedInfo + ' intitulé' + (renamedInfo > 1 ? 's' : '') + ' modifié' + (renamedInfo > 1 ? 's' : '') + ' dans le modèle : les tâches déjà présentes dans cette semaine gardent leur intitulé actuel (« Appliquer » ne réécrit jamais une tâche existante).</div></div>';
+    const legacyItems = p.items.filter(i => i.reason === 'legacy-not-completed');
+    const legacyMissions = legacyItems.reduce((s, i) => s + (i.notAdded || []).length, 0);
+    const reopened = completeItems.filter(i => i.wasCompleted).length;
+    if (legacyItems.length) h += '<div class="wt-alert is-warn" data-info="legacy"><i class="fas fa-circle-info"></i><div>' + legacyItems.length + ' poste' + (legacyItems.length > 1 ? 's' : '') + ' préparé' + (legacyItems.length > 1 ? 's' : '') + ' avant la V2 : ' + legacyMissions + ' mission' + (legacyMissions > 1 ? 's' : '') + ' du modèle ' + (legacyMissions > 1 ? 'n\'y seront PAS ajoutées' : 'n\'y sera PAS ajoutée') + ' (une mission supprimée à la main ne peut pas y être distinguée d\'une mission jamais reçue). Elles sont listées ci-dessus ; ajoutez-les depuis le Planning semaine si nécessaire.</div></div>';
+    if (reopened) h += '<div class="wt-alert is-warn" data-info="reopened"><i class="fas fa-rotate-left"></i><div>' + reopened + ' poste' + (reopened > 1 ? 's' : '') + ' terminé' + (reopened > 1 ? 's' : '') + ' ' + (reopened > 1 ? 'repasseront' : 'repassera') + ' « en cours » car ' + (reopened > 1 ? 'ils reçoivent' : 'il reçoit') + ' une nouvelle mission non cochée. Les missions déjà cochées restent cochées.</div></div>';
+    if (removedInfo) h += '<div class="wt-alert" data-info="removed"><i class="fas fa-circle-info"></i><div>' + removedInfo + ' mission' + (removedInfo > 1 ? 's' : '') + ' retirée' + (removedInfo > 1 ? 's' : '') + ' du modèle ' + (removedInfo > 1 ? 'restent' : 'reste') + ' dans cette semaine : « Appliquer » ne supprime jamais rien.</div></div>';
+    if (!addItems.length && !completeItems.length) {
+      h += '<div class="wt-alert is-warn"><i class="fas fa-circle-info"></i><div>' + (p.v2 ? 'Rien à créer ni à compléter pour cette semaine : tout est déjà présent, protégé ou passé.' : 'Aucun créneau à créer pour cette semaine : tout est déjà présent, protégé ou passé.') + '</div></div>';
     } else {
+      const what = p.v2
+        ? (addItems.length ? 'créer ' + addItems.length + ' poste' + (addItems.length > 1 ? 's' : '') : '') + (addItems.length && completeItems.length ? ' et ' : '') + (completeItems.length ? 'compléter ' + completeItems.length + ' poste' + (completeItems.length > 1 ? 's' : '') : '') + ' (' + missions + ' mission' + (missions > 1 ? 's' : '') + ')'
+        : 'ajouter ' + addItems.length + ' créneau' + (addItems.length > 1 ? 'x' : '');
       h += '<div class="wt-confirm">'
-        + '<label class="wt-check"><input type="checkbox" id="wt-ap-ok" ' + (_ap.confirmed ? 'checked' : '') + ' onchange="MX.Pages.WeekTpl._setConfirmed(this.checked)"> J\'ai vérifié l\'aperçu : ajouter ' + addItems.length + ' créneau' + (addItems.length > 1 ? 'x' : '') + ' à cette semaine.</label>'
+        + '<label class="wt-check"><input type="checkbox" id="wt-ap-ok" ' + (_ap.confirmed ? 'checked' : '') + ' onchange="MX.Pages.WeekTpl._setConfirmed(this.checked)"> J\'ai vérifié l\'aperçu : ' + what + ' dans cette semaine.</label>'
         + '<button type="button" class="wt-btn wt-btn--primary" id="wt-ap-go" ' + (_ap.confirmed && !_ap.applying ? '' : 'disabled') + ' onclick="MX.Pages.WeekTpl._apply()"><i class="fas fa-' + (_ap.applying ? 'spinner fa-spin' : 'wand-magic-sparkles') + '"></i> Appliquer à la semaine</button>'
         + '<div class="wt-confirm-note">L\'aperçu est recalculé au moment de l\'application : un créneau commencé entre-temps reste protégé.</div>'
         + '</div>';
@@ -832,6 +1462,7 @@
   function _renderResult(r) {
     let h = '<div class="wt-alert is-ok"><i class="fas fa-circle-check"></i><div><b>Semaine type appliquée.</b> '
       + r.counts.add + ' créneau' + (r.counts.add > 1 ? 'x' : '') + ' ajouté' + (r.counts.add > 1 ? 's' : '') + ', '
+      + (r.v2 ? r.counts.complete + ' poste' + (r.counts.complete > 1 ? 's' : '') + ' complété' + (r.counts.complete > 1 ? 's' : '') + ' (' + r.counts.missionsAdded + ' mission' + (r.counts.missionsAdded > 1 ? 's' : '') + '), ' : '')
       + r.counts.skip + ' ignoré' + (r.counts.skip > 1 ? 's' : '') + ' ou protégé' + (r.counts.skip > 1 ? 's' : '') + '. Les nouveaux créneaux sont à attribuer dans le planning.</div></div>';
     const v = _ap && _ap.verify;
     if (v) {
@@ -930,7 +1561,10 @@
     html, refresh, confirmLeave,
     newTemplate, editTemplate, save, cancelEdit, duplicate, setActive, archive,
     openApply, closeApply, viewTemplate, closeDetail,
-    isEditing: () => _view === 'edit',
+    isEditing: () => _view === 'edit' || _view === 'edit2',
+    closeEditor2, _v2Menu, _v2AddOpen, _v2AddCancel, _v2AddCommit, _v2EditOpen, _v2EditCancel, _v2EditCommit, _v2Remove, _v2Toggle, _v2Meta, _v2Col,
+    _v2Retry, _v2Dismiss, _v2DragStart, _v2DragEnd, _v2DragOver, _v2DragLeave, _v2Drop, _v2MoveMenu,
+    _v2State: () => ({ id: _v2.id, pending: Object.keys(_v2.pending).map(k => k + ':' + _v2.pending[k].status), error: _v2.error, stale: _v2.stale, background: _v2AnySaving(), stores: Object.keys(_v2Stores).map(id => id + ':' + Object.keys(_v2Stores[id]).map(k => _v2Stores[id][k].status).join(',')) }),
     // État de l'écouteur (tests et diagnostic) : aucune donnée des modèles.
     _state: () => ({ listening: !!_unsub, loaded: _loaded, count: _list.length, view: _view }),
     _setFilter, _setField, _setCol, _setDay, _toggleCell, _setMission, _addMission, _removeMission, _moveMission, _openCat, _closeCat,

@@ -180,18 +180,36 @@ async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); a
     const copyId = Object.keys(wt).find(k => k !== id);
     const cp = wt[copyId];
     ok('1.13 Duplication : copie créée « (copie) », version 1, missions aux identifiants distincts', !!cp && /\(copie\)$/.test(cp.name) && cp.version === 1 && cp.days.lundi[keys[0]].missions[0].id !== t2.days.lundi[keys[0]].missions[0].id);
+    // Semaine type V2 (audit) — UN SEUL modèle actif : l'original étant actif, la copie
+    // est créée DÉSACTIVÉE (auparavant : copie active).
+    ok('1.13b Duplication : la copie est créée désactivée (un seul modèle actif)', cp.active === false && wt[id].active !== false);
 
-    // Désactiver / activer
-    await page.click('.wt-card[data-tpl="' + copyId + '"] button:has-text("Désactiver")');
+    // Désactiver / activer — désactivation exercée sur l'ORIGINAL (seul modèle actif),
+    // puis activation de la copie (plus aucun autre actif : pas de confirmation).
+    await page.click('.wt-card[data-tpl="' + id + '"] button:has-text("Désactiver")');
     await page.waitForTimeout(300);
     wt = await store(page, 'week_templates');
-    const pill = await ev(page, (c) => (document.querySelector('.wt-card[data-tpl="' + c + '"] .wt-pill') || {}).textContent, copyId);
-    ok('1.14 Désactivation : active=false, version 2, badge « Désactivée », plus de bouton Appliquer', wt[copyId].active === false && wt[copyId].version === 2 && pill === 'Désactivée' &&
-      await ev(page, (c) => !document.querySelector('.wt-card[data-tpl="' + c + '"] button.wt-btn--primary'), copyId));
+    const pill = await ev(page, (c) => (document.querySelector('.wt-card[data-tpl="' + c + '"] .wt-pill') || {}).textContent, id);
+    ok('1.14 Désactivation : active=false, version 3, badge « Désactivée », plus de bouton Appliquer', wt[id].active === false && wt[id].version === 3 && pill === 'Désactivée' &&
+      await ev(page, (c) => !document.querySelector('.wt-card[data-tpl="' + c + '"] button.wt-btn--primary'), id));
     await page.click('.wt-card[data-tpl="' + copyId + '"] button:has-text("Activer")');
     await page.waitForTimeout(300);
+    const actModal = await ev(page, () => /Une seule semaine type peut être active/.test((document.getElementById('modal-bg') || {}).textContent || ''));
     wt = await store(page, 'week_templates');
-    ok('1.15 Activation : active=true, version 3', wt[copyId].active === true && wt[copyId].version === 3);
+    ok('1.15 Activation : active=true, version 2 (aucun autre actif : sans confirmation)', !actModal && wt[copyId].active === true && wt[copyId].version === 2);
+    // Réactiver l'original alors que la copie est active : confirmation, la copie est désactivée.
+    await page.click('.wt-card[data-tpl="' + id + '"] button:has-text("Activer")');
+    await page.waitForTimeout(300);
+    const actModal2 = await ev(page, () => /Une seule semaine type peut être active/.test((document.getElementById('modal-bg') || {}).textContent || ''));
+    if (actModal2) { await page.click('#m-actions .modal-btn.confirm'); await page.waitForTimeout(400); }
+    wt = await store(page, 'week_templates');
+    ok('1.15b Activer l\'original : confirmation « un seul modèle actif », la copie est désactivée (ni supprimée ni archivée)', actModal2 && wt[id].active === true && wt[copyId].active === false && wt[copyId].archived === false);
+    // La suite du test archive la copie active : on la réactive (l'original est désactivé, sans perte).
+    await page.click('.wt-card[data-tpl="' + copyId + '"] button:has-text("Activer")');
+    await page.waitForTimeout(300);
+    if (await ev(page, () => /Une seule semaine type peut être active/.test((document.getElementById('modal-bg') || {}).textContent || ''))) { await page.click('#m-actions .modal-btn.confirm'); await page.waitForTimeout(400); }
+    wt = await store(page, 'week_templates');
+    ok('1.15c Un seul modèle actif à tout moment', Object.values(wt).filter(t => t.active !== false && t.archived !== true).length === 1 && wt[copyId].active === true);
 
     // Archiver / réactiver (avec confirmation)
     await page.click('.wt-card[data-tpl="' + copyId + '"] button:has-text("Archiver")');
@@ -237,6 +255,7 @@ async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); a
     await page.click('.wt-card[data-tpl="' + id + '"] button:has-text("Modifier")');
     await page.waitForTimeout(200);
     await page.fill('#wt-name', 'Version de Kevin');
+    const vAlbanBefore = (await store(page, 'week_templates'))[id].version; // version lue par l'éditeur de Kevin
     await ev(page, async (i) => {
       const t = JSON.parse(JSON.stringify(window.__mockDb._debugStore.week_templates[i]));
       t.name = 'Version d\'Alban';
@@ -249,7 +268,7 @@ async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); a
     await page.waitForTimeout(400);
     wt = await store(page, 'week_templates');
     const cAlert = await ev(page, () => /Conflit de version/.test(document.getElementById('wt-root').textContent));
-    ok('1.22 Conflit : enregistrement refusé, le travail d\'Alban n\'est PAS écrasé', cAlert && wt[id].name === 'Version d\'Alban' && wt[id].version === 3);
+    ok('1.22 Conflit : enregistrement refusé, le travail d\'Alban n\'est PAS écrasé', cAlert && wt[id].name === 'Version d\'Alban' && wt[id].version === vAlbanBefore + 1); // exactement +1 (Alban) ; les activations de 1.14-1.15c ont fait varier la version de départ
     await page.click('button:has-text("Enregistrer mes changements comme nouvelle semaine type")');
     await page.waitForTimeout(400);
     wt = await store(page, 'week_templates');

@@ -1252,6 +1252,10 @@
   const WT_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
   const WT_WEEKKEY_RE = /^\d{4}_W(0[1-9]|[1-4]\d|5[0-3])$/;
   const WT_DEFAULT_COLOR = '#6B7280';
+  // Semaine type V2 : postes fixes définis DANS la semaine type (rôle), et jours
+  // du week-end (servis uniquement par la liste commune Soir week/JFL).
+  const WT_ROLES = ['matin', 'journee', 'soir', 'jfl'];
+  const WT_WEEKEND = ['samedi', 'dimanche'];
 
   function _wtDayIds() { return DAYS.map(d => d.id); }
   function _wtClone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
@@ -1312,6 +1316,36 @@
 
     if (!Array.isArray(src.columns) || !src.columns.length) throw bad('Le modèle doit contenir au moins un créneau.');
     if (src.columns.length > WT_LIMITS.columns) throw bad('Trop de créneaux (' + WT_LIMITS.columns + ' maximum).');
+    // SEMAINE TYPE V2 : reconnue à la présence d'un rôle sur ses postes. Le
+    // format V1 (sans rôle) est traité EXACTEMENT comme avant.
+    const isV2 = src.columns.some(c => c && typeof c === 'object' && c.role !== undefined && c.role !== '');
+    const seenRoles = {};
+    const seenMissionIds = {};
+    let total = 0;
+    // Validation commune d'une liste de missions (cellule jour × poste, ou liste
+    // commune Soir week/JFL en V2). Identifiants uniques dans tout le modèle.
+    const normMissions = (list, where) => {
+      if (list !== undefined && !Array.isArray(list)) throw bad('Liste de missions invalide (' + where + ').');
+      const l = list || [];
+      if (l.length > WT_LIMITS.missionsPerCell) throw bad('Trop de missions pour un créneau (' + WT_LIMITS.missionsPerCell + ' maximum, ' + where + ').');
+      total += l.length;
+      if (total > WT_LIMITS.missionsTotal) throw bad('Trop de missions dans le modèle (' + WT_LIMITS.missionsTotal + ' maximum).');
+      return l.map((m, i) => {
+        const text = _wtStr(m && m.text).trim();
+        if (!text) throw bad('Une mission sans texte a été trouvée (' + where + ').');
+        if (text.length > WT_LIMITS.missionText) throw bad('Mission trop longue (' + WT_LIMITS.missionText + ' caractères maximum).');
+        let id = _wtStr(m && m.id);
+        if (!id || seenMissionIds[id]) id = uuid();
+        seenMissionIds[id] = true;
+        const out = { id, text, order: i };
+        const category = _wtStr(m && m.category).trim();
+        if (category) {
+          if (category.length > WT_LIMITS.category) throw bad('Catégorie trop longue (' + WT_LIMITS.category + ' caractères maximum).');
+          out.category = category;
+        }
+        return out;
+      });
+    };
     const seenKeys = {}, seenSources = {};
     const columns = src.columns.map(c => {
       if (!c || typeof c !== 'object') throw bad('Créneau invalide.');
@@ -1332,39 +1366,46 @@
       const start = _wtStr(c.start), end = _wtStr(c.end);
       if (start && !WT_TIME_RE.test(start)) throw bad('Heure de début invalide (format attendu HH:MM) : ' + start);
       if (end && !WT_TIME_RE.test(end)) throw bad('Heure de fin invalide (format attendu HH:MM) : ' + end);
-      return { key, sourceShiftTemplateId: source, name: colName, icon, color, start, end, capturedAt: _wtStr(c.capturedAt) };
+      const out = { key, sourceShiftTemplateId: source, name: colName, icon, color, start, end, capturedAt: _wtStr(c.capturedAt) };
+      if (isV2) {
+        const role = _wtStr(c.role);
+        if (WT_ROLES.indexOf(role) === -1) throw bad('Rôle de poste invalide : ' + (role || '(vide)') + ' (attendu : matin, journee, soir, jfl).');
+        if (seenRoles[role]) throw bad('Le poste « ' + role + ' » ne peut apparaître qu\'une fois.');
+        seenRoles[role] = true;
+        out.role = role;
+        // Soir week/JFL : UNE SEULE liste de missions, commune au samedi, au
+        // dimanche et à tous les jours fériés (jamais une liste par jour).
+        if (role === 'jfl') out.missions = normMissions(c.missions, 'Soir week/JFL');
+      }
+      return out;
     });
 
-    const seenMissionIds = {};
-    let total = 0;
     const srcDays = (src.days && typeof src.days === 'object') ? src.days : {};
     const days = {};
     _wtDayIds().forEach(dayId => {
       const srcDay = (srcDays[dayId] && typeof srcDays[dayId] === 'object') ? srcDays[dayId] : {};
+      const weekend = WT_WEEKEND.indexOf(dayId) !== -1;
       days[dayId] = {};
       columns.forEach(c => {
         const cell = (srcDay[c.key] && typeof srcDay[c.key] === 'object') ? srcDay[c.key] : {};
-        if (cell.missions !== undefined && !Array.isArray(cell.missions)) throw bad('Liste de missions invalide (' + dayId + ').');
-        const list = cell.missions || [];
-        if (list.length > WT_LIMITS.missionsPerCell) throw bad('Trop de missions pour un créneau (' + WT_LIMITS.missionsPerCell + ' maximum, ' + dayId + ').');
-        total += list.length;
-        if (total > WT_LIMITS.missionsTotal) throw bad('Trop de missions dans le modèle (' + WT_LIMITS.missionsTotal + ' maximum).');
-        const missions = list.map((m, i) => {
-          const text = _wtStr(m && m.text).trim();
-          if (!text) throw bad('Une mission sans texte a été trouvée (' + dayId + ').');
-          if (text.length > WT_LIMITS.missionText) throw bad('Mission trop longue (' + WT_LIMITS.missionText + ' caractères maximum).');
-          let id = _wtStr(m && m.id);
-          if (!id || seenMissionIds[id]) id = uuid();
-          seenMissionIds[id] = true;
-          const out = { id, text, order: i };
-          const category = _wtStr(m && m.category).trim();
-          if (category) {
-            if (category.length > WT_LIMITS.category) throw bad('Catégorie trop longue (' + WT_LIMITS.category + ' caractères maximum).');
-            out.category = category;
-          }
-          return out;
-        });
-        days[dayId][c.key] = { active: cell.active === true, missions };
+        if (!isV2) {
+          days[dayId][c.key] = { active: cell.active === true, missions: normMissions(cell.missions, dayId) };
+          return;
+        }
+        if (c.role === 'jfl') {
+          // Liste commune : aucune mission propre à un jour. En semaine, le poste
+          // JFL ne s'active que les jours fériés (décidé à l'application).
+          if (Array.isArray(cell.missions) && cell.missions.length) throw bad('Soir week/JFL : les missions appartiennent à la liste commune, pas au ' + dayId + '.');
+          days[dayId][c.key] = { active: weekend ? cell.active !== false : false, missions: [] };
+          return;
+        }
+        // Postes standards : le week-end utilise uniquement Soir week/JFL.
+        if (weekend) {
+          if (cell.active === true || (Array.isArray(cell.missions) && cell.missions.length)) throw bad('Le ' + dayId + ' utilise uniquement Soir week/JFL (poste « ' + c.name + ' » non autorisé).');
+          days[dayId][c.key] = { active: false, missions: [] };
+          return;
+        }
+        days[dayId][c.key] = { active: cell.active === true, missions: normMissions(cell.missions, dayId) };
       });
     });
 
@@ -1418,6 +1459,228 @@
     return out;
   }
 
+  // ── SEMAINE TYPE V2 : postes fixes, missions par jour, liste JFL commune ──
+  // Un modèle V2 porte un rôle sur chacun de ses postes (matin, journee, soir,
+  // jfl). Chaque jour × poste standard a SA liste de missions ; le poste
+  // Soir week/JFL a UNE liste commune (samedi, dimanche, jours fériés). Aucun
+  // modèle de créneau n'est créé : sourceShiftTemplateId ne sert qu'aux
+  // valeurs par défaut (nom, icône, couleur, horaires), copiées et modifiables.
+  function isWeekTemplateV2(tpl) {
+    return !!(tpl && Array.isArray(tpl.columns) && tpl.columns.some(c => c && c.role));
+  }
+  // Construction d'un modèle V2 vierge (pure). refs : { matin, journee, soir,
+  // jfl } = modèles de créneau de référence ; overrides : { role: {name,
+  // icon, color, start, end} } (valeurs propres à la semaine type).
+  function buildWeekTemplateV2(refs, overrides, base) {
+    const capturedAt = new Date().toISOString();
+    const columns = WT_ROLES.filter(r => refs && refs[r] && refs[r].id).map(r => {
+      const s = refs[r], o = (overrides && overrides[r]) || {};
+      const col = {
+        key: uuid(), role: r, sourceShiftTemplateId: s.id,
+        name: (_wtStr(o.name || s.name).trim() || 'Poste').slice(0, WT_LIMITS.columnName),
+        icon: _wtStr(o.icon !== undefined ? o.icon : s.icon).slice(0, WT_LIMITS.icon),
+        color: _wtSafeColor(o.color || s.color), start: _wtSafeTime(o.start || s.start), end: _wtSafeTime(o.end || s.end), capturedAt,
+      };
+      if (r === 'jfl') col.missions = [];
+      return col;
+    });
+    if (!columns.length) throw _wtErr('invalid-week-template', 'Aucun poste de référence fourni.');
+    const days = {};
+    _wtDayIds().forEach(d => {
+      days[d] = {};
+      const weekend = WT_WEEKEND.indexOf(d) !== -1;
+      columns.forEach(c => { days[d][c.key] = { active: c.role === 'jfl' ? weekend : !weekend, missions: [] }; });
+    });
+    const b = base || {};
+    return normalizeWeekTemplate({ name: b.name || 'Semaine type', description: b.description || '', active: b.active !== false, columns, days });
+  }
+  // Nouvelle semaine type V2 VIERGE reprenant les postes (nom, icône, couleur,
+  // horaires, modèle de référence) d'une semaine type V2 existante — sans
+  // missions. Aucun modèle de créneau n'est lu, créé ni modifié. Pure.
+  function blankWeekTemplateV2From(tpl, base) {
+    if (!isWeekTemplateV2(tpl)) throw _wtErr('not-v2', 'Modèle de départ non V2.');
+    const refs = {}, over = {};
+    tpl.columns.forEach(c => { refs[c.role] = { id: c.sourceShiftTemplateId }; over[c.role] = { name: c.name, icon: c.icon, color: c.color, start: c.start, end: c.end }; });
+    return buildWeekTemplateV2(refs, over, base);
+  }
+  function _wtNormText(s) { return _wtStr(s).replace(/\s+/g, ' ').trim().toLowerCase(); }
+  // Missions servies pour un jour × poste : liste commune pour Soir week/JFL.
+  function _wtMissionsFor(tpl, dayId, col) {
+    if (col.role === 'jfl') return col.missions || [];
+    const cell = tpl.days && tpl.days[dayId] && tpl.days[dayId][col.key];
+    return (cell && cell.missions) || [];
+  }
+  // Liste visée par une opération (cellule jour × poste, ou liste commune JFL).
+  function _wtTargetList(t, dayId, colKey) {
+    const col = (t.columns || []).find(c => c.key === colKey);
+    if (!col) throw _wtErr('invalid-op', 'Poste introuvable dans la semaine type.');
+    if (col.role === 'jfl') { col.missions = col.missions || []; return { list: col.missions, shared: true, col }; }
+    if (WT_WEEKEND.indexOf(dayId) !== -1) throw _wtErr('invalid-op', 'Le ' + dayId + ' utilise uniquement Soir week/JFL.');
+    const cell = t.days && t.days[dayId] && t.days[dayId][colKey];
+    if (!cell) throw _wtErr('invalid-op', 'Jour ou poste introuvable dans la semaine type.');
+    cell.missions = cell.missions || [];
+    return { list: cell.missions, shared: false, cell, col };
+  }
+  function _wtFindMission(t, missionId) {
+    for (const c of (t.columns || [])) {
+      if (c.role !== 'jfl') continue;
+      const i = (c.missions || []).findIndex(m => m.id === missionId);
+      if (i !== -1) return { list: c.missions, index: i, shared: true, colKey: c.key, dayId: null };
+    }
+    for (const d of _wtDayIds()) for (const c of (t.columns || [])) {
+      const cell = t.days && t.days[d] && t.days[d][c.key];
+      const i = cell ? (cell.missions || []).findIndex(m => m.id === missionId) : -1;
+      if (i !== -1) return { list: cell.missions, index: i, shared: false, colKey: c.key, dayId: d };
+    }
+    return null;
+  }
+  // Opération sur UNE mission d'un modèle V2 (pure : renvoie un nouveau modèle
+  // validé). op.type :
+  //   add    { dayId, colKey, text, missionId? } — missionId fourni par l'appelant
+  //          rend l'ajout IDEMPOTENT (une relance après coupure réseau n'ajoute
+  //          pas deux fois la même mission)
+  //   edit   { missionId, text }
+  //   remove { missionId }
+  //   move   { missionId, toDayId, toColKey, toIndex? } — réordonner (même
+  //          liste), changer de poste ou de jour ; Soir week/JFL = liste commune
+  // Seule la liste concernée change ; aucun autre jour ni poste n'est touché.
+  function applyWeekTemplateMissionOp(tpl, op) {
+    if (!isWeekTemplateV2(tpl)) throw _wtErr('not-v2', 'Cette action est réservée aux semaines types V2.');
+    const t = _wtClone(tpl);
+    const o = op || {};
+    const txt = s => {
+      const x = _wtStr(s).trim();
+      if (!x) throw _wtErr('invalid-op', 'Le texte de la mission est obligatoire.');
+      if (x.length > WT_LIMITS.missionText) throw _wtErr('invalid-op', 'Mission trop longue (' + WT_LIMITS.missionText + ' caractères maximum).');
+      return x;
+    };
+    if (o.type === 'add') {
+      const text = txt(o.text);
+      if (o.missionId && _wtFindMission(t, o.missionId)) return normalizeWeekTemplate(t); // déjà enregistrée
+      const tg = _wtTargetList(t, o.dayId, o.colKey);
+      tg.list.push({ id: o.missionId || uuid(), text, order: tg.list.length });
+      if (tg.cell) tg.cell.active = true; // ajouter une mission active le poste ce jour-là
+    } else if (o.type === 'edit') {
+      const f = _wtFindMission(t, o.missionId);
+      if (!f) throw _wtErr('mission-not-found', 'Cette mission n\'existe plus (supprimée entre-temps ?).');
+      f.list[f.index].text = txt(o.text);
+    } else if (o.type === 'remove') {
+      // R3 — IDEMPOTENT : une suppression rejouée (« Réessayer » après une réponse
+      // perdue, ou mission déjà supprimée par un autre responsable) ne fait rien :
+      // le résultat voulu (mission absente) est déjà atteint.
+      const f = _wtFindMission(t, o.missionId);
+      if (!f) return normalizeWeekTemplate(t);
+      f.list.splice(f.index, 1);
+    } else if (o.type === 'move') {
+      const f = _wtFindMission(t, o.missionId);
+      if (!f) throw _wtErr('mission-not-found', 'Cette mission n\'existe plus (supprimée entre-temps ?).');
+      const tg = _wtTargetList(t, o.toDayId, o.toColKey);
+      // R3 — déplacement « en fin de liste » rejoué alors que la mission est déjà
+      // dans la liste de destination : rien à faire (jamais déplacée deux fois).
+      if (f.list === tg.list && typeof o.toIndex !== 'number') return normalizeWeekTemplate(t);
+      const m = f.list.splice(f.index, 1)[0];
+      const idx = typeof o.toIndex === 'number' ? Math.max(0, Math.min(o.toIndex, tg.list.length)) : tg.list.length;
+      tg.list.splice(idx, 0, m);
+      if (tg.cell) tg.cell.active = true;
+    } else if (o.type === 'toggle') {
+      // Activer / désactiver un poste standard un jour de semaine.
+      const col = (t.columns || []).find(c => c.key === o.colKey);
+      if (!col || col.role === 'jfl') throw _wtErr('invalid-op', 'Ce poste ne s\'active pas jour par jour.');
+      if (WT_WEEKEND.indexOf(o.dayId) !== -1) throw _wtErr('invalid-op', 'Le ' + o.dayId + ' utilise uniquement Soir week/JFL.');
+      const cell = t.days && t.days[o.dayId] && t.days[o.dayId][o.colKey];
+      if (!cell) throw _wtErr('invalid-op', 'Jour ou poste introuvable dans la semaine type.');
+      cell.active = !!o.active;
+    } else if (o.type === 'meta') {
+      // Nom / description de la semaine type (validés par normalizeWeekTemplate).
+      if (o.name !== undefined) t.name = _wtStr(o.name);
+      if (o.description !== undefined) t.description = _wtStr(o.description);
+    } else if (o.type === 'column') {
+      // Réglages d'un poste PROPRES à la semaine type (aucun modèle de créneau modifié).
+      const col = (t.columns || []).find(c => c.key === o.colKey);
+      if (!col) throw _wtErr('invalid-op', 'Poste introuvable dans la semaine type.');
+      ['name', 'icon', 'color', 'start', 'end'].forEach(f => { if (o[f] !== undefined) col[f] = _wtStr(o[f]); });
+    } else {
+      throw _wtErr('invalid-op', 'Opération inconnue : ' + o.type);
+    }
+    return normalizeWeekTemplate(t);
+  }
+  // ÉCRITURES CONCURRENTES (audit) : avec le SDK web, quand un autre responsable
+  // a écrit le même document entre la lecture et la validation, les RÈGLES
+  // refusent l'écriture (version ≠ courante + 1) — le SDK ne rejoue PAS la
+  // transaction et remonte « permission-denied ». On relit alors les versions
+  // lues : si l'une a changé, c'est un CONFLIT (pas un problème de droits).
+  const _WT_RACE_CODES = ['permission-denied', 'aborted', 'failed-precondition'];
+  async function _wtVersionsChanged(seen) {
+    try {
+      for (const id of Object.keys(seen)) {
+        const sn = await R_WEEK_TPL().doc(id).get();
+        const v = sn.exists ? (typeof sn.data().version === 'number' ? sn.data().version : 0) : -1;
+        if (v !== seen[id]) return true;
+      }
+    } catch (e) { return false; }                      // relecture impossible : vrai refus
+    return false;
+  }
+  async function _wtIsRace(e, seen) { return !!(e && _WT_RACE_CODES.indexOf(e.code) !== -1 && Object.keys(seen).length && await _wtVersionsChanged(seen)); }
+  function _wtConflictErr() {
+    return _wtErr('version-conflict', 'Un autre responsable a modifié les semaines types au même moment. Rien n\'a été enregistré : rechargez puis réessayez.');
+  }
+  // ENREGISTREMENT IMMÉDIAT d'une opération sur une mission (transaction) : le
+  // modèle est RELU dans la transaction et l'opération appliquée sur la version
+  // la plus récente — deux responsables qui modifient deux postes différents ne
+  // perdent rien (Firestore rejoue la transaction en cas d'écriture concurrente).
+  // Une transaction exige le serveur : hors connexion, elle ÉCHOUE (rien n'est
+  // mis en attente) — l'appelant doit afficher l'échec, jamais un faux succès.
+  // Renvoie { version, template } (modèle validé tel qu'enregistré).
+  // Conflit d'écriture concurrente : l'opération (ajout idempotent par missionId,
+  // modification, suppression, déplacement…) est REJOUÉE sur la dernière version
+  // (jusqu'à 4 essais) — aucune modification perdue, aucun faux refus de droits.
+  // File d'attente PAR MODÈLE sur ce client : les actions d'un même responsable
+  // (ex. plusieurs tâches ajoutées d'affilée) s'enregistrent l'une après l'autre,
+  // jamais en concurrence entre elles. Conflit avec un AUTRE responsable : rejeu
+  // avec un délai aléatoire croissant (jusqu'à 8 essais).
+  const _wtOpQueue = {};
+  function updateWeekTemplateMission(id, op, actor) {
+    const prev = _wtOpQueue[id] || Promise.resolve();
+    const run = prev.catch(() => {}).then(() => _wtMissionWithRetry(id, op, actor));
+    _wtOpQueue[id] = run.catch(() => {});
+    return run;
+  }
+  async function _wtMissionWithRetry(id, op, actor) {
+    const o = Object.assign({}, op || {});
+    if (o.type === 'add' && !o.missionId) o.missionId = uuid();   // rejeu sans doublon
+    for (let attempt = 1; ; attempt++) {
+      const seen = {};
+      try { return await _wtMissionTx(id, o, actor, seen); }
+      catch (e) {
+        if (await _wtIsRace(e, seen)) {
+          if (attempt < 8) { await new Promise(r => setTimeout(r, 40 + Math.random() * 120 * attempt)); continue; }
+          throw _wtConflictErr();
+        }
+        throw e;
+      }
+    }
+  }
+  async function _wtMissionTx(id, op, actor, seen) {
+    const ref = R_WEEK_TPL().doc(id);
+    return db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      if (snap.exists) seen[id] = typeof snap.data().version === 'number' ? snap.data().version : 0;
+      if (!snap.exists) throw _wtErr('not-found', 'Modèle de semaine introuvable.');
+      const cur = snap.data() || {};
+      if (cur.archived === true) throw _wtErr('archived', 'Ce modèle est archivé : réactivez-le avant de le modifier.');
+      let clean;
+      try { clean = normalizeWeekTemplate(_wtClone(cur)); }
+      catch (e) { throw _wtErr('invalid-week-template', 'Modèle invalide : ' + e.message); }
+      const next = applyWeekTemplateMissionOp(clean, op);
+      const curVersion = typeof cur.version === 'number' ? cur.version : 0;
+      // Rien n'a changé (ex. ajout relancé déjà enregistré) : aucune écriture.
+      if (JSON.stringify([next.name, next.description, next.columns, next.days]) === JSON.stringify([clean.name, clean.description, clean.columns, clean.days])) return { version: curVersion, template: next, unchanged: true };
+      const version = curVersion + 1;
+      tx.update(ref, { name: next.name, description: next.description, columns: next.columns, days: next.days, version, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' });
+      return { version, template: next };
+    });
+  }
+
   // Lecture : renvoie TOUS les modèles (archivés compris, champ archived) —
   // à l'interface de filtrer. Renvoie la fonction de désabonnement.
   // onError (facultatif) : prévient l'appelant qu'un refus (session changée,
@@ -1449,12 +1712,18 @@
   // `fields` avec version+1. Un modèle créé avant l'ajout du compteur
   // (sans `version`) est traité comme version 0.
   async function _writeWeekTemplateVersioned(id, expectedVersion, actor, buildFields) {
+    const seen = {};
+    try { return await _wtVersionedTx(id, expectedVersion, actor, buildFields, seen); }
+    catch (e) { if (await _wtIsRace(e, seen)) throw _wtConflictErr(); throw e; }
+  }
+  async function _wtVersionedTx(id, expectedVersion, actor, buildFields, seen) {
     const ref = R_WEEK_TPL().doc(id);
     return db.runTransaction(async tx => {
       const snap = await tx.get(ref);
       if (!snap.exists) throw _wtErr('not-found', 'Modèle de semaine introuvable.');
       const cur = snap.data();
       const curVersion = typeof cur.version === 'number' ? cur.version : 0;
+      seen[id] = curVersion;
       const expected = typeof expectedVersion === 'number' ? expectedVersion : 0;
       if (curVersion !== expected) {
         throw _wtErr('version-conflict',
@@ -1485,17 +1754,76 @@
       return { active: !!active };
     });
   }
+  // UN SEUL MODÈLE ACTIF : active `id` et DÉSACTIVE (jamais archive ni supprime)
+  // tous les autres modèles actifs non archivés, dans UNE transaction ; chaque
+  // modèle touché est relu et passe à version+1 (règles inchangées). Un modèle
+  // modifié entre la lecture de la liste et la transaction fait échouer
+  // l'ensemble (version-conflict) : rien n'est écrit. expectedVersions :
+  // { id: version } lues par l'appelant (facultatif).
+  // AUDIT : TOUS les modèles non archivés (actifs OU NON au moment de la lecture
+  // de la liste) sont relus DANS la transaction — un modèle activé entre-temps
+  // par un autre responsable est vu et désactivé (sinon deux modèles pouvaient
+  // rester actifs). Avec des versions attendues (écran), un modèle concerné dont
+  // la version a changé fait tout refuser (version-conflict, message clair).
+  // Sans versions attendues (script), un conflit concurrent est rejoué (3 essais).
+  async function activateWeekTemplateExclusive(id, actor, expectedVersions) {
+    const exp = expectedVersions || {};
+    for (let attempt = 1; ; attempt++) {
+      const seen = {};
+      try { return await _wtActivateTx(id, actor, exp, seen); }
+      catch (e) {
+        if (await _wtIsRace(e, seen)) { if (!expectedVersions && attempt < 3) continue; throw _wtConflictErr(); }
+        throw e;
+      }
+    }
+  }
+  async function _wtActivateTx(id, actor, exp, seen) {
+    const list = await R_WEEK_TPL().get();
+    const others = list.docs.filter(d => d.id !== id && d.data().archived !== true).map(d => d.id);
+    return db.runTransaction(async tx => {
+      const ref = R_WEEK_TPL().doc(id);
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw _wtErr('not-found', 'Modèle de semaine introuvable.');
+      const cur = snap.data();
+      if (cur.archived === true) throw _wtErr('archived', 'Ce modèle est archivé : réactivez-le avant de l\'activer.');
+      seen[id] = typeof cur.version === 'number' ? cur.version : 0;
+      const oSnaps = [];
+      for (const oid of others) oSnaps.push(await tx.get(R_WEEK_TPL().doc(oid)));
+      oSnaps.forEach(s => { if (s.exists) seen[s.id] = typeof s.data().version === 'number' ? s.data().version : 0; });
+      const check = (s) => {
+        const v = typeof s.data().version === 'number' ? s.data().version : 0;
+        if (typeof exp[s.id] === 'number' && exp[s.id] !== v) throw _wtErr('version-conflict', 'Le modèle « ' + (s.data().name || s.id) + ' » a été modifié entre-temps. Rechargez avant d\'activer.');
+        return v;
+      };
+      const v0 = check(snap);
+      const deactivated = [];
+      oSnaps.forEach(s => {
+        if (!s.exists || s.data().archived === true || s.data().active === false) return;
+        const v = check(s);
+        tx.update(R_WEEK_TPL().doc(s.id), { active: false, version: v + 1, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' });
+        deactivated.push({ id: s.id, name: s.data().name || '' });
+      });
+      if (cur.active !== true) tx.update(ref, { active: true, version: v0 + 1, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' });
+      return { activated: id, deactivated };
+    });
+  }
   // Archivage (remplace toute suppression définitive). archived=false pour
   // réactiver. Les semaines déjà générées ne sont jamais touchées.
-  async function archiveWeekTemplate(id, archived, expectedVersion, actor) {
+  // opts.deactivate (interface, un seul modèle actif) : archiver désactive aussi le
+  // modèle — sinon il redeviendrait actif à sa réactivation (les règles interdisent
+  // de modifier « active » en même temps que la réactivation). Défaut : inchangé.
+  async function archiveWeekTemplate(id, archived, expectedVersion, actor, opts) {
+    const deact = !!(opts && opts.deactivate);
     return _writeWeekTemplateVersioned(id, expectedVersion, actor, () => (archived
-      ? { archived: true, archivedAt: FV.serverTimestamp(), archivedBy: actor || '' }
+      ? Object.assign({ archived: true, archivedAt: FV.serverTimestamp(), archivedBy: actor || '' }, deact ? { active: false } : {})
       : { archived: false }));
   }
   // Duplication : nouvelles identités de mission partout (aucune mission
   // partagée entre l'original et la copie). Possible depuis un modèle
   // archivé ; la copie est un modèle actif, non archivé, version 1.
-  async function duplicateWeekTemplate(id, actor) {
+  // opts.inactive (interface, un seul modèle actif) : la copie est créée désactivée.
+  // Défaut : inchangé (la copie reprend l'état du modèle d'origine).
+  async function duplicateWeekTemplate(id, actor, opts) {
     const snap = await R_WEEK_TPL().doc(id).get();
     if (!snap.exists) throw _wtErr('not-found', 'Modèle de semaine introuvable.');
     const src = _wtClone(snap.data());
@@ -1504,7 +1832,10 @@
         ((src.days[dayId][k] && src.days[dayId][k].missions) || []).forEach(m => { if (m) m.id = uuid(); });
       });
     });
+    // V2 : la liste commune Soir week/JFL reçoit aussi de nouvelles identités.
+    (src.columns || []).forEach(c => { ((c && c.missions) || []).forEach(m => { if (m) m.id = uuid(); }); });
     src.name = ((src.name || 'Modèle') + ' (copie)').slice(0, WT_LIMITS.name);
+    if (opts && opts.inactive) src.active = false;
     return addWeekTemplate(src, actor);
   }
 
@@ -1576,6 +1907,122 @@
     if (start && end <= start) return false;      // créneau qui passe minuit : pas terminé le jour même
     return end <= nowTime;
   }
+  // ── APERÇU V2 (pur) : poste absent -> 'add' ; poste présent -> 'complete'
+  // avec UNIQUEMENT les missions du modèle qu'il n'a jamais reçues (identifiant
+  // mémorisé dans tplMissionIds / tplMissionId, ou texte identique pour les
+  // semaines préparées avant la V2). Aucune mission existante n'est jamais
+  // modifiée ni retirée : une mission supprimée à la main dans une semaine
+  // réelle n'est pas réajoutée (son identifiant est mémorisé), une mission
+  // retirée du modèle reste dans la semaine réelle (simplement signalée).
+  // Configuration du jour : samedi, dimanche ou jour férié -> Soir week/JFL
+  // seul (liste commune) ; sinon postes standards du jour.
+  function _wtPreviewV2(days, tpl, weekKey, o, ctx) {
+    const items = [];
+    let inactive = 0;
+    _wtDayIds().forEach(dayId => {
+      const dateStr = ctx.dateFor(weekKey, dayId);
+      const isToday = dateStr === ctx.todayStr;
+      const list = days[dayId] || [];
+      const weekend = WT_WEEKEND.indexOf(dayId) !== -1;
+      const hol = (ctx.weekPast || dateStr < ctx.todayStr) ? '' : frHolidayOf(dateStr);
+      const jflDay = weekend || !!hol;
+      (tpl.columns || []).forEach(col => {
+        const cell = (tpl.days && tpl.days[dayId] && tpl.days[dayId][col.key]) || { active: false };
+        const isJfl = col.role === 'jfl';
+        let active;
+        if (jflDay) {
+          if (!isJfl) {
+            if (hol && !weekend && cell.active) items.push({ dayId, dateStr, columnKey: col.key, columnName: col.name, role: col.role, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: 0, action: 'skip', reason: 'holiday', holiday: hol });
+            else inactive++;
+            return;
+          }
+          active = weekend ? cell.active === true : true;
+        } else {
+          if (isJfl) { inactive++; return; }
+          active = cell.active === true;
+        }
+        if (!active) { inactive++; return; }
+        const missions = _wtMissionsFor(tpl, dayId, col);
+        const base = { dayId, dateStr, columnKey: col.key, columnName: col.name, role: col.role, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: missions.length };
+        if (hol) base.holiday = hol;
+        const skip = (reason, extra) => items.push(Object.assign(base, { action: 'skip', reason }, extra || {}));
+        if (ctx.weekPast) return skip('past-week');
+        if (dateStr < ctx.todayStr) return skip('past-day');
+        if (isToday && o.skipToday) return skip('today-excluded');
+        if (isToday) {
+          const ended = _wtSlotEnded(col, ctx.nowTime);
+          if (ended === null) return skip('today-no-schedule');
+          if (ended) return skip('slot-ended');
+        }
+        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId || i.role === col.role || _wtRole(i.name) === col.role);
+        if (!same.length) { items.push(Object.assign(base, { action: 'add', reason: 'absent', missionIds: missions.map(m => m.id) })); return; }
+        const target = same[0];
+        const tasks = target.tasks || [];
+        // REMISE À PLAT (option replaceNotStarted — utilisée UNIQUEMENT par le script
+        // de reconstruction, jamais par l'interface) : un poste d'un jour FUTUR, NON
+        // commencé (aucune case cochée), non personnalisé (aucun déplacement) et sans
+        // activité (note, photo, transfert) est REMPLACÉ par le poste du modèle ; son
+        // identifiant, son ordre et son TECHNICIEN sont conservés. Toute autre
+        // situation : rien n'est touché, le motif est signalé. Seuls les postes
+        // préparés AVANT la V2 (sans provenance) sont concernés : un poste créé par
+        // la V2 suit la règle R1 ci-dessous (une 2e reconstruction ne change rien).
+        const hasProv = Array.isArray(target.tplMissionIds) || tasks.some(t => t.tplMissionId);
+        if (o.replaceNotStarted && !hasProv) {
+          const states = same.map(_wtInstanceState);
+          if (states.indexOf('started') !== -1) return skip('started', { existingInstanceId: same[states.indexOf('started')].id });
+          if (states.indexOf('completed') !== -1) return skip('completed', { existingInstanceId: same[states.indexOf('completed')].id });
+          if (same.length > 1) return skip('duplicate-role', { existingInstanceId: target.id, duplicateIds: same.map(i => i.id) });
+          const customized = tasks.some(t => t.movedFrom) || list.some(i => (i.tasks || []).some(t => t.movedFrom === target.id));
+          if (customized) return skip('customized', { existingInstanceId: target.id });
+          if (isToday) return skip('today-no-replace', { existingInstanceId: target.id });
+          const act = ctx.actSets;
+          if (!act) return skip('activity-unknown', { existingInstanceId: target.id });
+          if (tasks.some(t => !act.covered.has(t.id))) return skip('activity-unknown', { existingInstanceId: target.id });
+          const busy = tasks.some(t => { const k = dayId + '_' + target.id + '_' + t.id; return act.notes.has(k) || act.photos.has(k) || act.transfers.has(t.id); });
+          if (busy) return skip('has-activity', { existingInstanceId: target.id });
+          items.push(Object.assign(base, { action: 'replace', reason: 'not-started', existingInstanceId: target.id, missionIds: missions.map(m => m.id), previousTasks: tasks.map(t => t.text) }));
+          return;
+        }
+        // R1 — PROVENANCE. Un poste créé par la V2 mémorise les missions du modèle
+        // qu'il a reçues (tplMissionIds / tplMissionId) : une mission retirée ou
+        // déplacée à la main n'est jamais réajoutée. Un poste SANS provenance
+        // (préparé avant la V2, chargé à la main, copié d'une semaine ancienne) ne
+        // permet PAS de savoir si une mission absente a été retirée volontairement :
+        // comportement CONSERVATEUR — aucune mission n'y est ajoutée, les missions du
+        // modèle absentes sont seulement signalées (notAdded).
+        const hasProvenance = Array.isArray(target.tplMissionIds) || tasks.some(t => t.tplMissionId);
+        // Tâches déplacées HORS de ce poste (movedFrom) : toujours considérées présentes.
+        const movedOut = list.reduce((acc, i) => acc.concat((i.tasks || []).filter(t => t.movedFrom === target.id)), []);
+        const received = new Set((target.tplMissionIds || []).concat(tasks.map(t => t.tplMissionId).filter(Boolean), movedOut.map(t => t.tplMissionId).filter(Boolean)));
+        const texts = new Set(tasks.concat(movedOut).map(t => _wtNormText(t.text)));
+        const fresh = missions.filter(m => !received.has(m.id));
+        const missing = fresh.filter(m => !texts.has(_wtNormText(m.text)));
+        const matched = fresh.filter(m => texts.has(_wtNormText(m.text))).map(m => m.id);
+        // R5 — poste terminé (toutes les tâches cochées) qui recevrait une mission : il
+        // redeviendra « en cours » ; signalé dans l'aperçu.
+        const wasCompleted = tasks.length > 0 && tasks.every(t => t.done);
+        const ids = new Set(missions.map(m => m.id));
+        const removedFromModel = tasks.filter(t => t.tplMissionId && !ids.has(t.tplMissionId)).map(t => t.text);
+        // Intitulé modifié dans le modèle après la préparation de la semaine : la
+        // tâche réelle garde son ancien intitulé (jamais réécrite) — simplement signalé.
+        const byId = {}; missions.forEach(m => { byId[m.id] = m; });
+        const renamedInModel = tasks.filter(t => t.tplMissionId && byId[t.tplMissionId] && _wtNormText(byId[t.tplMissionId].text) !== _wtNormText(t.text))
+          .map(t => ({ current: t.text, model: byId[t.tplMissionId].text }));
+        const extra = { existingInstanceId: target.id, matchedIds: matched, removedFromModel, renamedInModel, hasProvenance };
+        if (!missing.length) return skip('already-present', extra);
+        if (!hasProvenance) return skip('legacy-not-completed', Object.assign(extra, { notAdded: missing.map(m => m.text) }));
+        items.push(Object.assign(base, { action: 'complete', reason: 'missing-missions', missionIds: missing.map(m => m.id), missionsToAdd: missing.map(m => m.text), wasCompleted }, extra));
+      });
+    });
+    const counts = { add: 0, complete: 0, replace: 0, skip: 0, inactive, missionsAdded: 0 };
+    items.forEach(it => {
+      counts[it.action]++;
+      if (it.action === 'add') counts.missionsAdded += it.missionsCount;
+      if (it.action === 'complete' || it.action === 'replace') counts.missionsAdded += it.missionIds.length;
+    });
+    return { weekKey, weekPast: ctx.weekPast, todayDateStr: ctx.todayStr, nowTime: ctx.nowTime, items, counts, v2: true };
+  }
+
   function previewWeekTemplateApplication(weekDoc, tpl, weekKey, opts) {
     if (!isValidWeekKey(weekKey)) throw _wtErr('invalid-week-key', 'Semaine invalide : ' + weekKey);
     const o = opts || {};
@@ -1590,6 +2037,7 @@
       transfers: new Set(act.transferTaskIds || []), covered: new Set(act.coveredTaskIds || []),
     } : null;
     const days = (weekDoc && weekDoc.days) || {};
+    if (isWeekTemplateV2(tpl)) return _wtPreviewV2(days, tpl, weekKey, o, { todayStr, nowTime, dateFor, weekPast, actSets });
     const items = [];
     let inactive = 0;
     _wtDayIds().forEach(dayId => {
@@ -1664,11 +2112,15 @@
   function _wtReplaceCandidateTasks(weekDoc, tpl, weekKey, todayStr) {
     const out = [];
     const sources = new Set(((tpl && tpl.columns) || []).map(c => c.sourceShiftTemplateId));
+    // V2 : un poste est aussi candidat par son RÔLE (postes préparés avant la V2,
+    // issus d'autres modèles de créneaux).
+    const v2 = isWeekTemplateV2(tpl);
+    const roles = new Set(v2 ? ((tpl && tpl.columns) || []).map(c => c.role) : []);
     const days = (weekDoc && weekDoc.days) || {};
     _wtDayIds().forEach(dayId => {
       if (window.MX.dateForWeekDay(weekKey, dayId) <= todayStr) return;
       (days[dayId] || []).forEach(inst => {
-        if (!sources.has(inst.templateId)) return;
+        if (!sources.has(inst.templateId) && !(v2 && (roles.has(inst.role) || roles.has(_wtRole(inst.name))))) return;
         (inst.tasks || []).forEach(t => out.push({ dayId, instanceId: inst.id, taskId: t.id, key: dayId + '_' + inst.id + '_' + t.id }));
       });
     });
@@ -1706,10 +2158,13 @@
     };
   }
 
-  function _wtTasksFromMissions(missions) {
+  // withSource (V2) : chaque tâche mémorise sa mission d'origine (tplMissionId).
+  function _wtTasksFromMissions(missions, withSource, startOrder) {
+    const base = startOrder || 0;
     return (missions || []).slice().sort((a, b) => (a.order || 0) - (b.order || 0)).map((m, i) => {
-      const t = { id: uuid(), text: m.text, order: i, done: false };
+      const t = { id: uuid(), text: m.text, order: base + i, done: false };
       if (m.category) t.category = m.category;
+      if (withSource) t.tplMissionId = m.id;
       return t;
     });
   }
@@ -1807,19 +2262,37 @@
       const colByKey = {};
       tpl.columns.forEach(c => { colByKey[c.key] = c; });
       const daysOut = {};
+      const v2 = isWeekTemplateV2(tpl);
       todo.forEach(it => {
         if (!daysOut[it.dayId]) daysOut[it.dayId] = ((wkDoc && wkDoc.days && wkDoc.days[it.dayId]) || []).slice();
         const list = daysOut[it.dayId];
         const col = colByKey[it.columnKey];
-        const cell = tpl.days[it.cellDayId || it.dayId][it.columnKey];
+        // V2 — poste déjà présent : ajout EN FIN de liste des seules missions
+        // manquantes ; identifiant, technicien, horaires, ordre, tâches
+        // existantes et coches du poste strictement conservés.
+        if (it.action === 'complete') {
+          const idx = list.findIndex(i => i.id === it.existingInstanceId);
+          const prev = list[idx];
+          const want = new Set(it.missionIds);
+          const add = _wtMissionsFor(tpl, it.dayId, col).filter(m => want.has(m.id));
+          const prevTasks = prev.tasks || [];
+          const received = new Set((prev.tplMissionIds || []).concat(it.missionIds, it.matchedIds || []));
+          list[idx] = Object.assign({}, prev, {
+            tasks: prevTasks.concat(_wtTasksFromMissions(add, true, prevTasks.length)),
+            tplMissionIds: Array.from(received),
+          });
+          return;
+        }
+        const missions = v2 ? _wtMissionsFor(tpl, it.dayId, col) : tpl.days[it.cellDayId || it.dayId][it.columnKey].missions;
         const fresh = {
           templateId: col.sourceShiftTemplateId,
           name: col.name, icon: col.icon || '', color: col.color || WT_DEFAULT_COLOR,
           start: col.start || '', end: col.end || '',
-          tasks: _wtTasksFromMissions(cell.missions),
+          tasks: _wtTasksFromMissions(missions, v2),
           weekTemplateId: templateId, weekTemplateName: tpl.name,
           appliedAt, appliedBy: actor || '',
         };
+        if (v2) { fresh.role = col.role; fresh.tplMissionIds = missions.map(m => m.id); }
         if (it.action === 'replace') {
           const idx = list.findIndex(i => i.id === it.existingInstanceId);
           const prev = list[idx];
@@ -1838,7 +2311,8 @@
       addLog({
         workerName: actor || '', action: 'week_template_apply',
         taskText: 'Modèle de semaine « ' + tplName + ' » appliqué à ' + weekKey + ' : ' +
-          result.counts.add + ' ajout(s), ' + result.counts.replace + ' remplacement(s), ' + result.counts.skip + ' ignoré(s)',
+          result.counts.add + ' ajout(s), ' + (result.v2 ? (result.counts.complete + ' poste(s) complété(s), ' + result.counts.missionsAdded + ' mission(s) ajoutée(s), ') : '') +
+          result.counts.replace + ' remplacement(s), ' + result.counts.skip + ' ignoré(s)',
       }).catch(() => {});
     }
     return result;
@@ -2763,6 +3237,7 @@
   window.MX = window.MX || {};
   window.MX.DB = {
     frHolidayOf,
+    isWeekTemplateV2, buildWeekTemplateV2, blankWeekTemplateV2From, activateWeekTemplateExclusive, applyWeekTemplateMissionOp, updateWeekTemplateMission,
     initDefaults, unsubAll,
     listenWeek, listenTeams, listenAlerts, listenAssignments,
     listenChecks, listenTasks, listenAllTasks, listenProducts, listenMessages,
