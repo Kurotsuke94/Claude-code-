@@ -1256,6 +1256,15 @@
   // du week-end (servis uniquement par la liste commune Soir week/JFL).
   const WT_ROLES = ['matin', 'journee', 'soir', 'jfl'];
   const WT_WEEKEND = ['samedi', 'dimanche'];
+  // HORAIRES PERSONNALISÉS (V2) : postes en nombre variable (rôle 'custom'),
+  // définis UNE fois (nom, horaires, couleur) et activés jour par jour (y
+  // compris le week-end). Aucun modèle de créneau : la source est la clé de
+  // l'horaire, préfixée — identifiant STABLE recopié dans les postes des
+  // semaines (templateId), qui ne sont jamais confondus avec Matin/Journée/Soir.
+  const WT_CUSTOM = 'custom';
+  const WT_CUSTOM_PREFIX = 'custom:';
+  function _wtIsCustom(c) { return !!(c && c.role === WT_CUSTOM); }
+  function _wtCustomInst(i) { return !!(i && (i.role === WT_CUSTOM || String(i.templateId || '').indexOf(WT_CUSTOM_PREFIX) === 0)); }
 
   function _wtDayIds() { return DAYS.map(d => d.id); }
   function _wtClone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
@@ -1367,9 +1376,17 @@
       if (start && !WT_TIME_RE.test(start)) throw bad('Heure de début invalide (format attendu HH:MM) : ' + start);
       if (end && !WT_TIME_RE.test(end)) throw bad('Heure de fin invalide (format attendu HH:MM) : ' + end);
       const out = { key, sourceShiftTemplateId: source, name: colName, icon, color, start, end, capturedAt: _wtStr(c.capturedAt) };
+      if (isV2 && _wtStr(c.role) === WT_CUSTOM) {
+        // Horaire personnalisé : source = sa propre clé (aucun modèle de créneau).
+        if (source !== WT_CUSTOM_PREFIX + key) throw bad('Horaire personnalisé « ' + colName + ' » : identifiant de source invalide.');
+        out.role = WT_CUSTOM;
+        out.archived = c.archived === true;      // archivé : conservé, jamais appliqué
+        out.holidays = c.holidays === true;      // servi aussi les jours fériés (sinon non)
+        return out;
+      }
       if (isV2) {
         const role = _wtStr(c.role);
-        if (WT_ROLES.indexOf(role) === -1) throw bad('Rôle de poste invalide : ' + (role || '(vide)') + ' (attendu : matin, journee, soir, jfl).');
+        if (WT_ROLES.indexOf(role) === -1) throw bad('Rôle de poste invalide : ' + (role || '(vide)') + ' (attendu : matin, journee, soir, jfl ou horaire personnalisé).');
         if (seenRoles[role]) throw bad('Le poste « ' + role + ' » ne peut apparaître qu\'une fois.');
         seenRoles[role] = true;
         out.role = role;
@@ -1390,6 +1407,12 @@
         const cell = (srcDay[c.key] && typeof srcDay[c.key] === 'object') ? srcDay[c.key] : {};
         if (!isV2) {
           days[dayId][c.key] = { active: cell.active === true, missions: normMissions(cell.missions, dayId) };
+          return;
+        }
+        if (c.role === WT_CUSTOM) {
+          // Horaire personnalisé : tous les jours possibles, week-end compris ;
+          // l'activation par jour est conservée même archivé (réactivation).
+          days[dayId][c.key] = { active: cell.active === true, missions: normMissions(cell.missions, dayId + ' · ' + c.name) };
           return;
         }
         if (c.role === 'jfl') {
@@ -1418,6 +1441,7 @@
     const byId = {};
     (shiftTemplates || []).forEach(t => { if (t && t.id) byId[t.id] = t; });
     return ((tpl && tpl.columns) || []).map(c => {
+      if (_wtIsCustom(c)) return { key: c.key, status: 'ok', changes: {} };   // horaire personnalisé : aucun modèle de créneau
       const cur = byId[c.sourceShiftTemplateId];
       if (!cur) return { key: c.key, status: 'source-missing', changes: {} };
       const changes = {};
@@ -1500,8 +1524,44 @@
   function blankWeekTemplateV2From(tpl, base) {
     if (!isWeekTemplateV2(tpl)) throw _wtErr('not-v2', 'Modèle de départ non V2.');
     const refs = {}, over = {};
-    tpl.columns.forEach(c => { refs[c.role] = { id: c.sourceShiftTemplateId }; over[c.role] = { name: c.name, icon: c.icon, color: c.color, start: c.start, end: c.end }; });
-    return buildWeekTemplateV2(refs, over, base);
+    tpl.columns.filter(c => !_wtIsCustom(c)).forEach(c => { refs[c.role] = { id: c.sourceShiftTemplateId }; over[c.role] = { name: c.name, icon: c.icon, color: c.color, start: c.start, end: c.end }; });
+    const out = buildWeekTemplateV2(refs, over, base);
+    // Horaires personnalisés NON archivés : repris (nouvelle clé, mêmes jours),
+    // sans missions.
+    tpl.columns.filter(c => _wtIsCustom(c) && !c.archived).forEach(c => {
+      const key = uuid();
+      out.columns.push({ key, role: WT_CUSTOM, sourceShiftTemplateId: WT_CUSTOM_PREFIX + key, name: c.name, icon: c.icon || '', color: c.color, start: c.start || '', end: c.end || '', capturedAt: '', archived: false, holidays: c.holidays === true });
+      _wtDayIds().forEach(d => { out.days[d][key] = { active: !!(tpl.days && tpl.days[d] && tpl.days[d][c.key] && tpl.days[d][c.key].active), missions: [] }; });
+    });
+    return normalizeWeekTemplate(out);
+  }
+  // Chevauchements d'horaires (pur, INFORMATIF : jamais bloquant). Signale, jour
+  // par jour, deux postes actifs dont les plages se recouvrent, dès qu'un
+  // horaire personnalisé est concerné (les recouvrements volontaires entre
+  // Matin / Journée / Soir ne sont pas signalés). Plage passant minuit : fin + 24 h.
+  function weekTemplateOverlaps(tpl) {
+    const out = [];
+    if (!isWeekTemplateV2(tpl)) return out;
+    const mins = s => { const m = WT_TIME_RE.exec(_wtStr(s)); return m ? parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(3, 5), 10) : null; };
+    const range = c => { const a = mins(c.start), b = mins(c.end); if (a === null || b === null) return null; return [a, b <= a ? b + 1440 : b]; };
+    _wtDayIds().forEach(dayId => {
+      const weekend = WT_WEEKEND.indexOf(dayId) !== -1;
+      const cols = (tpl.columns || []).filter(c => {
+        if (c.archived) return false;
+        const cell = tpl.days && tpl.days[dayId] && tpl.days[dayId][c.key];
+        if (_wtIsCustom(c)) return !!(cell && cell.active);
+        if (c.role === 'jfl') return weekend && !!(cell && cell.active);
+        return !weekend && !!(cell && cell.active);
+      });
+      for (let i = 0; i < cols.length; i++) for (let j = i + 1; j < cols.length; j++) {
+        const a = cols[i], b = cols[j];
+        if (!_wtIsCustom(a) && !_wtIsCustom(b)) continue;
+        const ra = range(a), rb = range(b);
+        if (!ra || !rb) continue;
+        if (ra[0] < rb[1] && rb[0] < ra[1]) out.push({ dayId, a: { key: a.key, name: a.name, start: a.start, end: a.end }, b: { key: b.key, name: b.name, start: b.start, end: b.end } });
+      }
+    });
+    return out;
   }
   function _wtNormText(s) { return _wtStr(s).replace(/\s+/g, ' ').trim().toLowerCase(); }
   // Missions servies pour un jour × poste : liste commune pour Soir week/JFL.
@@ -1515,7 +1575,8 @@
     const col = (t.columns || []).find(c => c.key === colKey);
     if (!col) throw _wtErr('invalid-op', 'Poste introuvable dans la semaine type.');
     if (col.role === 'jfl') { col.missions = col.missions || []; return { list: col.missions, shared: true, col }; }
-    if (WT_WEEKEND.indexOf(dayId) !== -1) throw _wtErr('invalid-op', 'Le ' + dayId + ' utilise uniquement Soir week/JFL.');
+    if (col.archived) throw _wtErr('column-archived', 'L\'horaire « ' + col.name + ' » est archivé : réactivez-le avant d\'y ajouter des missions.');
+    if (WT_WEEKEND.indexOf(dayId) !== -1 && !_wtIsCustom(col)) throw _wtErr('invalid-op', 'Le ' + dayId + ' utilise uniquement Soir week/JFL.');
     const cell = t.days && t.days[dayId] && t.days[dayId][colKey];
     if (!cell) throw _wtErr('invalid-op', 'Jour ou poste introuvable dans la semaine type.');
     cell.missions = cell.missions || [];
@@ -1584,9 +1645,12 @@
       if (tg.cell) tg.cell.active = true;
     } else if (o.type === 'toggle') {
       // Activer / désactiver un poste standard un jour de semaine.
+      // Horaire personnalisé : tous les jours, week-end compris ; « retirer d'un
+      // jour » = désactiver (définition et missions conservées).
       const col = (t.columns || []).find(c => c.key === o.colKey);
       if (!col || col.role === 'jfl') throw _wtErr('invalid-op', 'Ce poste ne s\'active pas jour par jour.');
-      if (WT_WEEKEND.indexOf(o.dayId) !== -1) throw _wtErr('invalid-op', 'Le ' + o.dayId + ' utilise uniquement Soir week/JFL.');
+      if (WT_WEEKEND.indexOf(o.dayId) !== -1 && !_wtIsCustom(col)) throw _wtErr('invalid-op', 'Le ' + o.dayId + ' utilise uniquement Soir week/JFL.');
+      if (col.archived && o.active) throw _wtErr('column-archived', 'L\'horaire « ' + col.name + ' » est archivé : réactivez-le d\'abord.');
       const cell = t.days && t.days[o.dayId] && t.days[o.dayId][o.colKey];
       if (!cell) throw _wtErr('invalid-op', 'Jour ou poste introuvable dans la semaine type.');
       cell.active = !!o.active;
@@ -1598,7 +1662,40 @@
       // Réglages d'un poste PROPRES à la semaine type (aucun modèle de créneau modifié).
       const col = (t.columns || []).find(c => c.key === o.colKey);
       if (!col) throw _wtErr('invalid-op', 'Poste introuvable dans la semaine type.');
+      if (_wtIsCustom(col) && o.name !== undefined && !_wtStr(o.name).trim()) throw _wtErr('invalid-op', 'Le nom de l\'horaire est obligatoire.');
       ['name', 'icon', 'color', 'start', 'end'].forEach(f => { if (o[f] !== undefined) col[f] = _wtStr(o[f]); });
+      if (o.holidays !== undefined) {
+        if (!_wtIsCustom(col)) throw _wtErr('invalid-op', 'Seuls les horaires personnalisés se règlent pour les jours fériés.');
+        col.holidays = !!o.holidays;
+      }
+    } else if (o.type === 'addColumn') {
+      // Nouvel horaire personnalisé. colKey fourni par l'appelant : ajout
+      // IDEMPOTENT (une relance après coupure réseau ne crée pas de doublon).
+      if (o.colKey && (t.columns || []).some(c => c.key === o.colKey)) return normalizeWeekTemplate(t);
+      const name = _wtStr(o.name).trim();
+      if (!name) throw _wtErr('invalid-op', 'Le nom de l\'horaire est obligatoire.');
+      if (!_wtStr(o.start) || !_wtStr(o.end)) throw _wtErr('invalid-op', 'Les heures de début et de fin sont obligatoires.');
+      if ((t.columns || []).length >= WT_LIMITS.columns) throw _wtErr('column-limit', 'Nombre maximal d\'horaires atteint (' + WT_LIMITS.columns + ' postes par semaine type, archivés compris). Supprimez un horaire inutilisé.');
+      const key = _wtStr(o.colKey) || uuid();
+      const days = Array.isArray(o.days) ? o.days : [];
+      t.columns.push({ key, role: WT_CUSTOM, sourceShiftTemplateId: WT_CUSTOM_PREFIX + key, name, icon: _wtStr(o.icon), color: _wtStr(o.color) || WT_DEFAULT_COLOR, start: _wtStr(o.start), end: _wtStr(o.end), capturedAt: '', archived: false, holidays: !!o.holidays });
+      t.days = t.days || {};
+      _wtDayIds().forEach(d => { t.days[d] = t.days[d] || {}; t.days[d][key] = { active: days.indexOf(d) !== -1, missions: [] }; });
+    } else if (o.type === 'archiveColumn') {
+      // Archiver (ou réactiver) un horaire personnalisé : définition, jours et
+      // missions CONSERVÉS ; un horaire archivé n'est plus jamais appliqué.
+      const col = (t.columns || []).find(c => c.key === o.colKey);
+      if (!col) throw _wtErr('invalid-op', 'Horaire introuvable dans la semaine type.');
+      if (!_wtIsCustom(col)) throw _wtErr('invalid-op', 'Les postes Matin, Journée, Soir et Soir week/JFL ne s\'archivent pas.');
+      col.archived = o.archived !== false;
+    } else if (o.type === 'deleteColumn') {
+      // Suppression DÉFINITIVE d'un horaire personnalisé jamais utilisé (contrôle
+      // d'utilisation fait AVANT, voir updateWeekTemplateMission). Idempotente.
+      const idx = (t.columns || []).findIndex(c => c.key === o.colKey);
+      if (idx === -1) return normalizeWeekTemplate(t);
+      if (!_wtIsCustom(t.columns[idx])) throw _wtErr('invalid-op', 'Les postes Matin, Journée, Soir et Soir week/JFL ne se suppriment pas.');
+      t.columns.splice(idx, 1);
+      _wtDayIds().forEach(d => { if (t.days && t.days[d]) delete t.days[d][o.colKey]; });
     } else {
       throw _wtErr('invalid-op', 'Opération inconnue : ' + o.type);
     }
@@ -1639,6 +1736,22 @@
   // jamais en concurrence entre elles. Conflit avec un AUTRE responsable : rejeu
   // avec un délai aléatoire croissant (jusqu'à 8 essais).
   const _wtOpQueue = {};
+  // Utilisation d'un horaire personnalisé dans les semaines réelles (lecture
+  // seule) : postes dont la source est cet horaire, toutes semaines confondues.
+  async function weekTemplateColumnUsage(colKey) {
+    const src = WT_CUSTOM_PREFIX + _wtStr(colKey);
+    const snap = await R_WEEK_SLOTS().get();
+    const weeks = [];
+    let posts = 0;
+    snap.docs.forEach(d => {
+      const days = (d.data() || {}).days || {};
+      let n = 0;
+      Object.keys(days).forEach(k => (Array.isArray(days[k]) ? days[k] : []).forEach(i => { if (i && i.templateId === src) n++; }));
+      if (n) { weeks.push(d.id); posts += n; }
+    });
+    weeks.sort();
+    return { weeks, posts };
+  }
   function updateWeekTemplateMission(id, op, actor) {
     const prev = _wtOpQueue[id] || Promise.resolve();
     const run = prev.catch(() => {}).then(() => _wtMissionWithRetry(id, op, actor));
@@ -1648,6 +1761,13 @@
   async function _wtMissionWithRetry(id, op, actor) {
     const o = Object.assign({}, op || {});
     if (o.type === 'add' && !o.missionId) o.missionId = uuid();   // rejeu sans doublon
+    if (o.type === 'addColumn' && !o.colKey) o.colKey = uuid();   // rejeu sans doublon
+    // Un horaire déjà utilisé dans une semaine réelle n'est JAMAIS supprimé :
+    // il doit être archivé (les postes des semaines gardent leur copie).
+    if (o.type === 'deleteColumn') {
+      const usage = await weekTemplateColumnUsage(o.colKey);
+      if (usage.weeks.length) throw _wtErr('column-in-use', 'Cet horaire est utilisé dans ' + usage.weeks.length + ' semaine(s) (' + usage.weeks.join(', ') + ') : archivez-le au lieu de le supprimer.', { usage });
+    }
     for (let attempt = 1; ; attempt++) {
       const seen = {};
       try { return await _wtMissionTx(id, o, actor, seen); }
@@ -1929,8 +2049,15 @@
       (tpl.columns || []).forEach(col => {
         const cell = (tpl.days && tpl.days[dayId] && tpl.days[dayId][col.key]) || { active: false };
         const isJfl = col.role === 'jfl';
+        const custom = _wtIsCustom(col);
         let active;
-        if (jflDay) {
+        if (custom) {
+          // Horaire personnalisé : jours choisis (week-end compris) ; jamais
+          // appliqué s'il est archivé ; jour férié : seulement s'il est prévu.
+          if (col.archived || cell.active !== true) { inactive++; return; }
+          if (hol && !col.holidays) { items.push({ dayId, dateStr, columnKey: col.key, columnName: col.name, role: col.role, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: 0, action: 'skip', reason: 'holiday', holiday: hol }); return; }
+          active = true;
+        } else if (jflDay) {
           if (!isJfl) {
             if (hol && !weekend && cell.active) items.push({ dayId, dateStr, columnKey: col.key, columnName: col.name, role: col.role, sourceShiftTemplateId: col.sourceShiftTemplateId || null, missionsCount: 0, action: 'skip', reason: 'holiday', holiday: hol });
             else inactive++;
@@ -1954,7 +2081,13 @@
           if (ended === null) return skip('today-no-schedule');
           if (ended) return skip('slot-ended');
         }
-        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId || i.role === col.role || _wtRole(i.name) === col.role);
+        // Rapprochement : horaire personnalisé UNIQUEMENT par sa source (clé
+        // stable) ; postes Matin/Journée/Soir/JFL par source, rôle ou nom — en
+        // ignorant les postes issus d'horaires personnalisés (« Soir rose »
+        // n'est jamais pris pour le Soir).
+        const same = custom
+          ? list.filter(i => i.templateId === col.sourceShiftTemplateId)
+          : list.filter(i => !_wtCustomInst(i) && (i.templateId === col.sourceShiftTemplateId || i.role === col.role || _wtRole(i.name) === col.role));
         if (!same.length) { items.push(Object.assign(base, { action: 'add', reason: 'absent', missionIds: missions.map(m => m.id) })); return; }
         const target = same[0];
         const tasks = target.tasks || [];
@@ -2079,7 +2212,7 @@
         // déjà présent ce jour-là n'est jamais dupliqué, même si son modèle
         // d'origine a été supprimé ou renommé.
         const colRole = _wtRole(col.name);
-        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId || (colRole && _wtRole(i.name) === colRole));
+        const same = list.filter(i => i.templateId === col.sourceShiftTemplateId || (colRole && !_wtCustomInst(i) && _wtRole(i.name) === colRole));
         if (!same.length) { items.push(Object.assign(base, { action: 'add', reason: 'absent' })); return; }
         const states = same.map(_wtInstanceState);
         if (states.indexOf('started') !== -1) return skip('started', { existingInstanceId: same[states.indexOf('started')].id });
@@ -2115,12 +2248,12 @@
     // V2 : un poste est aussi candidat par son RÔLE (postes préparés avant la V2,
     // issus d'autres modèles de créneaux).
     const v2 = isWeekTemplateV2(tpl);
-    const roles = new Set(v2 ? ((tpl && tpl.columns) || []).map(c => c.role) : []);
+    const roles = new Set(v2 ? ((tpl && tpl.columns) || []).filter(c => !_wtIsCustom(c)).map(c => c.role) : []);
     const days = (weekDoc && weekDoc.days) || {};
     _wtDayIds().forEach(dayId => {
       if (window.MX.dateForWeekDay(weekKey, dayId) <= todayStr) return;
       (days[dayId] || []).forEach(inst => {
-        if (!sources.has(inst.templateId) && !(v2 && (roles.has(inst.role) || roles.has(_wtRole(inst.name))))) return;
+        if (!sources.has(inst.templateId) && !(v2 && !_wtCustomInst(inst) && (roles.has(inst.role) || roles.has(_wtRole(inst.name))))) return;
         (inst.tasks || []).forEach(t => out.push({ dayId, instanceId: inst.id, taskId: t.id, key: dayId + '_' + inst.id + '_' + t.id }));
       });
     });
@@ -3238,6 +3371,7 @@
   window.MX.DB = {
     frHolidayOf,
     isWeekTemplateV2, buildWeekTemplateV2, blankWeekTemplateV2From, activateWeekTemplateExclusive, applyWeekTemplateMissionOp, updateWeekTemplateMission,
+    weekTemplateOverlaps, weekTemplateColumnUsage, weekTemplateMaxColumns: () => WT_LIMITS.columns,
     initDefaults, unsubAll,
     listenWeek, listenTeams, listenAlerts, listenAssignments,
     listenChecks, listenTasks, listenAllTasks, listenProducts, listenMessages,

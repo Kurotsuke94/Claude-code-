@@ -87,6 +87,12 @@
       (_days() || []).forEach(d => (tpl.columns || []).forEach(c => {
         const cell = (tpl.days && tpl.days[d.id] && tpl.days[d.id][c.key]) || {};
         const weekend = d.we === true;
+        if (c.role === 'custom') {
+          // Horaire personnalisé : jours choisis, week-end compris ; archivé : ignoré.
+          if (c.archived || !cell.active) return;
+          cells++; active++; missions += (cell.missions || []).length;
+          return;
+        }
         if (c.role === 'jfl' ? !weekend : weekend) return;
         cells++;
         if (cell.active) { active++; if (c.role !== 'jfl') missions += (cell.missions || []).length; }
@@ -841,6 +847,9 @@
       case 'toggle': return 'Activation / désactivation d\'un poste';
       case 'meta': return 'Nom ou description de la semaine type';
       case 'column': return 'Réglage d\'un poste';
+      case 'addColumn': return 'Création de l\'horaire « ' + (o.name || '') + ' »';
+      case 'archiveColumn': return o.archived === false ? 'Réactivation d\'un horaire' : 'Archivage d\'un horaire';
+      case 'deleteColumn': return 'Suppression d\'un horaire';
     }
     return '';
   }
@@ -968,24 +977,82 @@
       + '<span><b>' + s.missions + '</b> missions</span>'
       + '<span class="wt2-legend"><i class="fas fa-link"></i> Soir week/JFL : liste commune aux samedis, dimanches et jours fériés</span></div>'
       + '</div>';
+    const full = t.columns.length >= _v2MaxCols();
+    h += '<div class="wt2-hr-bar"><button type="button" class="wt-btn wt-btn--primary" id="wt2-add-hr"' + (full ? ' disabled title="Nombre maximal de postes atteint"' : '') + ' onclick="MX.Pages.WeekTpl._v2AddColOpen()"><i class="fas fa-plus"></i> Ajouter un horaire</button>'
+      + '<span class="wt-sec-help">' + (full ? 'Limite atteinte : ' + _v2MaxCols() + ' postes par semaine type (archivés compris). Supprimez un horaire inutilisé pour en créer un autre.' : 'Horaires personnalisés : nom, heures, couleur et jours au choix (' + (_v2MaxCols() - t.columns.length) + ' encore possible(s)).') + '</span></div>';
+    h += _renderOverlaps2(t);
     h += _renderPostSettings2(t);
     h += _renderGrid2(t, false);
     h += '</div>';
     return h;
   }
+  const DAY_SHORT = { lundi: 'L', mardi: 'Ma', mercredi: 'Me', jeudi: 'J', vendredi: 'V', samedi: 'S', dimanche: 'D' };
+  const V2_PALETTE = PALETTE.concat(['#9CA3AF', '#F9A8D4', '#14B8A6', '#8B5CF6']).filter((p, i, a) => a.indexOf(p) === i);
+  function _v2MaxCols() { return (MX.DB.weekTemplateMaxColumns && MX.DB.weekTemplateMaxColumns()) || 12; }
+  function _v2Palette(sel, onPick) {
+    const cur = String(sel || '').toLowerCase();
+    return '<div class="wt-palette" role="radiogroup" aria-label="Couleur">' + V2_PALETTE.map(p =>
+      '<button type="button" role="radio" aria-checked="' + (p.toLowerCase() === cur) + '" class="wt-swatch' + (p.toLowerCase() === cur ? ' is-sel' : '') + '" style="background:' + p + '" title="' + p + '" data-color="' + p + '" onclick="' + onPick(p) + '"></button>').join('') + '</div>';
+  }
   function _renderPostSettings2(t) {
-    let h = '<details class="wt2-settings"><summary><i class="fas fa-sliders"></i> Réglages des postes (nom, horaires, couleur)</summary><div class="wt2-settings-body">';
-    t.columns.forEach(c => {
+    const std = t.columns.filter(c => c.role !== 'custom');
+    const cust = t.columns.filter(c => c.role === 'custom' && !c.archived);
+    const arch = t.columns.filter(c => c.role === 'custom' && c.archived);
+    let h = '<details class="wt2-settings"' + (_v2.settingsOpen ? ' open' : '') + ' ontoggle="MX.Pages.WeekTpl._v2SettingsToggle(this.open)"><summary><i class="fas fa-sliders"></i> Horaires et postes (nom, heures, couleur, jours)</summary><div class="wt2-settings-body">';
+    std.forEach(c => {
       const k = esc(c.key);
       h += '<div class="wt2-set-row" style="--wt-col:' + _safeColor(c.color) + '" data-col="' + k + '">'
         + '<input class="fi fi-sm" maxlength="60" value="' + esc(c.name) + '" aria-label="Nom du poste" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'name\',this.value)">'
         + '<input type="time" class="fi fi-sm" value="' + esc(c.start) + '" aria-label="Début" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'start\',this.value)">'
         + '<input type="time" class="fi fi-sm" value="' + esc(c.end) + '" aria-label="Fin" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'end\',this.value)">'
-        + '<div class="wt-palette" role="radiogroup" aria-label="Couleur">' + PALETTE.concat(['#9CA3AF']).filter((p, i, a) => a.indexOf(p) === i).map(p =>
-          '<button type="button" role="radio" aria-checked="' + (p.toLowerCase() === String(c.color).toLowerCase()) + '" class="wt-swatch' + (p.toLowerCase() === String(c.color).toLowerCase() ? ' is-sel' : '') + '" style="background:' + p + '" title="' + p + '" onclick="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'color\',\'' + p + '\')"></button>').join('') + '</div>'
+        + _v2Palette(c.color, p => 'MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'color\',\'' + p + '\')')
         + '</div>';
     });
-    return h + '<div class="wt-sec-help">Ces réglages sont propres à la semaine type : les modèles de créneaux ne sont pas modifiés.</div></div></details>';
+    if (cust.length) h += '<div class="wt2-set-sub">Horaires personnalisés</div>';
+    cust.forEach(c => {
+      const k = esc(c.key);
+      h += '<div class="wt2-set-row is-custom" style="--wt-col:' + _safeColor(c.color) + '" data-col="' + k + '">'
+        + '<input class="fi fi-sm" maxlength="60" value="' + esc(c.name) + '" aria-label="Nom de l\'horaire" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'name\',this.value)">'
+        + '<input type="time" class="fi fi-sm" value="' + esc(c.start) + '" aria-label="Début" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'start\',this.value)">'
+        + '<input type="time" class="fi fi-sm" value="' + esc(c.end) + '" aria-label="Fin" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'end\',this.value)">'
+        + _v2Palette(c.color, p => 'MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'color\',\'' + p + '\')')
+        + '<input type="color" class="wt2-color-free" value="' + esc(_safeColor(c.color).toLowerCase()) + '" aria-label="Couleur personnalisée" title="Couleur personnalisée" onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'color\',this.value.toUpperCase())">'
+        + '<div class="wt2-days" role="group" aria-label="Jours de l\'horaire">' + _days().map(d => {
+          const on = !!(t.days[d.id] && t.days[d.id][c.key] && t.days[d.id][c.key].active);
+          return '<label class="wt2-chip' + (on ? ' is-on' : '') + '" title="' + esc(d.l) + '"><input type="checkbox" data-day="' + esc(d.id) + '"' + (on ? ' checked' : '') + ' onchange="MX.Pages.WeekTpl._v2Toggle(\'' + esc(d.id) + '\',\'' + k + '\',this.checked)"><span>' + DAY_SHORT[d.id] + '</span></label>';
+        }).join('') + '</div>'
+        + '<label class="wt2-hol"><input type="checkbox"' + (c.holidays ? ' checked' : '') + ' onchange="MX.Pages.WeekTpl._v2Col(\'' + k + '\',\'holidays\',this.checked)"> Aussi les jours fériés</label>'
+        + '<span class="wt2-col-acts">'
+        + '<button type="button" class="wt-btn wt-btn--sm" title="Archiver : l\'horaire n\'est plus appliqué, rien n\'est supprimé" onclick="MX.Pages.WeekTpl._v2ArchiveCol(\'' + k + '\',true)"><i class="fas fa-box-archive"></i> Archiver</button>'
+        + '<button type="button" class="wt-btn wt-btn--sm wt-btn--danger" title="Supprimer" onclick="MX.Pages.WeekTpl._v2DeleteCol(\'' + k + '\')"><i class="fas fa-trash"></i></button>'
+        + '</span></div>';
+    });
+    if (arch.length) {
+      h += '<div class="wt2-set-sub">Horaires archivés <span>(conservés, jamais appliqués)</span></div>';
+      arch.forEach(c => {
+        const k = esc(c.key);
+        h += '<div class="wt2-set-row is-archived" style="--wt-col:' + _safeColor(c.color) + '" data-col="' + k + '"><span class="wt2-arch-name"><span class="wt2-dot"></span>' + esc(c.name) + ' · ' + esc(_hours(c)) + '</span>'
+          + '<span class="wt2-col-acts"><button type="button" class="wt-btn wt-btn--sm" onclick="MX.Pages.WeekTpl._v2ArchiveCol(\'' + k + '\',false)"><i class="fas fa-rotate-left"></i> Réactiver</button>'
+          + '<button type="button" class="wt-btn wt-btn--sm wt-btn--danger" title="Supprimer" onclick="MX.Pages.WeekTpl._v2DeleteCol(\'' + k + '\')"><i class="fas fa-trash"></i></button></span></div>';
+      });
+    }
+    return h + '<div class="wt-sec-help">Ces réglages sont propres à la semaine type : les modèles de créneaux ne sont pas modifiés. Les semaines déjà préparées gardent leurs horaires.</div></div></details>';
+  }
+  // Chevauchements : SIGNALÉS, jamais bloqués (cas volontaires possibles).
+  function _renderOverlaps2(t) {
+    const ov = (MX.DB.weekTemplateOverlaps && MX.DB.weekTemplateOverlaps(t)) || [];
+    if (!ov.length) return '';
+    const dl = id => (_days().find(d => d.id === id) || { l: id }).l.toLowerCase();
+    // Regroupé par paire d'horaires : une ligne par paire, avec ses jours.
+    const pairs = [];
+    ov.forEach(o => {
+      let p = pairs.find(x => x.a.key === o.a.key && x.b.key === o.b.key);
+      if (!p) pairs.push(p = { a: o.a, b: o.b, days: [] });
+      p.days.push(dl(o.dayId));
+    });
+    return '<div class="wt-alert is-warn" id="wt2-overlaps" role="status"><i class="fas fa-triangle-exclamation"></i><div><b>Horaires qui se chevauchent</b> (simple signalement, rien n\'est bloqué) :<ul>'
+      + pairs.map(p => '<li>' + esc(p.a.name) + ' (' + esc(p.a.start) + '–' + esc(p.a.end) + ') et ' + esc(p.b.name) + ' (' + esc(p.b.start) + '–' + esc(p.b.end) + ') : ' + esc(p.days.join(', ')) + '</li>').join('')
+      + '</ul></div></div>';
   }
   function _renderGrid2(t, readOnly) {
     const colsByRole = {};
@@ -998,6 +1065,9 @@
       } else {
         ROLE_ORDER.forEach(r => { if (colsByRole[r]) h += _renderCard2(t, d.id, colsByRole[r], readOnly); });
       }
+      // Horaires personnalisés : seulement les jours où ils sont prévus (triés par
+      // heure de début) ; les jours se règlent dans « Horaires et postes ».
+      _v2CustomFor(t, d.id).forEach(c => { h += _renderCard2(t, d.id, c, readOnly); });
       h += '</section>';
     });
     return h + '</div>';
@@ -1008,12 +1078,15 @@
     const list = shared ? (col.missions || []) : (cell.missions || []);
     const active = cell.active === true;
     const k = esc(col.key), dd = esc(dayId);
-    let h = '<div class="wt2-card' + (active ? '' : ' is-off') + (shared ? ' is-shared' : '') + '" style="--wt-col:' + _safeColor(col.color) + '" data-day="' + dd + '" data-col="' + k + '" data-role="' + esc(col.role) + '"'
+    const custom = col.role === 'custom';
+    let h = '<div class="wt2-card' + (active ? '' : ' is-off') + (shared ? ' is-shared' : '') + (custom ? ' is-custom' : '') + '" style="--wt-col:' + _safeColor(col.color) + '" data-day="' + dd + '" data-col="' + k + '" data-role="' + esc(col.role) + '"'
       + (readOnly ? '' : ' ondragover="MX.Pages.WeekTpl._v2DragOver(event)" ondragleave="MX.Pages.WeekTpl._v2DragLeave(event)" ondrop="MX.Pages.WeekTpl._v2Drop(event,\'' + dd + '\',\'' + k + '\',-1)"') + '>';
-    h += '<div class="wt2-card-hd' + (!shared && !readOnly ? ' has-switch' : '') + '"><span class="wt2-ico">' + esc(col.icon || '') + '</span><span class="wt2-name">' + esc(col.name) + '</span>'
-      + (!shared && !readOnly ? '<label class="wt-switch wt-switch--sm" title="Poste actif ce jour-là"><input type="checkbox" ' + (active ? 'checked' : '') + ' aria-label="' + esc(col.name) + ' actif le ' + dd + '" onchange="MX.Pages.WeekTpl._v2Toggle(\'' + dd + '\',\'' + k + '\',this.checked)"><span></span></label>' : '')
+    h += '<div class="wt2-card-hd' + (!shared && !readOnly ? ' has-switch' : '') + '"><span class="wt2-ico">' + (custom && !col.icon ? '<span class="wt2-dot"></span>' : esc(col.icon || '')) + '</span><span class="wt2-name">' + esc(col.name) + '</span>'
+      + (!shared && !readOnly ? '<label class="wt-switch wt-switch--sm" title="' + (custom ? 'Décocher pour retirer cet horaire de ce jour (sa définition et ses autres jours sont conservés)' : 'Poste actif ce jour-là') + '"><input type="checkbox" ' + (active ? 'checked' : '') + ' aria-label="' + esc(col.name) + ' actif le ' + dd + '" onchange="MX.Pages.WeekTpl._v2Toggle(\'' + dd + '\',\'' + k + '\',this.checked)"><span></span></label>' : '')
       + '</div>';
-    h += '<div class="wt2-hours">' + esc(_hours(col)) + '</div>';
+    const ov = custom ? _v2OverlapNames(t, dayId, col.key) : [];
+    h += '<div class="wt2-hours">' + esc(_hours(col)) + (custom ? (col.holidays ? ' · aussi les jours fériés' : '') : '')
+      + (ov.length ? ' <span class="wt2-ov" title="Chevauche : ' + esc(ov.join(', ')) + '"><i class="fas fa-triangle-exclamation"></i> chevauche ' + esc(ov.join(', ')) + '</span>' : '') + '</div>';
     if (shared) h += '<div class="wt2-shared" title="Même liste le samedi, le dimanche et les jours fériés"><i class="fas fa-link"></i> Liste commune · samedi, dimanche, jours fériés</div>';
     if (!active && !shared) h += '<div class="wt2-off">Poste inactif ce jour : il ne sera pas créé.</div>';
     h += '<div class="wt2-tasks">';
@@ -1147,6 +1220,95 @@
   function _v2Meta(field, value) { _v2Run('meta:' + field, { type: 'meta', [field]: value }); }
   function _v2Col(colKey, field, value) { _v2Run('col:' + colKey + ':' + field, Object.assign({ type: 'column', colKey }, { [field]: value })); }
 
+  // ── Horaires personnalisés ──
+  // Définition (nom, heures, couleur, jours fériés) UNE fois ; activée jour par
+  // jour. Retirer d'un jour = désactiver ce jour (définition conservée).
+  function _v2CustomFor(t, dayId) {
+    return t.columns.filter(c => c.role === 'custom' && !c.archived && t.days[dayId] && t.days[dayId][c.key] && t.days[dayId][c.key].active)
+      .slice().sort((a, b) => String(a.start).localeCompare(String(b.start)) || String(a.name).localeCompare(String(b.name)));
+  }
+  function _v2OverlapNames(t, dayId, colKey) {
+    const ov = (MX.DB.weekTemplateOverlaps && MX.DB.weekTemplateOverlaps(t)) || [];
+    return ov.filter(o => o.dayId === dayId && (o.a.key === colKey || o.b.key === colKey)).map(o => o.a.key === colKey ? o.b.name : o.a.name);
+  }
+  function _v2SettingsToggle(open) { _v2.settingsOpen = !!open; }
+  function _v2AddColOpen() {
+    const t = _v2Tpl(); if (!t || t.__error) return;
+    if (t.columns.length >= _v2MaxCols()) { MX.toast('Nombre maximal de postes atteint (' + _v2MaxCols() + ')', true); return; }
+    const v = _v2.newCol || { name: '', start: '', end: '', color: '#EC4899', days: ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi'], holidays: false };
+    _v2.newCol = v;
+    MX.showModal({
+      title: 'Ajouter un horaire',
+      sub: 'Nouvel horaire de la semaine type : vous pourrez ensuite y ajouter ses missions, jour par jour.',
+      noAutoClose: true,
+      body: '<div class="wt2-newcol" id="wt2-newcol">'
+        + '<label class="wt-lbl" for="wt2-nc-name">Nom</label><input id="wt2-nc-name" class="fi" maxlength="60" placeholder="ex. Rose" value="' + esc(v.name) + '">'
+        + '<div class="wt2-nc-times"><div><label class="wt-lbl" for="wt2-nc-start">Début</label><input id="wt2-nc-start" type="time" class="fi" value="' + esc(v.start) + '"></div>'
+        + '<div><label class="wt-lbl" for="wt2-nc-end">Fin</label><input id="wt2-nc-end" type="time" class="fi" value="' + esc(v.end) + '"></div></div>'
+        + '<label class="wt-lbl">Couleur</label><input type="hidden" id="wt2-nc-color" value="' + esc(v.color) + '">'
+        + '<div class="wt2-nc-colors">' + _v2Palette(v.color, p => 'MX.Pages.WeekTpl._v2PickNewColor(\'' + p + '\')')
+        + '<input type="color" id="wt2-nc-free" class="wt2-color-free" value="' + esc(_safeColor(v.color).toLowerCase()) + '" aria-label="Couleur personnalisée" title="Couleur personnalisée" oninput="MX.Pages.WeekTpl._v2PickNewColor(this.value.toUpperCase(),true)"></div>'
+        + '<label class="wt-lbl">Jours</label><div class="wt2-days" role="group" aria-label="Jours">' + _days().map(d =>
+          '<label class="wt2-chip' + (v.days.indexOf(d.id) !== -1 ? ' is-on' : '') + '" title="' + esc(d.l) + '"><input type="checkbox" class="wt2-nc-day" value="' + esc(d.id) + '"' + (v.days.indexOf(d.id) !== -1 ? ' checked' : '') + ' onchange="this.parentNode.classList.toggle(\'is-on\',this.checked)"><span>' + DAY_SHORT[d.id] + '</span></label>').join('') + '</div>'
+        + '<label class="wt2-hol"><input type="checkbox" id="wt2-nc-hol"' + (v.holidays ? ' checked' : '') + '> Aussi les jours fériés <span>(sinon, l\'horaire n\'est pas créé un jour férié)</span></label>'
+        + '<div class="wt-alert is-error" id="wt2-nc-err" hidden></div>'
+        + '</div>',
+      actions: [
+        { label: '<i class="fas fa-plus"></i> Créer l\'horaire', cls: 'confirm', id: 'wt2-nc-ok', fn: _v2AddColCommit },
+        { label: 'Annuler', cls: 'cancel', fn: () => { _v2.newCol = null; MX.closeModal(); } },
+      ],
+    });
+    setTimeout(() => { const f = document.getElementById('wt2-nc-name'); if (f) f.focus(); }, 0);
+  }
+  function _v2PickNewColor(c, fromFree) {
+    const h = document.getElementById('wt2-nc-color'); if (h) h.value = c;
+    document.querySelectorAll('#wt2-newcol .wt-swatch').forEach(b => { const on = String(b.dataset.color).toLowerCase() === String(c).toLowerCase(); b.classList.toggle('is-sel', on); b.setAttribute('aria-checked', on); });
+    if (!fromFree) { const f = document.getElementById('wt2-nc-free'); if (f) f.value = String(c).toLowerCase(); }
+  }
+  function _v2AddColCommit() {
+    const val = id => ((document.getElementById(id) || {}).value || '').trim();
+    const v = {
+      name: val('wt2-nc-name'), start: val('wt2-nc-start'), end: val('wt2-nc-end'), color: val('wt2-nc-color') || '#EC4899',
+      days: Array.from(document.querySelectorAll('#wt2-newcol .wt2-nc-day')).filter(x => x.checked).map(x => x.value),
+      holidays: !!(document.getElementById('wt2-nc-hol') || {}).checked,
+    };
+    _v2.newCol = v;
+    const err = !v.name ? 'Donnez un nom à l\'horaire.' : (!v.start || !v.end) ? 'Indiquez l\'heure de début et l\'heure de fin.' : !/^#[0-9A-Fa-f]{6}$/.test(v.color) ? 'Couleur invalide.' : '';
+    const box = document.getElementById('wt2-nc-err');
+    if (err) { if (box) { box.textContent = err; box.hidden = false; } return; }
+    MX.closeModal();
+    _v2.newCol = null;
+    _v2.settingsOpen = true;
+    const colKey = MX.uuid();
+    if (!v.days.length) MX.toast('Horaire créé sans jour : cochez ses jours dans « Horaires et postes »');
+    _v2Run('addcol:' + colKey, { type: 'addColumn', colKey, name: v.name, start: v.start, end: v.end, color: v.color.toUpperCase(), days: v.days, holidays: v.holidays });
+  }
+  function _v2ArchiveCol(colKey, archived) {
+    const t = _v2Tpl(); const c = t && !t.__error && t.columns.find(x => x.key === colKey); if (!c) return;
+    const run = () => _v2Run('arch:' + colKey, { type: 'archiveColumn', colKey, archived: archived !== false });
+    if (archived === false) return run();
+    MX.showModal('Archiver l\'horaire « ' + c.name + ' » ?', 'Il ne sera plus créé dans les semaines à venir. Sa définition, ses jours et ses missions sont conservés (réactivation possible). Les semaines déjà préparées ne sont pas modifiées.',
+      [{ label: '<i class="fas fa-box-archive"></i> Archiver', cls: 'confirm', fn: run }, { label: 'Annuler', cls: 'cancel' }]);
+  }
+  // Suppression : seulement si l'horaire n'a JAMAIS servi dans une semaine réelle
+  // (sinon : archivage proposé). Le contrôle est refait à l'enregistrement.
+  async function _v2DeleteCol(colKey) {
+    if (!_can()) return _deny();
+    const t = _v2Tpl(); const c = t && !t.__error && t.columns.find(x => x.key === colKey); if (!c) return;
+    let usage;
+    try { usage = await MX.DB.weekTemplateColumnUsage(colKey); }
+    catch (e) { MX.toast('Vérification impossible : ' + _v2Msg(e), true); return; }
+    if (usage.weeks.length) {
+      MX.showModal('Horaire déjà utilisé',
+        '« ' + c.name + ' » est utilisé dans ' + usage.posts + ' poste(s) de ' + usage.weeks.length + ' semaine(s) (' + usage.weeks.map(w => 'S' + w.slice(-2)).join(', ') + '). Il ne peut pas être supprimé : ' + (c.archived ? 'il reste archivé.' : 'archivez-le (il ne sera plus créé, rien n\'est perdu).'),
+        c.archived ? [{ label: 'Fermer', cls: 'cancel' }] : [{ label: '<i class="fas fa-box-archive"></i> Archiver', cls: 'confirm', fn: () => _v2Run('arch:' + colKey, { type: 'archiveColumn', colKey, archived: true }) }, { label: 'Annuler', cls: 'cancel' }]);
+      return;
+    }
+    const n = _days().reduce((s, d) => s + ((t.days[d.id] && t.days[d.id][colKey] && t.days[d.id][colKey].missions) || []).length, 0);
+    MX.showModal('Supprimer l\'horaire « ' + c.name + ' » ?', 'Il n\'a jamais été utilisé dans une semaine. Sa définition' + (n ? ' et ses ' + n + ' mission(s)' : '') + ' seront supprimées de la semaine type. Cette action est définitive.',
+      [{ label: '<i class="fas fa-trash"></i> Supprimer', cls: 'confirm', fn: () => _v2Run('delcol:' + colKey, { type: 'deleteColumn', colKey }) }, { label: 'Annuler', cls: 'cancel' }]);
+  }
+
   // Déplacement (glisser-déposer et menu) : confirmation explicite si la tâche
   // QUITTE la liste commune Soir week/JFL (retirée du samedi, du dimanche et des
   // jours fériés).
@@ -1228,9 +1390,10 @@
     const t = f.t;
     const opts = [];
     _days().forEach(d => {
-      if (d.we) return;
-      t.columns.filter(c => c.role !== 'jfl').sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role))
+      if (!d.we) t.columns.filter(c => c.role !== 'jfl' && c.role !== 'custom').sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role))
         .forEach(c => opts.push({ v: d.id + '|' + c.key, l: d.l + ' · ' + c.name }));
+      // Horaires personnalisés prévus ce jour (week-end compris).
+      _v2CustomFor(t, d.id).forEach(c => opts.push({ v: d.id + '|' + c.key, l: d.l + ' · ' + c.name + ' (' + _hours(c) + ')' }));
     });
     const jfl = t.columns.find(c => c.role === 'jfl');
     if (jfl) opts.push({ v: 'samedi|' + jfl.key, l: jfl.name + ' — liste commune (samedi, dimanche, jours fériés)' });
@@ -1398,7 +1561,7 @@
         const col = (_byId(_ap.tplId) || { columns: [] }).columns.find(c => c.key === it.columnKey) || {};
         const isAdd = it.action === 'add';
         const isComplete = it.action === 'complete';
-        const lbl = isAdd ? 'Sera créé' : isComplete ? '+' + it.missionIds.length + ' mission' + (it.missionIds.length > 1 ? 's' : '') : (SKIP_LABELS[it.reason] || 'Ignoré');
+        const lbl = isAdd ? 'Sera créé' : isComplete ? '+' + it.missionIds.length + ' mission' + (it.missionIds.length > 1 ? 's' : '') : (it.reason === 'holiday' && it.role === 'custom' ? 'Jour férié — horaire non prévu les jours fériés' : (SKIP_LABELS[it.reason] || 'Ignoré'));
         const cls = (isAdd || isComplete) ? 'is-add' : (['started', 'completed', 'customized', 'has-activity', 'activity-unknown'].indexOf(it.reason) !== -1 ? 'is-prot' : 'is-skip');
         const ex = it.existingInstanceId ? existing.find(i => i.id === it.existingInstanceId) : null;
         h += '<div class="wt-pv-row ' + cls + '" data-action="' + it.action + '" data-reason="' + esc(it.reason) + '" style="--wt-col:' + _safeColor(col.color) + '">'
@@ -1563,6 +1726,7 @@
     openApply, closeApply, viewTemplate, closeDetail,
     isEditing: () => _view === 'edit' || _view === 'edit2',
     closeEditor2, _v2Menu, _v2AddOpen, _v2AddCancel, _v2AddCommit, _v2EditOpen, _v2EditCancel, _v2EditCommit, _v2Remove, _v2Toggle, _v2Meta, _v2Col,
+    _v2AddColOpen, _v2PickNewColor, _v2ArchiveCol, _v2DeleteCol, _v2SettingsToggle,
     _v2Retry, _v2Dismiss, _v2DragStart, _v2DragEnd, _v2DragOver, _v2DragLeave, _v2Drop, _v2MoveMenu,
     _v2State: () => ({ id: _v2.id, pending: Object.keys(_v2.pending).map(k => k + ':' + _v2.pending[k].status), error: _v2.error, stale: _v2.stale, background: _v2AnySaving(), stores: Object.keys(_v2Stores).map(id => id + ':' + Object.keys(_v2Stores[id]).map(k => _v2Stores[id][k].status).join(',')) }),
     // État de l'écouteur (tests et diagnostic) : aucune donnée des modèles.
