@@ -94,6 +94,8 @@
     if (id === "badges")       return Pages.Badges ? Pages.Badges.render() : null;
     if (id === "planning")      return Pages.Planning ? Pages.Planning.render() : null;
     if (id === "gestion-semaine-tech") return Pages.GestSemaine ? Pages.GestSemaine.render() : null;
+    // RVI Techniciens (phase 2) : la page vérifie elle-même l'accès (responsables / admin).
+    if (id === "rvi")          return Pages.Rvi ? Pages.Rvi.render() : _renderStub("RVI Techniciens", "fa-award", "Chargement…");
     if (id === "consommations") return Pages.Conso ? Pages.Conso.render() : _renderStub("Consommations", "fa-droplet", "Chargement…");
     if (id === "interventions") return Pages.Int  ? Pages.Int.render()  : _renderStub("Interventions", "fa-wrench", "Chargement…");
     if (id === "pmp")          return Pages.PMP  ? Pages.PMP.render()  : _renderStub("Maintenance PMP", "fa-screwdriver-wrench", "Chargement…");
@@ -272,6 +274,7 @@
     'msgs':          { icon: 'fa-book-open',        l: 'Journal' },
     'planning':      { icon: 'fa-calendar-days',   l: 'Planning' },
     'gestion-semaine-tech': { icon: 'fa-user-clock', l: 'Gestion semaine tech' },
+    'rvi':           { icon: 'fa-award',           l: 'RVI Techniciens' },
     'today-cl':      { icon: 'fa-list-check',      l: 'Checklists' },
     'mes-missions':  { icon: 'fa-list-check',      l: 'Mes missions' },
     'org-resp':      { icon: 'fa-users-gear',      l: 'Organisation' },
@@ -655,6 +658,7 @@
       let secPilotage = "";
       if (_nv('org-resp'))             secPilotage += _pageBtn("org-resp",      "fa-clipboard-list",   "Organisation Responsable");
       if (_nv('gestion-semaine-tech')) secPilotage += _pageBtn("gestion-semaine-tech", "fa-user-clock", "Gestion semaine tech");
+      if (_nv('rvi'))                  secPilotage += _pageBtn("rvi", "fa-award", "RVI Techniciens");
       // CONFIGURATION THERMIQUE déplacée hors de PILOTAGE (passe de
       // finalisation) — voir plus bas, désormais visible aux techniciens
       // aussi (_see('heating-config') au lieu de canAll), même principe que
@@ -2231,7 +2235,7 @@
     renderStatusBar();
     buildNav();
     const _urlPage = new URLSearchParams(window.location.search).get("page");
-    const _extraPages = new Set(["mes-missions","consommations","interventions","org-resp","cta-vc","heating-config"]);
+    const _extraPages = new Set(["mes-missions","consommations","interventions","org-resp","cta-vc","heating-config","rvi"]);
     MX.showPage(_urlPage && (NAV.some(n => n && n.id === _urlPage) || _extraPages.has(_urlPage)) ? _urlPage : "home");
 
     // Favoris — hors du chemin critique du premier rendu (V1 perf) : la nav
@@ -3700,6 +3704,7 @@
     // CTA / VC retiré d'ici : déplacé vers la navigation principale (voir le
     // tiroir mobile "Navigation", où il reste accessible — même entrée,
     // nouvel emplacement, mêmes droits d'accès canAll).
+    if (canAll) items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showPage(\'rvi\')"><i class="fas fa-award"></i><span>RVI Techniciens</span></button>';
     if (canAll) {
       items += '<div class="mbn-pmenu-sec">ÉQUIPE</div>';
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'users\')"><i class="fas fa-users"></i><span>Utilisateurs</span></button>';

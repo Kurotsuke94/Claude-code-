@@ -230,6 +230,7 @@ async function clickSafe(page, selector) { await dismissOverlay(page); await pag
     await saveVisibility(page, {
       'org-resp':             { tech: true, responsable: false },
       'gestion-semaine-tech': { tech: true, responsable: false },
+      'rvi':                  { tech: true, responsable: false },
       'cta-vc':               { tech: true, responsable: false },
       'heating-config':       { tech: true, responsable: false },
     });
@@ -240,16 +241,17 @@ async function clickSafe(page, selector) { await dismissOverlay(page); await pag
     const html = await sidebarHtml(page);
     ok('8.1 Organisation Responsable absente', !/Organisation Responsable/.test(html));
     ok('8.2 Gestion semaine tech absente', !/Gestion semaine tech/.test(html));
+    ok('8.2a RVI Techniciens absente (masquable comme les autres entrées de PILOTAGE)', !/RVI Techniciens/.test(html));
     // Ni CTA / VC ni Configuration thermique n'appartiennent plus à la
     // famille PILOTAGE (tous deux déplacés vers la navigation principale,
     // voir bloc 8b ci-dessous) — ce test confirme seulement que leur propre
     // config de visibilité continue de les masquer depuis leur NOUVEL
     // emplacement, sans incidence sur le masquage de la famille PILOTAGE
-    // (revenue à 2 membres : org-resp, gestion-semaine-tech — passe de
-    // finalisation, voir assets/js/app.js:buildNav).
+    // (3 membres : org-resp, gestion-semaine-tech — passe de finalisation,
+    // voir assets/js/app.js:buildNav — et rvi, RVI Techniciens, phase 2).
     ok('8.2b CTA / VC absente (masquée à son nouvel emplacement, hors PILOTAGE)', !/CTA \/ VC/.test(html));
     ok('8.2c Configuration thermique absente', !/Configuration thermique/.test(html));
-    ok('8.3 Le titre de section "PILOTAGE" est masqué (famille vide — 2 membres, tous masqués)', !/>PILOTAGE</.test(html));
+    ok('8.3 Le titre de section "PILOTAGE" est masqué (famille vide — 3 membres, tous masqués)', !/>PILOTAGE</.test(html));
     ok('8.4 "ÉQUIPE" reste affiché (jamais configurable, non vide)', />ÉQUIPE</.test(html));
     await ctx.close();
   }

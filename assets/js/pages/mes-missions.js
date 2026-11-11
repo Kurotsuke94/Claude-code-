@@ -3447,6 +3447,9 @@
     return '<div class="mm-sv-switch" role="tablist" aria-label="Vue Missions">'
       + '<button type="button" role="tab" aria-selected="' + mine + '" class="mm-sv-switch-btn' + (mine ? ' is-active' : '') + '" onclick="MX.MM.setView(\'mine\')"><i class="fas fa-user"></i> Mes missions</button>'
       + '<button type="button" role="tab" aria-selected="' + !mine + '" class="mm-sv-switch-btn' + (!mine ? ' is-active' : '') + '" onclick="MX.MM.setView(\'team\')"><i class="fas fa-users"></i> Supervision équipe</button>'
+      // RVI Techniciens (tableau de bord mensuel, lecture seule) : page dédiée,
+      // même accès que cette vue (responsables), visible dans Supervision équipe.
+      + (!mine && MX.Pages && MX.Pages.Rvi ? '<button type="button" class="mm-sv-switch-btn mm-sv-switch-rvi" onclick="MX.showPage(\'rvi\')"><i class="fas fa-award"></i> RVI Techniciens</button>' : '')
       + '</div>';
   }
 

@@ -3366,12 +3366,146 @@
       }, _fsError('weather_daily'));
   }
 
+  // ══════════════════════════════════════════════════════════════════════
+  // RVI TECHNICIENS — PHASE 2 : registre des bénéficiaires, configuration
+  // mensuelle, journal. Collections RÉSERVÉES aux responsables et
+  // administrateurs (firestore.rules). Validation par MX.Rvi (rvi-engine.js,
+  // pur) ; chaque écriture est une TRANSACTION versionnée accompagnée, dans la
+  // même transaction, de son entrée de journal rvi_audit (jamais d'écriture
+  // sans trace, jamais de trace sans écriture). Aucune suppression.
+  // ══════════════════════════════════════════════════════════════════════
+  const R_RVI_BEN = () => db.collection('rvi_beneficiaries');
+  const R_RVI_CFG = () => db.collection('rvi_config');
+  const R_RVI_AUD = () => db.collection('rvi_audit');
+  function _rvi() { if (!window.MX.Rvi || !window.MX.Rvi.normalizeConfig) throw _wtErr('rvi-unavailable', 'Module RVI non chargé.'); return window.MX.Rvi; }
+  function _rviClean(d) { const o = {}; Object.keys(d || {}).forEach(k => { if (d[k] !== undefined) o[k] = d[k]; }); return o; }
+  function _rviPlainPeriods(periods) { return (periods || []).map(p => _rviClean({ from: p.from, fromDate: p.fromDate || null, to: p.to || null, toDate: p.toDate || null, addedBy: p.addedBy || '', addedAt: p.addedAt || '', closedBy: p.to ? (p.closedBy || '') : undefined, closedAt: p.to ? (p.closedAt || '') : undefined, reason: p.to ? (p.reason || '') : undefined })); }
+  function _rviAudit(tx, entry, actor) {
+    tx.set(R_RVI_AUD().doc(), {
+      at: FV.serverTimestamp(), by: actor || '', type: entry.type, target: entry.target,
+      month: entry.month || null, summary: String(entry.summary || '').slice(0, 1000),
+      changes: (entry.changes || []).slice(0, 50).map(c => String(c).slice(0, 200)),
+    });
+  }
+  // Écriture concurrente (règles : version = version lue + 1) : le SDK web ne
+  // rejoue pas la transaction et renvoie « permission-denied ». Si la version a
+  // changé entre-temps, l'opération sur le REGISTRE est rejouée (elle s'applique
+  // à l'état le plus récent) ; une CONFIGURATION ne l'est jamais (le formulaire
+  // affiché n'est plus à jour) : conflit explicite.
+  async function _rviVersionOf(ref) { try { const s = await ref.get(); return s.exists ? (s.data().version || 0) : 0; } catch (e) { return null; } }
+
+  function listenRviBeneficiaries(cb, onErr) {
+    return R_RVI_BEN().onSnapshot(snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr || _fsError('rvi_beneficiaries'));
+  }
+  function listenRviConfigs(cb, onErr) {
+    return R_RVI_CFG().onSnapshot(snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr || _fsError('rvi_config'));
+  }
+  function listenRviAudit(limitN, cb, onErr) {
+    return R_RVI_AUD().orderBy('at', 'desc').limit(limitN || 50).onSnapshot(snap => cb(snap.docs.map(d => ({ id: d.id, ...d.data() }))), onErr || _fsError('rvi_audit'));
+  }
+  async function getRviConfig(month) {
+    const s = await R_RVI_CFG().doc(month).get();
+    return s.exists ? { id: s.id, ...s.data() } : null;
+  }
+  // PHASE 3 — LECTURE SEULE des données d'un mois pour le tableau de bord RVI :
+  // semaines (week_slots) couvrant le mois, interventions (si demandé),
+  // décisions de vérification des missions (rvi_verifications/{semaine}/decisions,
+  // vides tant que la phase 4 n'existe pas) et décisions sur les interventions
+  // (rvi_decisions du mois). AUCUNE écriture.
+  async function getRviMonthSources(month, weekKeys, opts) {
+    const o = opts || {};
+    const weeks = await Promise.all((weekKeys || []).map(async wk => {
+      const s = await R_WEEK_SLOTS().doc(wk).get();
+      return { weekKey: wk, days: s.exists ? ((s.data() || {}).days || {}) : {}, exists: s.exists };
+    }));
+    const missionDecisions = [];
+    await Promise.all((weekKeys || []).map(async wk => {
+      const s = await db.collection('rvi_verifications').doc(wk).collection('decisions').get();
+      s.docs.forEach(d => missionDecisions.push(Object.assign({ id: d.id }, d.data())));
+    }));
+    const decSnap = await db.collection('rvi_decisions').where('month', '==', month).get();
+    const interventionDecisions = decSnap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    let interventions = null;
+    if (o.withInterventions) {
+      const is = await db.collection('interventions').get();
+      interventions = is.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    }
+    return { month, weeks, missionDecisions, interventionDecisions, interventions };
+  }
+  // Opération sur le registre (create | addPeriod | closePeriod | rename) —
+  // voir MX.Rvi.applyBeneficiaryOp. Renvoie le document enregistré.
+  async function saveRviBeneficiary(userId, op, actor) {
+    const R = _rvi();
+    const ref = R_RVI_BEN().doc(String(userId || ''));
+    for (let attempt = 1; ; attempt++) {
+      let seenV = null;
+      try {
+        return await db.runTransaction(async tx => {
+          const snap = await tx.get(ref);
+          const cur = snap.exists ? snap.data() : null;
+          seenV = cur ? (cur.version || 0) : 0;
+          const at = new Date().toISOString();
+          const next = R.applyBeneficiaryOp(cur, Object.assign({ userId }, op), { by: actor || '', at });
+          const body = { userId: next.userId, displayName: next.displayName, knownNames: next.knownNames, periods: _rviPlainPeriods(next.periods), version: seenV + 1, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' };
+          if (cur) tx.update(ref, body);
+          else tx.set(ref, Object.assign(body, { createdAt: FV.serverTimestamp(), createdBy: actor || '' }));
+          const o = op || {};
+          const what = o.type === 'create' ? 'Inscription au dispositif à partir de ' + (o.fromDate || o.from)
+            : o.type === 'addPeriod' ? 'Nouvelle participation à partir de ' + (o.fromDate || o.from)
+            : o.type === 'closePeriod' ? 'Fin de participation ' + (o.toDate || o.to) + ' — motif : ' + o.reason
+            : 'Nom : « ' + (cur && cur.displayName) + ' » → « ' + next.displayName + ' »';
+          _rviAudit(tx, { type: 'beneficiary-' + o.type, target: next.userId, month: o.from || o.to || null, summary: next.displayName + ' — ' + what }, actor);
+          return Object.assign({ id: next.userId }, next, { version: seenV + 1 });
+        });
+      } catch (e) {
+        if (_WT_RACE_CODES.indexOf(e && e.code) !== -1 && seenV !== null && attempt < 5) {
+          const v = await _rviVersionOf(ref);
+          if (v !== null && v !== seenV) { await new Promise(r => setTimeout(r, 40 + Math.random() * 120 * attempt)); continue; }
+        }
+        throw e;
+      }
+    }
+  }
+  // Enregistrement de la configuration d'UN mois. expectedVersion : version lue
+  // à l'affichage (0 = pas encore de configuration). Un mois clôturé est en
+  // lecture seule. Renvoie { version, config, unchanged? }.
+  async function saveRviConfig(month, cfg, expectedVersion, actor) {
+    const R = _rvi();
+    const ref = R_RVI_CFG().doc(String(month || ''));
+    let seenV = null;
+    try {
+      return await db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        const cur = snap.exists ? snap.data() : null;
+        seenV = cur ? (cur.version || 0) : 0;
+        if (cur && cur.status === 'closed') throw _wtErr('rvi-closed', 'Ce mois est clôturé : sa configuration est en lecture seule.');
+        if (typeof expectedVersion === 'number' && expectedVersion !== seenV) throw _wtErr('version-conflict', 'La configuration de ce mois a été modifiée' + (cur && cur.updatedBy ? ' par ' + cur.updatedBy : '') + ' depuis son affichage. Rien n\'a été enregistré : rechargez puis recommencez.');
+        const next = R.normalizeConfig(Object.assign({}, cfg, { month, status: 'open' }));
+        const changes = R.configDiff(cur ? R.normalizeConfig(Object.assign({}, cur, { month })) : null, next);
+        if (cur && !changes.length) return { version: seenV, config: next, unchanged: true };
+        const body = { month: next.month, target: next.target, sources: next.sources, participants: next.participants.map(p => _rviClean(p)), status: 'open', version: seenV + 1, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' };
+        if (cfg && cfg.prefilledFrom) body.prefilledFrom = String(cfg.prefilledFrom);
+        if (cur) tx.update(ref, body);
+        else tx.set(ref, Object.assign(body, { createdAt: FV.serverTimestamp(), createdBy: actor || '' }));
+        _rviAudit(tx, { type: cur ? 'config-update' : 'config-create', target: month, month, summary: (cur ? 'Configuration modifiée' : 'Configuration créée') + ' — ' + month, changes }, actor);
+        return { version: seenV + 1, config: next };
+      });
+    } catch (e) {
+      if (_WT_RACE_CODES.indexOf(e && e.code) !== -1 && seenV !== null) {
+        const v = await _rviVersionOf(ref);
+        if (v !== null && v !== seenV) throw _wtErr('version-conflict', 'Un autre responsable a enregistré cette configuration au même moment. Rien n\'a été enregistré : rechargez puis recommencez.');
+      }
+      throw e;
+    }
+  }
+
   // ── EXPORT ──
   window.MX = window.MX || {};
   window.MX.DB = {
     frHolidayOf,
     isWeekTemplateV2, buildWeekTemplateV2, blankWeekTemplateV2From, activateWeekTemplateExclusive, applyWeekTemplateMissionOp, updateWeekTemplateMission,
     weekTemplateOverlaps, weekTemplateColumnUsage, weekTemplateMaxColumns: () => WT_LIMITS.columns,
+    listenRviBeneficiaries, listenRviConfigs, listenRviAudit, getRviConfig, saveRviBeneficiary, saveRviConfig, getRviMonthSources,
     initDefaults, unsubAll,
     listenWeek, listenTeams, listenAlerts, listenAssignments,
     listenChecks, listenTasks, listenAllTasks, listenProducts, listenMessages,

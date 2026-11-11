@@ -732,5 +732,112 @@ service cloud.firestore {
       allow create, update: if isAuthenticated();
     }
 
+    // ── RVI TECHNICIENS (phase 2) ────────────────────────────────────────────
+    // Données liées au suivi des primes : lecture ET écriture réservées aux
+    // responsables vérifiés par le serveur (claim + fiche users relue) et aux
+    // Administrateurs — exactement le critère des semaines types. Technicien,
+    // session anonyme, sans session : refusés. AUCUNE suppression. Chaque
+    // modification incrémente la version d'exactement 1 (pas d'écrasement
+    // silencieux entre deux responsables). Blocs purement ADDITIFS : aucune
+    // autre collection n'est concernée (pas de règle générique dans ce fichier).
+    function rviMonthOk(m) { return m is string && m.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'); }
+    function rviStr(s, max) { return s is string && s.size() <= max; }
+
+    // Registre des bénéficiaires : identifiant = userId (stable). Les périodes
+    // et anciens noms ne peuvent qu'être COMPLÉTÉS (jamais raccourcis) ;
+    // identité, date et auteur de création immuables.
+    match /rvi_beneficiaries/{userId} {
+      function rviBenOk(d) {
+        return d.keys().hasAll(['userId', 'displayName', 'knownNames', 'periods', 'version', 'updatedAt', 'updatedBy'])
+          && d.keys().hasOnly(['userId', 'displayName', 'knownNames', 'periods', 'version', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'])
+          && d.userId == userId
+          && rviStr(d.displayName, 80) && d.displayName.size() > 0
+          && d.knownNames is list && d.knownNames.size() >= 1 && d.knownNames.size() <= 20
+          && d.periods is list && d.periods.size() >= 1 && d.periods.size() <= 50
+          && d.version is int && d.version >= 1
+          && d.updatedAt == request.time
+          && rviStr(d.updatedBy, 80);
+      }
+      allow read: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin()
+        && rviBenOk(request.resource.data)
+        && request.resource.data.version == 1
+        && request.resource.data.createdAt == request.time;
+      allow update: if isLiveResponsableOrAdmin()
+        && rviBenOk(request.resource.data)
+        && request.resource.data.version == resource.data.version + 1
+        && request.resource.data.periods.size() >= resource.data.periods.size()
+        && request.resource.data.knownNames.size() >= resource.data.knownNames.size()
+        && request.resource.data.diff(resource.data).unchangedKeys().hasAll(['userId', 'createdAt', 'createdBy']);
+      allow delete: if false;
+    }
+
+    // Configuration mensuelle : identifiant = AAAA-MM. En phase 2, seul l'état
+    // « open » peut être écrit ; un mois « closed » (phases ultérieures) n'est
+    // plus jamais modifiable par cette voie.
+    match /rvi_config/{month} {
+      function rviCfgOk(d) {
+        return d.keys().hasAll(['month', 'target', 'sources', 'participants', 'status', 'version', 'updatedAt', 'updatedBy'])
+          && d.keys().hasOnly(['month', 'target', 'sources', 'participants', 'status', 'version', 'prefilledFrom', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy'])
+          && d.month == month && rviMonthOk(month)
+          && d.target is number && d.target >= 0 && d.target <= 100
+          && d.sources is map && d.sources.keys().hasOnly(['checklist', 'interventions'])
+          && d.sources.checklist is bool && d.sources.interventions is bool
+          && d.participants is list && d.participants.size() <= 100
+          && d.status == 'open'
+          && d.version is int && d.version >= 1
+          && (!('prefilledFrom' in d) || rviMonthOk(d.prefilledFrom))
+          && d.updatedAt == request.time
+          && rviStr(d.updatedBy, 80);
+      }
+      allow read: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin()
+        && rviCfgOk(request.resource.data)
+        && request.resource.data.version == 1
+        && request.resource.data.createdAt == request.time;
+      allow update: if isLiveResponsableOrAdmin()
+        && resource.data.status != 'closed'
+        && rviCfgOk(request.resource.data)
+        && request.resource.data.version == resource.data.version + 1
+        && request.resource.data.diff(resource.data).unchangedKeys().hasAll(['month', 'createdAt', 'createdBy']);
+      allow delete: if false;
+    }
+
+    // Journal : AJOUT seulement, horodaté par le serveur ; jamais modifié ni supprimé.
+    match /rvi_audit/{id} {
+      allow read: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin()
+        && request.resource.data.keys().hasOnly(['at', 'by', 'type', 'target', 'month', 'summary', 'changes'])
+        && request.resource.data.keys().hasAll(['at', 'by', 'type', 'target', 'summary'])
+        && request.resource.data.at == request.time
+        && rviStr(request.resource.data.by, 80)
+        && request.resource.data.type in ['beneficiary-create', 'beneficiary-addPeriod', 'beneficiary-closePeriod', 'beneficiary-rename', 'config-create', 'config-update']
+        && rviStr(request.resource.data.target, 128)
+        && (request.resource.data.get('month', null) == null || rviMonthOk(request.resource.data.month))
+        && rviStr(request.resource.data.summary, 1000)
+        && (!('changes' in request.resource.data) || (request.resource.data.changes is list && request.resource.data.changes.size() <= 50));
+      allow update, delete: if false;
+    }
+
+    // Phases ultérieures (vérifications, décisions, résultats figés,
+    // corrections) : structures PRÉPARÉES, lecture réservée, AUCUNE écriture
+    // tant que leur phase n'est pas développée et autorisée.
+    match /rvi_verifications/{id=**} {
+      allow read: if isLiveResponsableOrAdmin();
+      allow write: if false;
+    }
+    match /rvi_decisions/{id} {
+      allow read: if isLiveResponsableOrAdmin();
+      allow write: if false;
+    }
+    match /rvi_results/{id=**} {
+      allow read: if isLiveResponsableOrAdmin();
+      allow write: if false;
+    }
+    match /rvi_corrections/{id} {
+      allow read: if isLiveResponsableOrAdmin();
+      allow write: if false;
+    }
+
   }
 }
