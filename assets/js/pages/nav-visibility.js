@@ -39,10 +39,11 @@
     { id: 'org-resp',             label: 'Organisation Responsable', desc: "Organisation de l'équipe",          family: 'PILOTAGE' },
     { id: 'gestion-semaine-tech', label: 'Gestion semaine tech',     desc: 'Gestion des semaines techniciens',  family: 'PILOTAGE' },
     { id: 'rvi',                  label: 'RVI Techniciens',          desc: 'RVI mensuels et bénéficiaires',     family: 'PILOTAGE' },
-    { id: 'alerts',               label: 'Alertes',                  desc: 'Alertes et notifications',          family: 'SUPERVISION' },
-    { id: 'alertes-config',       label: 'Config Alertes',           desc: 'Configuration des alertes',         family: 'SUPERVISION' },
+    // Archive hebdomadaire des checklists : sortie de SUPERVISION (même clé).
+    { id: 'history',              label: 'Archive checklists',       desc: 'Archive hebdomadaire des checklists', family: 'PILOTAGE' },
+    // Remplace 'alerts' + 'alertes-config' (voir shouldShowAlertConfig).
+    { id: 'alert-config',         label: 'Configuration des alertes', desc: 'Règles et alertes de supervision', family: 'SUPERVISION' },
     { id: 'logs',                 label: 'Activité',                 desc: "Suivi d'activité",                  family: 'SUPERVISION' },
-    { id: 'history',              label: 'Historique',               desc: 'Historique des actions',            family: 'SUPERVISION' },
     { id: 'bible-admin',          label: 'Validation Bible',         desc: 'Validation des données',            family: 'CONNAISSANCES' },
     { id: 'badges-admin',         label: 'Badges',                   desc: 'Gestion des badges',                family: 'CONNAISSANCES' },
     { id: 'corbeille',            label: 'Corbeille & Archives',     desc: 'Éléments supprimés',                family: 'DONNÉES' },
@@ -68,6 +69,14 @@
     const cfg = MX.state.navVisibility;
     if (!cfg || !cfg[itemId]) return true; // pas de config (ou item absent) → visible par défaut (migration sans changement)
     return cfg[itemId][fam] !== false; // seul "false" explicite masque
+  }
+  // « Configuration des alertes » : tant que sa propre clé n'est pas réglée,
+  // hérite des anciennes clés 'alerts' / 'alertes-config' (visible si l'une
+  // des deux l'était) — aucun profil ne gagne ni ne perd l'accès à la bascule.
+  function shouldShowAlertConfig() {
+    const cfg = MX.state.navVisibility;
+    if (cfg && cfg['alert-config']) return shouldShow('alert-config');
+    return shouldShow('alerts') || shouldShow('alertes-config');
   }
 
   // ── ÉTAT LOCAL DE L'ÉCRAN (brouillon d'édition, non enregistré) ──
@@ -265,7 +274,7 @@
   window.MX = window.MX || {};
 
   // API cœur — utilisée par app.js (buildNav) indépendamment de cet écran.
-  window.MX.NavVisibility = { shouldShow, ITEMS, FAMILIES };
+  window.MX.NavVisibility = { shouldShow, shouldShowAlertConfig, ITEMS, FAMILIES };
 
   window.MX.Pages = window.MX.Pages || {};
   window.MX.Pages.NavVisibility = { render, _toggle, _bulkSet, _save };

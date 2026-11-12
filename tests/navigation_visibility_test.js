@@ -231,6 +231,9 @@ async function clickSafe(page, selector) { await dismissOverlay(page); await pag
       'org-resp':             { tech: true, responsable: false },
       'gestion-semaine-tech': { tech: true, responsable: false },
       'rvi':                  { tech: true, responsable: false },
+      // Archive checklists (clé 'history') : déplacée dans PILOTAGE (refonte
+      // Configuration des alertes) — 4e membre de la famille.
+      'history':              { tech: true, responsable: false },
       'cta-vc':               { tech: true, responsable: false },
       'heating-config':       { tech: true, responsable: false },
     });
@@ -251,7 +254,7 @@ async function clickSafe(page, selector) { await dismissOverlay(page); await pag
     // voir assets/js/app.js:buildNav — et rvi, RVI Techniciens, phase 2).
     ok('8.2b CTA / VC absente (masquée à son nouvel emplacement, hors PILOTAGE)', !/CTA \/ VC/.test(html));
     ok('8.2c Configuration thermique absente', !/Configuration thermique/.test(html));
-    ok('8.3 Le titre de section "PILOTAGE" est masqué (famille vide — 3 membres, tous masqués)', !/>PILOTAGE</.test(html));
+    ok('8.3 Le titre de section "PILOTAGE" est masqué (famille vide — 4 membres, tous masqués)', !/>PILOTAGE</.test(html));
     ok('8.4 "ÉQUIPE" reste affiché (jamais configurable, non vide)', />ÉQUIPE</.test(html));
     await ctx.close();
   }

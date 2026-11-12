@@ -453,6 +453,9 @@ const endSession = onCall(APP_OPTS, async (request) => {
 
 module.exports = {
   verifyPin, setOwnPin, resetUserPin, initUserPin, setUserRole, endSession,
+  // Contrôles d'identité réutilisés par d'autres fonctions appelables
+  // (simulateAlertRule) — exactement les mêmes vérifications, sans copie.
+  shared: { APP_OPTS, _caller, _assertAppCheck, _assertAdminOrResponsable },
   // exposés pour les tests uniquement
   _internals: { ADMIN_CLAIM, _isTrustedAdmin, _caller, APP_CHECK_ENFORCE, _appCheckEnforced, _appCheckStatus, APP_CHECK_APP_IDS, CALL_OPTS, APP_OPTS, _recordPinAttempt, PIN_LOCKOUT_MAX_MS, SESSION_MAX_AGE_S, TRANSITION_KEEP_LEGACY, REVOCATION_WAIT_MAX_MS, _revocationThreshold, _revocationWaitMs },
 };

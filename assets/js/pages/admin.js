@@ -87,11 +87,9 @@
     const allTabs = [
       { id: "users",          label: "👤 Utilisateurs"       },
       { id: "roles",          label: "🛡️ Rôles"             },
-      { id: "alerts",         label: "🔔 Alertes"            },
-      { id: "alertes-config", label: "⚙️ Config Alertes"     },
       { id: "week",           label: "📅 Gestion Semaines"   },
       { id: "bible-admin",    label: "📚 Validation Bible"   },
-      { id: "history",        label: "🕘 Historique"         },
+      { id: "history",        label: "🗄️ Archive checklists"  },
       { id: "logs",           label: "📈 Activité"           },
       { id: "badges-admin",   label: "🏅 Badges"             },
       { id: "pin",            label: "🔑 Accès",              adminOnly: true },
@@ -100,6 +98,9 @@
     const tabs = allTabs.filter(t => isAdmin || !t.adminOnly);
 
     if (aTab === "missions" || aTab === "orders") aTab = "users";
+    // Anciens onglets « Alertes » / « Config Alertes » : remplacés par la page
+    // Configuration des alertes (données et fonctions conservées).
+    if (aTab === "alerts" || aTab === "alertes-config") { aTab = "users"; setTimeout(function () { MX.showPage('alert-config'); }, 0); return; }
     if (aTab === "games-admin" || aTab === "players-admin") aTab = "badges-admin";
     if (aTab === "admin-journal" || aTab === "absences" || aTab === "msgs") aTab = "users";
     if (isResp && (aTab === "pin" || aTab === "superadmin")) aTab = "users";
@@ -1013,7 +1014,11 @@
   function _delRule(id) {
     const rule = (MX.state.alertRules || []).find(r => r.id === id);
     if (!confirm(`Supprimer la règle "${rule ? rule.name : id}" ?`)) return;
-    MX.DB.deleteAlertRule(id);
+    // Correctif : la suppression est interdite par les règles Firestore
+    // (protection des anciennes règles) — l'échec n'est plus silencieux.
+    MX.DB.deleteAlertRule(id).catch(function () {
+      MX.toast && MX.toast('Suppression impossible : désactivez plutôt la règle (Configuration des alertes › Ancien système).', true);
+    });
     if (_editRuleId === id) { _editRuleId = null; _editRuleBuf = {}; }
     render();
   }

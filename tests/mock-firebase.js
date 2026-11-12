@@ -25,6 +25,8 @@
       var v = data[k];
       if (v && v.__sv === 'timestamp') out[k] = { seconds: Date.now() / 1000, toDate: function () { return new Date(); } };
       else if (v && typeof v === 'object' && '__inc' in v) out[k] = ((existing && typeof existing[k] === 'number') ? existing[k] : 0) + v.__inc;
+      // arrayUnion (alertes de supervision : historique d'états).
+      else if (v && typeof v === 'object' && Array.isArray(v.__au)) out[k] = ((existing && Array.isArray(existing[k])) ? existing[k].slice() : []).concat(v.__au);
       else out[k] = v;
     });
     return out;
@@ -421,6 +423,20 @@
       if (d.roleId) upd.roleId = d.roleId;
       return window.__mockDb.collection('users').doc(d.userId).set(upd, { merge: true }).then(function () { return { data: { ok: true, revokedSessions: 1 } }; });
     },
+    // Simulation d'une règle d'alerte (moteur v2) : évaluation PURE avec le
+    // module partagé sur un contexte minimal (utilisateurs du mock), aucune
+    // écriture — le moteur réel est testé sur émulateur (alerts_v2_engine_test).
+    simulateAlertRule: function (d) {
+      var Core = window.MX && window.MX.AlertRulesCore;
+      var n = Core.normalizeRule(d.rule || {});
+      if (!n.ok) return Promise.resolve({ data: { ok: false, errors: n.errors } });
+      window.__lastSimulatedRule = d.rule;
+      var parts = Core.parisParts(new Date());
+      var ctx = { dateStr: parts.dateStr, users: (window.MX.state.users || []), planning: {}, absences: [], schedule: window.__mockSchedule || { source: 'none', instances: [] }, missions: [], csoReadings: [], heatingReadings: [] };
+      var res = Core.evaluateRule(Object.assign({ id: 'sim' }, n.rule), ctx);
+      return Promise.resolve({ data: { ok: true, at: parts, engineEnabled: false, appliesToday: n.rule.days.indexOf(parts.dayId) >= 0, controlReached: true, scheduleSource: ctx.schedule.source,
+        alerts: res.alerts.map(function (a) { return { subjectLabel: a.subjectLabel, targetUserNames: a.targetUserNames, message: a.message, recipients: a.targetUserNames }; }), skipped: res.skipped, okCount: res.ok.length } });
+    },
     endSession: function () { return Promise.resolve({ data: { ok: true, revoked: _mockCaller().kind === 'pin' } }); },
   };
   function functionsFn() {
@@ -515,6 +531,7 @@
     serverTimestamp: function () { return { __sv: 'timestamp' }; },
     delete: function () { return { __del: true }; },
     increment: function (n) { return { __inc: n }; },
+    arrayUnion: function () { return { __au: Array.prototype.slice.call(arguments) }; },
   };
   firestoreFn.Timestamp = {
     fromDate: function (d) { return { seconds: d.getTime() / 1000, toDate: function () { return d; } }; },

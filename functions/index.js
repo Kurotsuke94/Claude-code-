@@ -772,3 +772,30 @@ exports.resetUserPin = pinAuth.resetUserPin;
 exports.initUserPin  = pinAuth.initUserPin;
 exports.setUserRole  = pinAuth.setUserRole;
 exports.endSession   = pinAuth.endSession;
+
+// ── CONFIGURATION DES ALERTES — moteur v2 (functions/alerts-v2.js) ──────────
+// Vérification côté serveur toutes les 5 minutes, heure de Paris. INACTIVE
+// tant que config/alerts_v2.enabled n'est pas vrai (bascule validée depuis
+// l'écran « Configuration des alertes ») : l'ancien moteur du navigateur
+// reste seul actif jusque-là. N'utilise ni ne modifie slotReminders.
+const alertsV2 = require("./alerts-v2");
+exports.alertsV2Tick = onSchedule(
+  { schedule: "every 5 minutes", timeZone: "Europe/Paris", region: REGION },
+  async () => {
+    const r = await alertsV2.tick(admin.firestore(), new Date(), { messaging: admin.messaging() });
+    if (r.enabled && (r.evaluated.length || r.autoResolved)) {
+      console.log(JSON.stringify({ alertsV2: { evaluated: r.evaluated, created: r.created, duplicates: r.duplicates, autoResolved: r.autoResolved, notified: r.notified, pushed: r.pushed } }));
+    }
+    return null;
+  }
+);
+// Simulation d'une règle (bouton « Simuler ») : responsables et
+// administrateurs uniquement ; aucune écriture, aucune notification.
+exports.simulateAlertRule = onCall(pinAuth.shared.APP_OPTS, async (request) => {
+  pinAuth.shared._assertAppCheck(request, "simulateAlertRule");
+  const db = admin.firestore();
+  await pinAuth.shared._assertAdminOrResponsable(db, pinAuth.shared._caller(request));
+  const rule = request.data && request.data.rule;
+  if (!rule || typeof rule !== "object") throw new HttpsError("invalid-argument", "Règle manquante.");
+  return alertsV2.simulate(db, rule, new Date());
+});

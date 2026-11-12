@@ -118,6 +118,7 @@
     if (id === "mx-doc")       return Pages.MxDoc      ? Pages.MxDoc.render()      : _renderStub("MX Doc",             "fa-file-contract", "Chargement…");
     if (id === "mx-room-list") return Pages.MxRoomList ? Pages.MxRoomList.render() : _renderStub("Liste de chambres", "fa-hotel",         "Chargement…");
     if (id === "nav-visibility") return Pages.NavVisibility ? Pages.NavVisibility.render() : null;
+    if (id === "alert-config") return Pages.AlertConfig ? Pages.AlertConfig.render() : _renderStub("Configuration des alertes", "fa-bell", "Chargement…");
     if (id === "ios-diag") {
       if (!MX.Auth || !MX.Auth.isAdmin || !MX.Auth.isAdmin()) { MX.showPage("home"); return; }
       return Pages.IosDiag ? Pages.IosDiag.render() : _renderStub("Diagnostic Push", "fa-stethoscope", "Chargement…");
@@ -289,6 +290,7 @@
     'corbeille':     { icon: 'fa-trash-can',       l: 'Corbeille' },
     'mx-doc':        { icon: 'fa-file-contract',   l: 'MX Doc' },
     'nav-visibility':{ icon: 'fa-eye',             l: 'Visibilité des modules' },
+    'alert-config':  { icon: 'fa-bell',            l: 'Configuration des alertes' },
   };
 
   let _favsCache = null;
@@ -361,6 +363,7 @@
     MX.showPage("documents");
   };
   window.MX.showAdminTab = function(tabId) {
+    if (tabId === 'alerts' || tabId === 'alertes-config') { MX.showPage('alert-config'); return; }
     localStorage.setItem("mx_admin_tab", tabId);
     MX.showPage("utilisateurs");
   };
@@ -495,6 +498,7 @@
     h += `<div class="sx-modules">`;
     h += `<div class="sx-mod-sep"><span class="sx-lbl">Modules</span></div>`;
     const _nv = MX.NavVisibility ? MX.NavVisibility.shouldShow : () => true;
+    const _nvAlertConfig = (MX.NavVisibility && MX.NavVisibility.shouldShowAlertConfig) ? MX.NavVisibility.shouldShowAlertConfig : () => true;
     if (_see('checklist')    && _nv('mes-missions'))  { h += _item("mes-missions",  "fa-list-check",    "Missions",      { favable: true, matchPages: clPages }); _dbgAdd("Missions"); }
     if (_see('counters')     && _nv('consommations')) { h += _item("consommations", "fa-gauge-high",    "Compteurs",     { favable: true, fn: "MX.showCsoTab('compteurs')" }); _dbgAdd("Compteurs"); }
     if (_see('interventions')&& _nv('interventions')) { h += _item("interventions", "fa-wrench",        "Interventions", { favable: true, dynBadge: "int" }); _dbgAdd("Interventions"); }
@@ -516,18 +520,16 @@
     // ── 📦 Stock ──
     if (_see('stock') && _nv('stock')) {
       let stockItems = "";
-      [
-        { tab: "overview",  icon: "fa-grip",          l: "Vue d'ensemble" },
-        { tab: "check",     icon: "fa-clipboard-check", l: "État des lieux" },
-        { tab: "scan",      icon: "fa-qrcode",        l: "Scanner QR code" },
-        { tab: "manual",    icon: "fa-keyboard",      l: "Saisie directe" },
-        { tab: "toorder",   icon: "fa-cart-shopping",  l: "Produits à commander" },
-        { tab: "products",  icon: "fa-box",           l: "Produits" },
-        { tab: "locations", icon: "fa-location-dot",  l: "Emplacements" },
-        { tab: "suppliers", icon: "fa-truck",         l: "Fournisseurs" },
-        { tab: "history",   icon: "fa-clock-rotate-left", l: "Historique" },
-        { tab: "settings",  icon: "fa-gear",          l: "Paramètres" },
-      ].forEach(t => {
+      // Refonte Stock v2 : 3 vues (+ « Gérer » pour les responsables) au lieu
+      // de 10 entrées — les anciens identifiants restent acceptés par
+      // MX.showOrdersTab (voir orders.js:_VIEW_OF).
+      const _stkTabs = [
+        { tab: "articles",   icon: "fa-boxes-stacked",   l: "Articles" },
+        { tab: "inventaire", icon: "fa-clipboard-check", l: "Inventaire" },
+        { tab: "commandes",  icon: "fa-cart-shopping",   l: "Commandes" },
+      ];
+      if (canAll) _stkTabs.push({ tab: "gerer", icon: "fa-gear", l: "Gérer" });
+      _stkTabs.forEach(t => {
         stockItems += `<button class="sx-item sx-sub" onclick="MX.showOrdersTab('${t.tab}')" title="${t.l}"><i class="fas ${t.icon} sx-ico"></i><span class="sx-lbl">${t.l}</span></button>`;
       });
       h += _group("fa-box", "sx-group-ico--cyan", "Stock", "stock", "toggleNavStock", _stockOpen, stockItems, "orders", "Stock");
@@ -659,6 +661,10 @@
       if (_nv('org-resp'))             secPilotage += _pageBtn("org-resp",      "fa-clipboard-list",   "Organisation Responsable");
       if (_nv('gestion-semaine-tech')) secPilotage += _pageBtn("gestion-semaine-tech", "fa-user-clock", "Gestion semaine tech");
       if (_nv('rvi'))                  secPilotage += _pageBtn("rvi", "fa-award", "RVI Techniciens");
+      // Archive hebdomadaire des checklists (ex-« Historique » de
+      // SUPERVISION, onglet admin 'history' inchangé, données conservées) —
+      // déplacée hors de Supervision (refonte Configuration des alertes).
+      if (_nv('history'))              secPilotage += _tabBtn("history", "fa-box-archive", "Archive checklists");
       // CONFIGURATION THERMIQUE déplacée hors de PILOTAGE (passe de
       // finalisation) — voir plus bas, désormais visible aux techniciens
       // aussi (_see('heating-config') au lieu de canAll), même principe que
@@ -678,10 +684,12 @@
       aItems += _tabBtn("roles",          "fa-shield-halved",    "Rôles");
 
       let secSupervision = "";
-      if (_nv('alerts'))         secSupervision += _tabBtn("alerts",         "fa-bell",             "Alertes");
-      if (_nv('alertes-config')) secSupervision += _tabBtn("alertes-config", "fa-bell-concierge",   "Config Alertes");
+      // « Alertes » + « Config Alertes » remplacés par un module unique.
+      // Visibilité : nouvelle clé 'alert-config' ; tant que le Super Admin ne
+      // l'a pas réglée, elle hérite des anciennes clés (visible si l'une des
+      // deux l'était) — voir MX.NavVisibility.
+      if (_nvAlertConfig())      secSupervision += _pageBtn("alert-config", "fa-bell",           "Configuration des alertes");
       if (_nv('logs'))           secSupervision += _tabBtn("logs",           "fa-chart-line",       "Activité");
-      if (_nv('history'))        secSupervision += _tabBtn("history",        "fa-clock-rotate-left","Historique");
       if (secSupervision) aItems += _sec("SUPERVISION") + secSupervision;
 
       // "Maintenance PMP" pointe vers la même page ('pmp') que le groupe
@@ -926,8 +934,11 @@
     const pmpsDone  = pmps.length - pmpsActive.length;
 
     // ── Stock critique ──
+    // Correctif : le stock utilise qty / minQty (et non quantity / minStock,
+    // jamais renseignés — la carte ne s'affichait donc jamais). Même règle
+    // que la notification « Stock faible » : minQty > 0 et qty <= minQty.
     const critStock = (state.products || []).filter(p =>
-      p.quantity !== undefined && p.minStock !== undefined && Number(p.quantity) <= Number(p.minStock)
+      MX.StockCore ? MX.StockCore.isLow(p) : (parseInt(p.minQty, 10) > 0 && parseInt(p.qty || 0, 10) <= parseInt(p.minQty, 10))
     );
 
     let h = '';
@@ -1038,7 +1049,7 @@
           + '<div class="dxp-item-dot" style="background:#f97316"></div>'
           + '<div class="dxp-item-info">'
           + '<div class="dxp-item-ttl">' + e(p.name || '—') + '</div>'
-          + '<div class="dxp-item-sub">Qté: ' + (p.quantity || 0) + ' · Min: ' + (p.minStock || 0) + '</div>'
+          + '<div class="dxp-item-sub">Qté: ' + (parseInt(p.qty, 10) || 0) + ' · Min: ' + (parseInt(p.minQty, 10) || 0) + '</div>'
           + '</div></div>';
       });
       if (critStock.length > 4) h += '<div class="dxp-more">+' + (critStock.length - 4) + ' de plus</div>';
@@ -1049,6 +1060,7 @@
   }
   window.MX._refreshDxPanel = buildDxPanel;
 
+  window.MX.updAlertBadge = function () { _updAlertBadge(); };
   function _updAlertBadge() {
     const alerts = MX.state.triggeredAlerts || [];
     const cnt    = window.MX.Alerts ? MX.Alerts.activeCount() : alerts.filter(a => !a.acknowledged).length;
@@ -1925,6 +1937,7 @@
     DB.listenAlertRules(list => {
       console.log('[App] listenAlertRules callback:', list.length, 'alert rule(s) loaded into state');
       state.alertRules = list;
+      if (state.currentPage === 'alert-config' && MX.Pages.AlertConfig) MX.Pages.AlertConfig.refresh();
       if (MX.AlertsEngine && !MX.AlertsEngine._started) {
         MX.AlertsEngine._started = true;
         MX.AlertsEngine.start();
@@ -1934,8 +1947,16 @@
       }
     });
 
-    DB.listenTriggeredAlerts(state.todayDateStr, list => {
+    // Alertes du moteur v2 (supervision_alerts) : responsable = toutes,
+    // technicien = les siennes (règles Firestore) — badge et tableau de bord.
+    try { MX.Pages.AlertConfig && MX.Pages.AlertConfig.ensureSubs(); } catch (e) { console.warn('[App] AlertConfig.ensureSubs', e); }
+
+    // Date LOCALE, cohérente avec alerts-engine.js:_todayStr (correctif UTC) ;
+    // state.todayDateStr (daily_claims, planning) volontairement inchangé.
+    const _trigDate = (function () { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+    DB.listenTriggeredAlerts(_trigDate, list => {
       state.triggeredAlerts = list;
+      if (state.currentPage === 'alert-config' && MX.Pages.AlertConfig) MX.Pages.AlertConfig.refresh();
       _updAlertBadge();
       buildDxPanel();
       if (state.currentPage === 'utilisateurs' || state.currentPage === 'admin') {
@@ -3710,10 +3731,10 @@
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'users\')"><i class="fas fa-users"></i><span>Utilisateurs</span></button>';
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'roles\')"><i class="fas fa-shield-halved"></i><span>Rôles</span></button>';
       items += '<div class="mbn-pmenu-sec">SUPERVISION</div>';
-      items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'alerts\')"><i class="fas fa-bell"></i><span>Alertes</span></button>';
-      items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'alertes-config\')"><i class="fas fa-bell-concierge"></i><span>Config Alertes</span></button>';
+      items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showPage(\'alert-config\')"><i class="fas fa-bell"></i><span>Configuration des alertes</span></button>';
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'logs\')"><i class="fas fa-chart-line"></i><span>Activité</span></button>';
-      items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'history\')"><i class="fas fa-clock-rotate-left"></i><span>Historique</span></button>';
+      items += '<div class="mbn-pmenu-sec">CHECKLISTS</div>';
+      items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'history\')"><i class="fas fa-box-archive"></i><span>Archive checklists</span></button>';
       items += '<div class="mbn-pmenu-sec">CONNAISSANCES</div>';
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'bible-admin\')"><i class="fas fa-book-open"></i><span>Validation Bible</span></button>';
       items += '<button class="mbn-pitem" onclick="MX.closePilotageMenu();MX.showAdminTab(\'badges-admin\')"><i class="fas fa-medal"></i><span>Badges</span></button>';

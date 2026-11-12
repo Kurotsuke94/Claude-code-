@@ -81,10 +81,32 @@
     };
   }
 
+  // Alertes du moteur serveur v2 (supervision_alerts — Configuration des
+  // alertes). MX.state.supAlerts ne contient que ce que les règles Firestore
+  // laissent lire : toutes pour un responsable, les siennes pour un technicien.
+  const SUP_KIND = { checklist: 'checklist', task: 'checklist', reading: 'counter', mission: 'missions' };
+  function _fromSup(a) {
+    const kind = SUP_KIND[a.kind] || 'generic';
+    const open = a.status === 'nouvelle' || a.status === 'vue' || a.status === 'en_cours';
+    return {
+      id: a.id, source: 'sup', kind,
+      level: a.level || 'warning',
+      icon: (KIND_META[kind] || KIND_META.generic).icon,
+      title: a.ruleName || 'Alerte',
+      description: a.message || '',
+      location: (a.targetUserNames || []).join(', '),
+      ts: a.createdAt,
+      status: open ? 'active' : 'resolved',
+      acknowledged: false,
+      raw: a,
+    };
+  }
+
   function getAll() {
     const triggered = (MX.state.triggeredAlerts || []).map(_fromTriggered);
     const cso        = (MX.state.csoAlerts || []).map(_fromCso);
-    return triggered.concat(cso).sort((x, y) => _tsMs(y.ts) - _tsMs(x.ts));
+    const sup        = (MX.state.supAlerts || []).map(_fromSup);
+    return triggered.concat(cso, sup).sort((x, y) => _tsMs(y.ts) - _tsMs(x.ts));
   }
   function getActive() {
     return getAll().filter(a => a.status === 'active' && !a.acknowledged);
@@ -93,17 +115,21 @@
 
   // ── Navigation target ──
   function _goTo(a) {
+    if (a.source === 'sup') { MX.showPage('alert-config'); return; }
     if (a.source === 'cso') { window._csoStartTab = 'compteurs'; MX.showPage('consommations'); return; }
     if (a.kind === 'checklist') { MX.showPage(MX.todayId()); return; }
     if (a.kind === 'planning')  { MX.showPage('planning'); return; }
     if (a.kind === 'missions')  { MX.showPage('interventions'); return; }
   }
   function _hasDestination(a) {
-    return a.source === 'cso' || a.kind === 'checklist' || a.kind === 'planning' || a.kind === 'missions';
+    return a.source === 'sup' || a.source === 'cso' || a.kind === 'checklist' || a.kind === 'planning' || a.kind === 'missions';
   }
 
   function _acknowledge(a) {
-    if (a.source === 'cso') {
+    if (a.source === 'sup') {
+      // « Acquitter » une alerte v2 = la marquer « Vue » (trace conservée).
+      if (a.raw && a.raw.status === 'nouvelle') MX.DB.setSupervisionAlertStatus(a.id, 'vue', '').catch(function () {});
+    } else if (a.source === 'cso') {
       if (MX.Pages.Conso && MX.Pages.Conso._resolveAlert) MX.Pages.Conso._resolveAlert(a.id);
     } else {
       MX.DB.acknowledgeAlert(a.id).catch(function () {});

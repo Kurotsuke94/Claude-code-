@@ -9,8 +9,11 @@
     return MX.DAYS[dow === 0 ? 6 : dow - 1].id;
   }
 
+  // Correctif : date LOCALE (et non UTC via toISOString, qui rattachait
+  // les alertes de 0 h à 1 h/2 h du matin à la veille en France).
   function _todayStr() {
-    return new Date().toISOString().slice(0, 10);
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   }
 
   function _nowHHMM() {

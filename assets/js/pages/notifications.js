@@ -45,6 +45,9 @@
     mission: 'missions', checklist: 'checks', intervention: 'missions',
     planning: 'planning', stock: 'stock', message: 'messages',
     counter: 'consommations', absence: 'planning',
+    // Alertes de supervision (moteur v2) → Configuration des alertes
+    // (« Mes alertes » pour un technicien).
+    alert: 'alert-config',
   };
 
   function _catColor(type) {

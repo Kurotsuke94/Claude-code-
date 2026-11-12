@@ -561,19 +561,35 @@
   // commande reste une action séparée (voir MX.Pages.Orders._generatePDF).
   // Le batch Firestore est limité à 500 opérations : on découpe par
   // paquets de 200 lignes (2 écritures/ligne) par sécurité.
+  // Lot de 150 lignes : jusqu'à 3 écritures par ligne (ligne d'inventaire,
+  // produit, mouvement de stock) → 450 opérations ≤ 500 par lot.
+  // Mouvement "inventaire" (stock_movements, ajout seul) écrit UNIQUEMENT
+  // quand la quantité comptée diffère de la quantité connue (qtyBefore,
+  // fournie par l'appelant) — les lignes d'inventaire restent la trace
+  // complète des comptages, comme avant.
   async function commitStockCheck(id, items, summary) {
     const checkRef = db.collection("stock_checks").doc(id);
-    const CHUNK = 200;
+    const actor = _stockActor();
+    const CHUNK = 150;
     for (let i = 0; i < items.length; i += CHUNK) {
       const batch = db.batch();
       items.slice(i, i + CHUNK).forEach(function (it) {
-        batch.set(checkRef.collection("items").doc(), it);
+        const line = Object.assign({}, it);
+        delete line.qtyBefore;
+        batch.set(checkRef.collection("items").doc(), line);
         if (it.productId) {
           batch.update(db.collection("products").doc(it.productId), {
             qty: it.countedQty,
             lastCheckAt: FV.serverTimestamp(),
             lastCheckId: id
           });
+          if (typeof it.qtyBefore === 'number' && it.qtyBefore !== it.countedQty) {
+            batch.set(db.collection("stock_movements").doc(), {
+              productId: it.productId, productName: it.productName || '', location: it.location || '',
+              type: 'inventaire', qtyBefore: it.qtyBefore, qtyAfter: it.countedQty, delta: it.countedQty - it.qtyBefore,
+              reason: '', checkId: id, byName: actor.name, byUserId: actor.userId, at: FV.serverTimestamp()
+            });
+          }
         }
       });
       await batch.commit();
@@ -585,6 +601,88 @@
       draftCounts: FV.delete(),
       updatedAt: FV.serverTimestamp()
     });
+  }
+  // ── STOCK — MOUVEMENTS (ajout / retrait / correction) ──
+  // Auteur du mouvement : userId = identifiant de la fiche users (= claim
+  // userId de la session PIN, vérifié par firestore.rules) ; administrateur
+  // e-mail → userId vide.
+  function _stockActor() {
+    const st = (window.MX && window.MX.state) || {};
+    if (st.currentUser) return { name: st.currentUser.name || '', userId: st.currentUser.id || '' };
+    if (st.adminUser)   return { name: st.adminUser.email || 'Administrateur', userId: '' };
+    return { name: '', userId: '' };
+  }
+  // Transaction : relit la quantité ACTUELLE du produit, recalcule le
+  // mouvement dessus (jamais sur une valeur affichée périmée), puis écrit
+  // dans la même opération atomique le produit ET le mouvement. Deux
+  // saisies simultanées ne peuvent donc pas s'écraser : Firestore rejoue
+  // la seconde sur la quantité laissée par la première.
+  // Retour : le mouvement réellement appliqué { type, qtyBefore, qtyAfter, delta }.
+  // expectedBefore (facultatif) : quantité affichée à l'utilisateur au moment
+  // où il a confirmé. Si la quantité réelle a changé entre-temps (autre
+  // saisie), RIEN n'est écrit et l'erreur code 'stock/changed' porte la
+  // quantité actuelle — l'interface la réaffiche et demande de reconfirmer.
+  async function applyStockMovement(productId, type, value, reason, expectedBefore) {
+    const SC = window.MX && window.MX.StockCore;
+    if (!SC) throw new Error('Module stock indisponible.');
+    const actor = _stockActor();
+    const pRef = db.collection("products").doc(productId);
+    const mRef = db.collection("stock_movements").doc();
+    return db.runTransaction(async function (tx) {
+      const snap = await tx.get(pRef);
+      if (!snap.exists) throw new Error('Article introuvable (supprimé ?).');
+      const p = Object.assign({ id: productId }, snap.data());
+      if (typeof expectedBefore === 'number' && SC.toQty(p.qty) !== expectedBefore) {
+        throw Object.assign(new Error('La quantité a changé entre-temps : stock actuel ' + SC.toQty(p.qty) + '. Vérifiez puis confirmez à nouveau.'),
+          { code: 'stock/changed', current: SC.toQty(p.qty) });
+      }
+      const m = SC.compute(type, p.qty, value);
+      if (!m.ok) throw new Error(m.error);
+      const doc = SC.movementDoc(p, m, actor, { reason: reason });
+      tx.update(pRef, { qty: m.qtyAfter, lastMovementId: mRef.id, lastMovementAt: FV.serverTimestamp() });
+      tx.set(mRef, Object.assign(doc, { at: FV.serverTimestamp() }));
+      return m;
+    });
+  }
+  // Création d'un article (responsable) avec sa quantité initiale : le
+  // produit et, si qty > 0, le mouvement « correction » 0 → qty sont écrits
+  // dans le MÊME lot atomique.
+  async function createProductWithStock(data, qty) {
+    const pRef = db.collection("products").doc();
+    const q = Math.max(0, parseInt(qty, 10) || 0);
+    const batch = db.batch();
+    const prod = Object.assign({}, data, { qty: q });
+    if (q > 0) {
+      const mRef = db.collection("stock_movements").doc();
+      const actor = _stockActor();
+      prod.lastMovementId = mRef.id;
+      prod.lastMovementAt = FV.serverTimestamp();
+      batch.set(mRef, {
+        productId: pRef.id, productName: String(data.name || ''), location: String(data.location || ''),
+        type: 'correction', qtyBefore: 0, qtyAfter: q, delta: q, reason: "Création de l'article",
+        byName: actor.name, byUserId: actor.userId, at: FV.serverTimestamp()
+      });
+    }
+    batch.set(pRef, prod);
+    await batch.commit();
+    return pRef.id;
+  }
+  // Derniers mouvements (tous produits, ou un seul produit — ce dernier cas
+  // utilise l'index composite stock_movements(productId, at desc) déclaré
+  // dans firestore.indexes.json).
+  function _stockMovementsQuery(productId, max) {
+    let q = db.collection("stock_movements");
+    if (productId) q = q.where('productId', '==', productId);
+    return q.orderBy('at', 'desc').limit(max || 50);
+  }
+  function listenStockMovements(cb, productId, max) {
+    return _stockMovementsQuery(productId, max).onSnapshot(snap => {
+      cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, _fsError('stock_movements'));
+  }
+  async function getStockMovements(productId, max) {
+    const snap = await _stockMovementsQuery(productId, max).get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
   }
   function getStockCheckItems(id) {
     return db.collection("stock_checks").doc(id).collection("items").get()
@@ -2946,6 +3044,119 @@
     return batch.commit();
   }
 
+  // ── CONFIGURATION DES ALERTES — moteur v2 ──
+  // Règles (alert_rules_v2) + audit (alert_rules_audit) écrits dans le MÊME
+  // lot ; alertes (supervision_alerts) créées uniquement par le serveur, le
+  // navigateur ne fait que changer leur état. Droits : firestore.rules.
+  const R_RULES_V2 = () => db.collection('alert_rules_v2');
+  const R_SUP_ALERTS = () => db.collection('supervision_alerts');
+  function _alertActor() {
+    const st = (window.MX && window.MX.state) || {};
+    if (st.currentUser) return { name: st.currentUser.name || '', userId: st.currentUser.id || '' };
+    if (st.adminUser)   return { name: st.adminUser.email || 'Administrateur', userId: '' };
+    return { name: '', userId: '' };
+  }
+  function listenAlertRulesV2(cb, onError) {
+    return R_RULES_V2().onSnapshot(snap => {
+      cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, err => { _fsError('alert_rules_v2')(err); if (onError) onError(err); });
+  }
+  function _auditDoc(ruleId, ruleName, action, changes) {
+    const a = _alertActor();
+    return { ruleId: ruleId, ruleName: ruleName || '', action: action, changes: changes || {}, at: FV.serverTimestamp(), byName: a.name, byUserId: a.userId };
+  }
+  // rule : règle NORMALISÉE (alert-rules-core.js:normalizeRule). id absent →
+  // création. changes : différences à tracer (calculées par l'appelant).
+  async function saveAlertRuleV2(id, rule, changes, fromLegacyId) {
+    const a = _alertActor();
+    const batch = db.batch();
+    const ref = id ? R_RULES_V2().doc(id) : R_RULES_V2().doc();
+    const data = Object.assign({}, rule, { updatedAt: FV.serverTimestamp(), updatedBy: a.name });
+    if (id) {
+      batch.update(ref, data);
+    } else {
+      data.createdAt = FV.serverTimestamp();
+      data.createdBy = a.name;
+      if (fromLegacyId) data.fromLegacyId = String(fromLegacyId);
+      batch.set(ref, data);
+    }
+    batch.set(db.collection('alert_rules_audit').doc(), _auditDoc(ref.id, rule.name, id ? 'update' : 'create', changes));
+    await batch.commit();
+    return ref.id;
+  }
+  async function setAlertRuleV2Active(id, name, active) {
+    const a = _alertActor();
+    const batch = db.batch();
+    batch.update(R_RULES_V2().doc(id), { active: !!active, updatedAt: FV.serverTimestamp(), updatedBy: a.name });
+    batch.set(db.collection('alert_rules_audit').doc(), _auditDoc(id, name, active ? 'activate' : 'deactivate', {}));
+    await batch.commit();
+  }
+  async function deleteAlertRuleV2(id, name) {
+    const batch = db.batch();
+    batch.delete(R_RULES_V2().doc(id));
+    batch.set(db.collection('alert_rules_audit').doc(), _auditDoc(id, name, 'delete', {}));
+    await batch.commit();
+  }
+  function listenAlertRulesAudit(cb) {
+    return db.collection('alert_rules_audit').orderBy('at', 'desc').limit(50).onSnapshot(snap => {
+      cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, _fsError('alert_rules_audit'));
+  }
+  // Responsable : alertes récentes (toutes) ; technicien : uniquement celles
+  // qui le visent (requête array-contains, exigée par les règles).
+  function listenSupervisionAlerts(cb, opts) {
+    const o = opts || {};
+    let q = R_SUP_ALERTS();
+    if (o.userId) q = q.where('targetUserIds', 'array-contains', o.userId).limit(100);
+    else q = q.orderBy('createdAt', 'desc').limit(200);
+    return q.onSnapshot(snap => {
+      const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => ((b.createdAt && b.createdAt.seconds) || 0) - ((a.createdAt && a.createdAt.seconds) || 0));
+      cb(list);
+    }, err => { _fsError('supervision_alerts')(err); if (o.onError) o.onError(err); });
+  }
+  async function setSupervisionAlertStatus(id, status, note) {
+    const a = _alertActor();
+    const by = a.name || 'Utilisateur';
+    const upd = {
+      status: status, updatedAt: FV.serverTimestamp(), updatedBy: by,
+      events: FV.arrayUnion({ status: status, by: by, atMs: Date.now(), note: String(note || '').slice(0, 200) }),
+    };
+    if (status === 'vue') upd.seenAt = FV.serverTimestamp();
+    if (status === 'resolue') { upd.resolvedAt = FV.serverTimestamp(); upd.resolvedBy = by; upd.resolutionNote = String(note || '').slice(0, 300); }
+    if (status === 'ignoree') { upd.ignoredAt = FV.serverTimestamp(); upd.ignoredBy = by; }
+    await R_SUP_ALERTS().doc(id).update(upd);
+  }
+  function listenAlertsV2Config(cb) {
+    return db.collection('config').doc('alerts_v2').onSnapshot(snap => {
+      cb(snap.exists ? snap.data() : { enabled: false });
+    }, _fsError('config/alerts_v2'));
+  }
+  async function setAlertsV2Enabled(enabled) {
+    const a = _alertActor();
+    const batch = db.batch();
+    batch.set(db.collection('config').doc('alerts_v2'), { enabled: !!enabled, updatedAt: FV.serverTimestamp(), updatedBy: a.name });
+    batch.set(db.collection('alert_rules_audit').doc(), _auditDoc('engine', 'Moteur v2', enabled ? 'engine_on' : 'engine_off', {}));
+    await batch.commit();
+  }
+  // Éléments sélectionnables dans l'éditeur de règle (lecture ponctuelle) :
+  // modèles de créneaux (et leurs tâches), compteurs, installations et
+  // zones thermiques. Une source illisible n'empêche pas les autres.
+  async function getAlertRuleSources() {
+    const safe = (p) => p.then(s => s.docs.map(d => ({ id: d.id, ...d.data() }))).catch(e => { console.warn('[DB] getAlertRuleSources', e && e.code); return []; });
+    const [templates, meters, circuits, rooms] = await Promise.all([
+      safe(R_SHIFT_TPL().get()), safe(db.collection('cso_meters').get()),
+      safe(db.collection('heating_circuits').get()), safe(db.collection('heating_rooms').get()),
+    ]);
+    return { templates, meters, circuits: circuits.filter(c => !c.archived), rooms: rooms.filter(r => !r.archived) };
+  }
+  // Simulation côté serveur (fonction simulateAlertRule) — aucune écriture.
+  function simulateAlertRule(rule) {
+    const fns = window.MX && window.MX.Functions;
+    if (!(fns && fns.httpsCallable)) return Promise.reject(Object.assign(new Error('Service de simulation indisponible.'), { code: 'unavailable' }));
+    return fns.httpsCallable('simulateAlertRule')({ rule: rule }).then(r => (r && r.data) || {});
+  }
+
   // ── CSO ENERGY ALERTS (meter overconsumption — cso_energy_alerts) ──
   // Exposed globally (not just inside consommations.js) so the dashboard and
   // notification center can show these alerts even if nobody opened the
@@ -3546,7 +3757,7 @@
     updatePresence, listenPresence,
     listenOrders, addOrder, updateOrderStatus, deleteOrder,
     listenStockChecks, createStockCheck, saveStockCheckDraft, cancelStockCheck,
-    commitStockCheck, getStockCheckItems,
+    commitStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
     listenPlanningShifts, loadPlanningMonth, listenPlanningEntries, setPlanningEntry, deletePlanningEntry, savePlanningShifts,
     listenShiftTemplates, addShiftTemplate, updateShiftTemplate, deleteShiftTemplate, duplicateShiftTemplate, initShiftTemplateDefaults,
     listenWeekSlots, getWeekSlots, ensureWeekSlots, loadTemplateIntoWeekDay,
@@ -3583,6 +3794,8 @@
     listenAlertRules, addAlertRule, updateAlertRule, deleteAlertRule,
     listenTriggeredAlerts, createTriggeredAlert, resolveTriggeredAlert, acknowledgeAlert, clearTodayAlerts,
     listenCsoAlerts,
+    listenAlertRulesV2, saveAlertRuleV2, setAlertRuleV2Active, deleteAlertRuleV2, listenAlertRulesAudit,
+    listenSupervisionAlerts, setSupervisionAlertStatus, listenAlertsV2Config, setAlertsV2Enabled, simulateAlertRule, getAlertRuleSources,
     getWeeklyChecks, saveWeeklyChecks, deleteWeeklyChecks, updateWeeklyTasks, promoteWeeklyToActive,
     listenHeatingCircuits, addHeatingCircuit, updateHeatingCircuit, archiveHeatingCircuit,
     uploadInstallationPhoto, deleteInstallationPhotoImage,
