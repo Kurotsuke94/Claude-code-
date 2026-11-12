@@ -400,14 +400,67 @@ service cloud.firestore {
     }
 
     // ── PLANNING ─────────────────────────────────────────────────────────────
-    match /planning_entries/{docId} {
-      allow read, create, update, delete: if true;
+    // Sécurisation phase B (anciennes permissions) : planning et absences
+    // alimentent le moteur d'alertes (repos / congés / absences validées) et
+    // le Centre de Pilotage. Écrivains recensés : planning.js
+    // (setPlanningEntry / deletePlanningEntry, _canEdit = responsable) et
+    // admin.js (addAbsence / validateAbsence / deleteAbsence, Centre de
+    // Pilotage = responsable). Aucun écrivain technicien, aucune écriture
+    // automatique. LECTURE INCHANGÉE (consultation du planning par tous, y
+    // compris au démarrage de l'application avant la saisie du PIN).
+    //
+    // planning_entries : une case de planning, identifiant {userId}_{date}.
+    // Écriture réservée aux responsables (rôle relu en direct) et aux
+    // administrateurs, schéma contrôlé (dont cohérence identifiant / date /
+    // mois). Chaque case est une requête séparée (pas de lot) : 2 lectures de
+    // document par requête au plus.
+    function planningEntryOk(docId, d) {
+      return d.keys().hasOnly(['userId', 'userName', 'date', 'ym', 'shiftCode', 'updatedBy', 'updatedAt'])
+          && d.userId is string && d.userId.size() > 0 && d.userId.size() <= 128
+          && d.userName is string && d.userName.size() <= 120
+          && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && d.ym is string && d.ym.matches('^[0-9]{4}-[0-9]{2}$')
+          && d.date.matches('^' + d.ym + '-[0-9]{2}$')
+          && docId == d.userId + '_' + d.date
+          && d.shiftCode is string && d.shiftCode.size() > 0 && d.shiftCode.size() <= 12
+          && d.get('updatedBy', '') is string && d.get('updatedBy', '').size() <= 200
+          && (!('updatedAt' in d) || d.updatedAt == request.time);
     }
+    match /planning_entries/{docId} {
+      allow read: if true;
+      allow create, update: if isLiveResponsableOrAdmin() && planningEntryOk(docId, request.resource.data);
+      allow delete: if isLiveResponsableOrAdmin();
+    }
+    // planning_shifts (codes de postes) : NON traité en phase B — enregistré
+    // par lot (suppression + recréation de tous les codes), un contrôle par
+    // relecture de fiche pourrait dépasser la limite d'accès par lot ; à
+    // traiter avec une adaptation de savePlanningShifts (écriture par code).
     match /planning_shifts/{docId} {
       allow read, create, update, delete: if true;
     }
+    // absences : création par un responsable TOUJOURS non validée
+    // (validated == false) ; la validation est une modification distincte,
+    // elle aussi réservée aux responsables / administrateurs. Un technicien
+    // (ou une session anonyme, ou sans session) ne peut ni créer, ni valider,
+    // ni modifier, ni supprimer une absence — une absence « validée » ne peut
+    // donc provenir que d'un responsable.
     match /absences/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if true;
+      allow create: if isLiveResponsableOrAdmin()
+        && request.resource.data.keys().hasOnly(['userId', 'userName', 'type', 'from', 'to', 'note', 'validated', 'createdAt'])
+        && request.resource.data.userId is string && request.resource.data.userId.size() > 0
+        && request.resource.data.get('userName', '') is string
+        && request.resource.data.get('type', '') is string && request.resource.data.get('type', '').size() <= 40
+        && request.resource.data.from is string && request.resource.data.from.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.to is string && request.resource.data.to.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.from <= request.resource.data.to
+        && request.resource.data.get('note', '') is string && request.resource.data.get('note', '').size() <= 500
+        && request.resource.data.validated == false
+        && request.resource.data.createdAt == request.time;
+      allow update: if isLiveResponsableOrAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['validated'])
+        && request.resource.data.validated is bool;
+      allow delete: if isLiveResponsableOrAdmin();
     }
     // daily_claims : set merge uniquement, pas de delete
     match /daily_claims/{docId} {
