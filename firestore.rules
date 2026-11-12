@@ -438,10 +438,12 @@ service cloud.firestore {
     }
 
     // ── STOCK (refonte Stock v2 — droits appliqués CÔTÉ SERVEUR) ─────────────
-    // Principe : toute variation de products.qty est adossée à un mouvement
-    // stock_movements créé DANS LA MÊME requête (transaction ou lot), sauf la
-    // validation d'un inventaire (stock_checks) qui garde sa propre trace
-    // (lignes items + mouvement « inventaire » en cas d'écart).
+    // Principe : toute variation de products.qty faite par le NAVIGATEUR est
+    // adossée à un mouvement ajout / retrait / correction créé DANS LA MÊME
+    // requête. La validation d'un inventaire (quantités comptées, lignes
+    // items, mouvements « inventaire ») n'est PLUS possible depuis le
+    // navigateur : seule la fonction serveur commitStockCheck (Admin SDK,
+    // functions/stock-check.js) l'écrit — correctifs F1 / F2 / F3.
     //   • ajout / retrait : technicien, responsable, administrateur ;
     //   • correction      : responsable (rôle relu en direct) / administrateur ;
     //   • fiche article (création, modification hors quantité, suppression) :
@@ -450,9 +452,9 @@ service cloud.firestore {
     //
     // Utilisateur de l'application identifié PAR SON JETON (aucun accès
     // document) : administrateur autorisé OU session PIN (custom token portant
-    // userId). Utilisé là où un lot volumineux (validation d'inventaire, 150
-    // lignes par lot) dépasserait la limite d'appels get()/exists() par
-    // requête ; les opérations unitaires utilisent pinSessionValid().
+    // userId). Utilisé pour la lecture de l'historique des mouvements et la
+    // création d'un bon de commande ; toute écriture de quantité exige en
+    // plus une session PIN valide (isAppUser : révocation et appareil).
     function isTokenUser() {
       return isAdmin()
           || (request.auth != null
@@ -472,11 +474,14 @@ service cloud.firestore {
     }
     // La nouvelle quantité est justifiée par un mouvement créé dans la même
     // requête (at == request.time : un ancien mouvement ne peut pas servir).
+    // Correctif F2 : seul un mouvement ajout / retrait / correction peut
+    // justifier une quantité — jamais un mouvement « inventaire ».
     function qtyBackedByMovement(pid) {
       let d = request.resource.data;
       let m = getAfter(/databases/$(database)/documents/stock_movements/$(d.lastMovementId)).data;
       return d.lastMovementId is string
           && d.lastMovementAt == request.time
+          && m.type in ['ajout', 'retrait', 'correction']
           && m.productId == pid
           && m.qtyAfter == d.qty
           && m.at == request.time;
@@ -511,14 +516,9 @@ service cloud.firestore {
           || (isAppUser()
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qty','lastMovementId','lastMovementAt'])
             && stockQtyOk(request.resource.data.qty)
-            && qtyBackedByMovement(docId))
-          // 3. Validation d'un inventaire (lot) : quantité comptée + référence
-          //    à l'état des lieux, horodatage serveur — aucun autre champ.
-          || (isTokenUser()
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qty','lastCheckAt','lastCheckId'])
-            && stockQtyOk(request.resource.data.qty)
-            && request.resource.data.lastCheckAt == request.time
-            && request.resource.data.lastCheckId is string);
+            && qtyBackedByMovement(docId));
+          // Correctif F1 : plus AUCUN chemin « inventaire » (qty + lastCheckId)
+          // depuis le navigateur — réservé à la fonction serveur commitStockCheck.
     }
 
     // stock_movements : historique des mouvements, AJOUT SEUL (jamais
@@ -539,23 +539,20 @@ service cloud.firestore {
         && request.resource.data.get('location', '') is string
         // Auteur = identité du jeton (un technicien ne peut pas signer au nom d'un autre).
         && (isAdmin() || request.resource.data.byUserId == request.auth.token.userId)
-        && (
-          // Inventaire : rattaché à un état des lieux, sans accès document
-          // (lots volumineux) — la ligne produit du même lot est contrôlée
-          // par la règle products (cas 3).
-          (request.resource.data.type == 'inventaire' && request.resource.data.checkId is string)
-          // Ajout / retrait / correction : vérifiés contre le produit AVANT
-          // et APRÈS la requête (pas de mouvement fictif ni d'écart caché).
-          || (isAppUser()
-              && !('checkId' in request.resource.data)
-              && ((request.resource.data.type == 'ajout'      && request.resource.data.delta > 0)
-               || (request.resource.data.type == 'retrait'    && request.resource.data.delta < 0)
-               || (request.resource.data.type == 'correction' && isLiveResponsableOrAdmin()))
-              && getAfter(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.qty == request.resource.data.qtyAfter
-              && (exists(/databases/$(database)/documents/products/$(request.resource.data.productId))
-                    ? request.resource.data.qtyBefore == storedQty(get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data)
-                    : (request.resource.data.qtyBefore == 0 && request.resource.data.type == 'correction')))
-        );
+        // Correctif F3 : plus de branche « inventaire » — un mouvement
+        // « inventaire » n'est écrit que par la fonction serveur
+        // commitStockCheck. Ajout / retrait / correction : vérifiés contre le
+        // produit AVANT et APRÈS la requête (pas de mouvement fictif ni
+        // d'écart caché).
+        && isAppUser()
+        && !('checkId' in request.resource.data)
+        && ((request.resource.data.type == 'ajout'      && request.resource.data.delta > 0)
+         || (request.resource.data.type == 'retrait'    && request.resource.data.delta < 0)
+         || (request.resource.data.type == 'correction' && isLiveResponsableOrAdmin()))
+        && getAfter(/databases/$(database)/documents/products/$(request.resource.data.productId)).data.qty == request.resource.data.qtyAfter
+        && (exists(/databases/$(database)/documents/products/$(request.resource.data.productId))
+              ? request.resource.data.qtyBefore == storedQty(get(/databases/$(database)/documents/products/$(request.resource.data.productId)).data)
+              : (request.resource.data.qtyBefore == 0 && request.resource.data.type == 'correction'));
       allow update, delete: if false;
     }
 
@@ -570,19 +567,42 @@ service cloud.firestore {
       allow read, create, update, delete: if true;
     }
 
-    // stock_checks : états des lieux hebdomadaires (inventaire).
-    // Même contrôle que cso_charts : isAuthenticated() exige un vrai jeton
-    // Firebase Auth (Admin OU session anonyme bootstrap PIN, voir
-    // firebase-config.js) — bloque un appel REST direct non authentifié, mais
-    // ne distingue pas encore les rôles côté serveur (limite identique aux
-    // autres collections utilisant isAuthenticated()).
+    // stock_checks : états des lieux (inventaire). Correctif F4 :
+    //   • lecture / création : administrateur ou session PIN valide
+    //     (révocation et appareil vérifiés) — plus de session anonyme ;
+    //   • création : uniquement « en cours », au nom du titulaire du jeton ;
+    //   • modification depuis le navigateur : uniquement tant que l'état des
+    //     lieux est « en cours », et seulement le brouillon de saisie ou
+    //     l'abandon — validé, en validation ou abandonné = IMMUABLE ;
+    //   • validation (status « done », lignes items) : fonction serveur
+    //     commitStockCheck uniquement ;
+    //   • suppression : interdite.
     match /stock_checks/{checkId} {
-      allow read:                   if isAuthenticated();
-      allow create, update, delete: if isAuthenticated();
+      allow read: if isAppUser();
+      allow create: if isAppUser()
+        && request.resource.data.keys().hasOnly(['date','semaine','userId','userName','location','totalProducts',
+                                                 'checkedProducts','productsToOrder','status','createdAt','updatedAt'])
+        && request.resource.data.status == 'in_progress'
+        && request.resource.data.location is string && request.resource.data.location.size() <= 200
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (isAdmin() || request.resource.data.userId == request.auth.token.userId);
+      allow update: if isAppUser()
+        && resource.data.status == 'in_progress'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['draftCounts','status','updatedAt'])
+        && request.resource.data.status in ['in_progress', 'cancelled']
+        && request.resource.data.get('draftCounts', {}) is map
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
 
       match /items/{itemId} {
-        allow read:                   if isAuthenticated();
-        allow create, update, delete: if isAuthenticated();
+        allow read: if isAppUser();
+        allow write: if false;
+      }
+      // Saisie enregistrée d'une validation de grand inventaire (source de
+      // vérité d'une reprise) : serveur uniquement, ni lecture ni écriture.
+      match /commit/{runId} {
+        allow read, write: if false;
       }
     }
 

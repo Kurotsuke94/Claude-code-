@@ -29,6 +29,14 @@ async function boot(browser, ctxOpts) {
   page.on('pageerror', e => errors.push(e.message));
   await page.addInitScript({ path: MOCK_FB });
   await page.addInitScript({ path: SEED });
+  // L'invitation aux notifications push (#notif-onboard) peut apparaître à tout
+  // moment après la connexion et intercepter un toucher : masquée pendant ce
+  // test (fonction indépendante du stock).
+  await page.addInitScript(() => {
+    document.addEventListener('DOMContentLoaded', () => {
+      const st = document.createElement('style'); st.textContent = '#notif-onboard{display:none!important}'; document.head.appendChild(st);
+    });
+  });
   await page.route('**://*.gstatic.com/**', r => r.abort());
   await page.route('**://*.googleapis.com/**', r => r.abort());
   await page.goto(BASE + '/index.html', { waitUntil: 'load' });
@@ -163,7 +171,75 @@ const txt = (page, sel) => page.evaluate((s) => { const e = document.querySelect
   ok('5.2 Mouvement « inventaire » uniquement pour l\'écart (Ampoule 10 → 4), rattaché à l\'état des lieux', inv.length === 1 && inv[0].productId === 'p1' && inv[0].qtyBefore === 10 && inv[0].qtyAfter === 4 && !!inv[0].checkId, inv);
   ok('5.3 Quantités inventoriées appliquées (p1 = 4, p3 = 10)', (await prod(page, 'p1')).qty === 4 && (await prod(page, 'p3')).qty === 10);
   const items = await page.evaluate(async () => { const c = (await window.__mockDb.collection('stock_checks').get()).docs[0]; return (await window.__mockDb.collection('stock_checks').doc(c.id).collection('items').get()).docs.map(d => d.data()); });
+  ok('5.3b Validation faite par la fonction serveur commitStockCheck (aucune écriture directe du navigateur)', await page.evaluate(() => (window.__mockFnCalls || []).indexOf('commitStockCheck') >= 0));
   ok('5.4 Lignes d\'inventaire inchangées (pas de champ technique qtyBefore)', items.length === 2 && items.every(i => !('qtyBefore' in i) && typeof i.countedQty === 'number'));
+
+  console.log('\n--- 5b. Double appui sur « Valider » avec réseau lent (correctif P1) ---');
+  await page.evaluate(() => {
+    window.__toasts = [];
+    const t = MX.toast; MX.toast = function (m, err) { window.__toasts.push({ m: String(m), err: !!err }); return t.apply(this, arguments); };
+    window.__mockFnDelay = 1500;
+  });
+  await page.evaluate(() => MX.Pages.Orders._startCheck('Réserve', 'location'));
+  await page.waitForTimeout(400);
+  await page.fill('.stk-check-input[data-pid="p2"]', '2');
+  await page.fill('.stk-check-input[data-pid="p4"]', '6');
+  await closeOverlays(page);
+  const callsBefore = await page.evaluate(() => (window.__mockFnCalls || []).filter(n => n === 'commitStockCheck').length);
+  const vb = await page.evaluate(() => { const r = document.getElementById('stk-check-validate').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+  await page.touchscreen.tap(vb.x, vb.y);
+  await page.touchscreen.tap(vb.x, vb.y);                               // 2e appui rapide
+  await page.evaluate(() => MX.Pages.Orders._validateCheck());          // 3e appel direct (au cas où le bouton n'aurait pas bloqué)
+  await page.waitForTimeout(300);
+  ok('5b.1 Pendant l\'appel : bouton désactivé avec indicateur « Validation en cours… »', await page.evaluate(() => { const b = document.getElementById('stk-check-validate'); return !!b && b.disabled && /Validation en cours/.test(b.textContent); }));
+  ok('5b.2 « Terminer plus tard » désactivé pendant l\'appel', await page.evaluate(() => document.getElementById('stk-check-later').disabled));
+  await page.waitForTimeout(1800);
+  const callsAfter = await page.evaluate(() => (window.__mockFnCalls || []).filter(n => n === 'commitStockCheck').length);
+  ok('5b.3 [1] Trois appuis rapides → UN SEUL appel serveur', callsAfter - callsBefore === 1, callsAfter - callsBefore);
+  const toasts = await page.evaluate(() => window.__toasts);
+  ok('5b.4 Un seul message, de réussite, aucune erreur de seconde validation', toasts.length === 1 && !toasts[0].err && /validé/.test(toasts[0].m), toasts);
+  ok('5b.5 Écran quitté normalement (vue Articles)', await page.evaluate(() => !!document.querySelector('.stk2-nav-btn.on[data-view="articles"]')));
+  // Échec relançable : bouton réactivé, saisie conservée.
+  await page.evaluate(() => { window.__mockFnDelay = 300; window.__toasts = []; });
+  await page.evaluate(() => MX.Pages.Orders._startCheck('Réserve', 'location'));
+  await page.waitForTimeout(400);
+  await page.fill('.stk-check-input[data-pid="p2"]', '3');
+  await page.evaluate(() => { const db = MX.DB; const o = db.commitStockCheck; db.commitStockCheck = function () { db.commitStockCheck = o; return Promise.reject(Object.assign(new Error('Réseau indisponible'), { code: 'functions/unavailable' })); }; });
+  await page.evaluate(() => MX.Pages.Orders._validateCheck());
+  await page.waitForTimeout(300);
+  ok('5b.6 Échec réseau : bouton réactivé, saisie conservée, relance possible', await page.evaluate(() => { const b = document.getElementById('stk-check-validate'); const i = document.querySelector('.stk-check-input[data-pid="p2"]'); return !!b && !b.disabled && i && i.value === '3'; }));
+  await page.evaluate(() => MX.Pages.Orders._validateCheck());
+  await page.waitForTimeout(800);
+  ok('5b.7 Relance après échec : validée', await page.evaluate(() => !!document.querySelector('.stk2-nav-btn.on[data-view="articles"]')));
+
+  console.log('\n--- 5c. Validation interrompue : reprise depuis la vue Inventaire ---');
+  await page.evaluate(async () => {
+    window.__mockFnDelay = 300;
+    await window.__mockDb.collection('stock_checks').doc('cint').set({ status: 'committing', location: 'Armoire A', commitRunId: 'f'.repeat(24), commitTotal: 250, commitProcessed: 150,
+      commitLeaseUntil: 0, createdAt: { seconds: Date.now() / 1000 - 3600, toDate() { return new Date(Date.now() - 3600000); } }, userName: 'Jordan' });
+  });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => MX.Pages.Orders._goTab('inventaire'));
+  await page.waitForTimeout(200);
+  const banner = await txt(page, '.stk2-interrupted[data-check="cint"]');
+  ok('5c.1 Bandeau : zone, date de création, 150 / 250 produits traités, bouton « Reprendre la validation »', /Armoire A/.test(banner) && /créé le/.test(banner) && /150 \/ 250 produits déjà traités/.test(banner) && /Reprendre la validation/.test(banner), banner);
+  ok('5c.2 Aucune ressaisie demandée (pas de formulaire de quantités)', await page.evaluate(() => !document.querySelector('.stk-check-input')));
+  const resumeCallsBefore = await page.evaluate(() => (window.__mockFnCalls || []).filter(n => n === 'commitStockCheck').length);
+  await page.evaluate(() => { document.querySelector('[data-resume="cint"]').click(); document.querySelector('[data-resume="cint"]') && document.querySelector('[data-resume="cint"]').click(); });
+  await page.waitForTimeout(100);
+  ok('5c.3 Pendant la reprise : bouton désactivé (« Reprise… »)', await page.evaluate(() => { const b = document.querySelector('[data-resume="cint"]'); return !!b && b.disabled && /Reprise/.test(b.textContent); }));
+  await page.waitForTimeout(700);
+  ok('5c.4 Reprise appelée avec l\'identifiant d\'exécution EXISTANT, une seule fois malgré deux appuis',
+    (await page.evaluate(() => window.__lastResume && window.__lastResume.runId === 'f'.repeat(24)))
+    && (await page.evaluate(() => (window.__mockFnCalls || []).filter(n => n === 'commitStockCheck').length)) - resumeCallsBefore === 1);
+  ok('5c.5 État des lieux validé, bandeau retiré', (await page.evaluate(async () => (await window.__mockDb.collection('stock_checks').doc('cint').get()).data().status)) === 'done' && !(await page.evaluate(() => !!document.querySelector('.stk2-interrupted[data-check="cint"]'))));
+  await page.evaluate(async () => {
+    await window.__mockDb.collection('stock_checks').doc('czone').set({ status: 'committing', location: 'Armoire A', commitRunId: 'e'.repeat(24), commitTotal: 300, commitProcessed: 150, commitLeaseUntil: 0,
+      commitError: { kind: 'zone', message: 'Ligne étrangère à cet état des lieux : « Ampoule E27 ».', products: ['Ampoule E27'] }, createdAt: { seconds: Date.now() / 1000 } });
+  });
+  await page.waitForTimeout(300);
+  ok('5c.6 Erreur de zone affichée avec la consigne (remettre le produit, puis reprendre)', /Ligne étrangère/.test(await txt(page, '.stk2-interrupted[data-check="czone"]')) && /Remettez le produit dans sa zone/.test(await txt(page, '.stk2-interrupted[data-check="czone"]')));
+  await page.evaluate(() => { window.__mockFnDelay = 0; });
 
   console.log('\n--- 6. Commandes ---');
   await page.evaluate(() => MX.Pages.Orders._goTab('commandes'));

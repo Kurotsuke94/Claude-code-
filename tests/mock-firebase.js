@@ -426,6 +426,57 @@
     // Simulation d'une règle d'alerte (moteur v2) : évaluation PURE avec le
     // module partagé sur un contexte minimal (utilisateurs du mock), aucune
     // écriture — le moteur réel est testé sur émulateur (alerts_v2_engine_test).
+    // Validation d'inventaire (miroir SIMPLIFIÉ de functions/stock-check.js,
+    // pour les tests d'interface ; la fonction réelle est testée sur
+    // émulateurs par tests/stock_check_function_test.js).
+    commitStockCheck: function (d) {
+      var db = window.__mockDb, c = _mockCaller();
+      if (c.kind !== 'pin' && c.kind !== 'admin') return Promise.reject(Object.assign(new Error('Session PIN requise.'), { code: 'functions/unauthenticated' }));
+      var cu = window.MX && window.MX.state && window.MX.state.currentUser;
+      var actor = { name: cu ? cu.name : 'Administrateur', userId: cu ? cu.id : '' };
+      var ref = db.collection('stock_checks').doc(d.checkId);
+      // Réseau lent simulé (window.__mockFnDelay ms) — test du double clic.
+      var delay = new Promise(function (r) { setTimeout(r, window.__mockFnDelay || 0); });
+      // Reprise d'une validation interrompue : seul l'identifiant d'exécution compte.
+      if (d.resumeRunId !== undefined) {
+        return delay.then(function () { return ref.get(); }).then(function (cs) {
+          var ck = cs.exists ? cs.data() : null;
+          if (!ck) throw Object.assign(new Error('État des lieux introuvable.'), { code: 'functions/not-found' });
+          if (ck.status === 'done') throw Object.assign(new Error('Cet état des lieux est déjà validé.'), { code: 'functions/already-exists' });
+          if (ck.status !== 'committing') throw Object.assign(new Error('Aucune validation interrompue à reprendre.'), { code: 'functions/failed-precondition' });
+          if (ck.commitRunId !== d.resumeRunId) throw Object.assign(new Error("Identifiant d'exécution inconnu."), { code: 'functions/permission-denied' });
+          window.__lastResume = { checkId: d.checkId, runId: d.resumeRunId };
+          return ref.update({ status: 'done', checkedProducts: ck.commitTotal || 0, productsToOrder: 0, commitProcessed: ck.commitTotal || 0, validatedBy: actor.name })
+            .then(function () { return { data: { ok: true, checkId: d.checkId, checkedProducts: ck.commitTotal || 0, productsToOrder: 0, resumed: true } }; });
+        });
+      }
+      return delay.then(function () { return ref.get(); }).then(function (cs) {
+        if (!cs.exists) throw Object.assign(new Error('État des lieux introuvable.'), { code: 'functions/not-found' });
+        var check = cs.data();
+        if (check.status === 'done') throw Object.assign(new Error('Cet état des lieux est déjà validé.'), { code: 'functions/already-exists' });
+        if (check.status === 'committing') throw Object.assign(new Error('Une validation de cet état des lieux est déjà en cours ou interrompue : utilisez « Reprendre la validation ».'), { code: 'functions/failed-precondition', details: { kind: 'committing', runId: check.commitRunId } });
+        if (check.status !== 'in_progress') throw Object.assign(new Error("Cet état des lieux n'est pas en cours."), { code: 'functions/failed-precondition' });
+        var ids = Object.keys(d.counts || {});
+        return Promise.all(ids.map(function (id) { return db.collection('products').doc(id).get(); })).then(function (snaps) {
+          snaps.forEach(function (s, i) {
+            if (!s.exists) throw Object.assign(new Error('Produit introuvable.'), { code: 'functions/failed-precondition' });
+            if (check.location !== 'Tous les produits' && (s.data().location || '') !== check.location) throw Object.assign(new Error('Ligne étrangère.'), { code: 'functions/permission-denied' });
+          });
+          var toOrder = 0, moves = 0, now = { seconds: Date.now() / 1000, toDate: function () { return new Date(); } }, w = [];
+          snaps.forEach(function (s, i) {
+            var p = s.data(), id = ids[i], counted = d.counts[id], before = parseInt(p.qty, 10) || 0;
+            var max = (p.maxQty !== undefined && p.maxQty !== null && p.maxQty !== '') ? parseInt(p.maxQty, 10) : (p.recQty ? parseInt(p.recQty, 10) : (parseInt(p.minQty, 10) || 0) * 2);
+            var need = Math.max(0, max - counted); if (need > 0) toOrder++;
+            w.push(ref.collection('items').doc(id).set({ productId: id, productName: p.name || '', location: p.location || '', countedQty: counted, minQty: parseInt(p.minQty, 10) || 0, maxQty: max, qtyToOrder: need }));
+            w.push(db.collection('products').doc(id).update({ qty: counted, lastCheckAt: now, lastCheckId: d.checkId }));
+            if (before !== counted) { moves++; w.push(db.collection('stock_movements').doc(d.checkId + '_' + id).set({ productId: id, productName: p.name || '', location: p.location || '', type: 'inventaire', qtyBefore: before, qtyAfter: counted, delta: counted - before, reason: '', checkId: d.checkId, byName: actor.name, byUserId: actor.userId, at: now })); }
+          });
+          return Promise.all(w).then(function () {
+            return ref.update({ status: 'done', checkedProducts: ids.length, productsToOrder: toOrder, validatedBy: actor.name, validatedByUserId: actor.userId, updatedAt: now });
+          }).then(function () { return { data: { ok: true, checkId: d.checkId, checkedProducts: ids.length, productsToOrder: toOrder, movements: moves } }; });
+        });
+      });
+    },
     simulateAlertRule: function (d) {
       var Core = window.MX && window.MX.AlertRulesCore;
       var n = Core.normalizeRule(d.rule || {});

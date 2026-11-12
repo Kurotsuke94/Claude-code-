@@ -6,8 +6,10 @@
 // transaction ; correction réservée au responsable (rôle relu en direct) ;
 // quantité jamais modifiable sans mouvement ; auteur = identité du jeton ;
 // mouvements en ajout seul ; fiche article réservée aux responsables ;
-// validation d'inventaire en lot (150 lignes) ; anciens produits à quantité
+// inventaire INTERDIT depuis le navigateur (sondes F1/F2/F3 de l'audit) ;
+// états des lieux (stock_checks, sonde F4) ; anciens produits à quantité
 // texte ; commandes (création par tous, statut/suppression responsables).
+// La validation réelle d'un inventaire : tests/stock_check_function_test.js.
 const fs = require('fs');
 const path = require('path');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
@@ -123,14 +125,14 @@ async function check(label, fn) {
   await check('5.11 Responsable : supprimer un article', () => assertSucceeds(P(kevin, 'p3').delete()));
   await check('5.12 Lecture des produits sans session (inchangée)', () => assertSucceeds(P(unauth).get()));
 
-  console.log('\n--- 6. Validation d\'inventaire (lot de 150 lignes, comme db.js) ---');
+  console.log('\n--- 6. Inventaire depuis le navigateur : INTERDIT (correctifs F1 / F2 / F3) ---');
   const N = 150;
   await testEnv.withSecurityRulesDisabled(async (c) => {
     const b = c.firestore().batch();
     for (let i = 0; i < N; i++) b.set(c.firestore().collection('products').doc('inv' + i), { name: 'Inv ' + i, qty: i % 7, minQty: 2 });
     await b.commit();
   });
-  await check('6.1 Technicien : lot de ' + N + ' lignes (ligne + produit + mouvement si écart)', async () => {
+  await check('6.1 Technicien : ancien lot d\'inventaire de ' + N + ' lignes écrit par le navigateur : REFUSÉ', async () => {
     const f = jordan.firestore(); const b = f.batch();
     for (let i = 0; i < N; i++) {
       const before = i % 7, counted = (i % 5);
@@ -138,14 +140,73 @@ async function check(label, fn) {
       b.update(f.collection('products').doc('inv' + i), { qty: counted, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' });
       if (before !== counted) b.set(f.collection('stock_movements').doc(), { productId: 'inv' + i, productName: 'Inv ' + i, location: '', type: 'inventaire', qtyBefore: before, qtyAfter: counted, delta: counted - before, reason: '', checkId: 'c1', byName: 'Jordan', byUserId: 'jordan', at: serverTimestamp() });
     }
-    await assertSucceeds(b.commit());
+    await assertFails(b.commit());
   });
-  ok('6.2 Quantités inventoriées appliquées', (await read('products/inv13')).qty === 3);
-  await check('6.3 Inventaire : champ supplémentaire (name) : refusé', () => assertFails(P(jordan, 'inv1').update({ qty: 1, lastCheckAt: serverTimestamp(), lastCheckId: 'c1', name: 'x' })));
-  await check('6.4 Inventaire : horodatage client : refusé', () => assertFails(P(jordan, 'inv1').update({ qty: 1, lastCheckAt: new Date(), lastCheckId: 'c1' })));
-  await check('6.5 Inventaire en session anonyme : refusé', () => assertFails(P(anon, 'inv1').update({ qty: 1, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' })));
-  await check('6.6 Mouvement « inventaire » sans état des lieux : refusé', () => assertFails(jordan.firestore().collection('stock_movements').doc().set({
-    productId: 'inv1', type: 'inventaire', qtyBefore: 1, qtyAfter: 2, delta: 1, byName: 'Jordan', byUserId: 'jordan', at: serverTimestamp() })));
+  ok('6.2 Aucune quantité modifiée par le lot refusé', (await read('products/inv13')).qty === 6);
+  // F1 — sonde de l'audit : quantité changée via un lastCheckId inventé
+  await check('6.3 [F1] Technicien : qty → 999 avec lastCheckId INVENTÉ : refusé', () => assertFails(P(jordan, 'inv1').update({ qty: 999, lastCheckAt: serverTimestamp(), lastCheckId: 'inexistant' })));
+  await check('6.4 [F1] Technicien : qty → 999 avec lastCheckId d\'un état des lieux RÉEL en cours : refusé', () => assertFails(P(jordan, 'inv1').update({ qty: 999, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' })));
+  await check('6.5 [F1] Responsable : qty via lastCheckId : refusé', () => assertFails(P(kevin, 'inv1').update({ qty: 999, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' })));
+  await check('6.6 [F1] Administrateur : qty via lastCheckId : refusé', () => assertFails(P(admin, 'inv1').update({ qty: 999, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' })));
+  await check('6.7 [F1] Session anonyme : qty via lastCheckId : refusé', () => assertFails(P(anon, 'inv1').update({ qty: 1, lastCheckAt: serverTimestamp(), lastCheckId: 'c1' })));
+  // F2 — sonde de l'audit : correction déguisée en mouvement « inventaire »
+  await seed('products/pf2', { name: 'Sonde F2', qty: 5 });
+  await check('6.8 [F2] Technicien : qty 5 → 500 adossée à un mouvement « inventaire » inventé : refusé', () => assertFails(move(jordan, 'pf2', 'inventaire', 499, 500, { checkId: 'x' })));
+  await check('6.9 [F2] Même tentative sans checkId : refusée', () => assertFails(move(jordan, 'pf2', 'inventaire', 5, 500)));
+  await check('6.10 [F2] Responsable : mouvement « inventaire » ne justifie pas une quantité : refusé', () => assertFails(move(kevin, 'pf2', 'inventaire', 5, 50, Object.assign({ checkId: 'c1' }, K))));
+  await check('6.11 [F2] Type inconnu (« transfert ») : refusé', () => assertFails(move(jordan, 'pf2', 'transfert', 5, 50)));
+  ok('6.12 [F2] Quantité intacte (5)', (await read('products/pf2')).qty === 5);
+  // F3 — sonde de l'audit : faux mouvement « inventaire » seul
+  const fakeInv = (ctx, over) => {
+    const d = Object.assign({ productId: 'pf2', productName: 'Sonde F2', location: '', type: 'inventaire', checkId: 'c1', qtyBefore: 5, qtyAfter: 5, delta: 0, reason: '', byName: 'Jordan', byUserId: 'jordan', at: serverTimestamp() }, over || {});
+    Object.keys(d).forEach(k => { if (d[k] === undefined) delete d[k]; });
+    return ctx.firestore().collection('stock_movements').doc().set(d);
+  };
+  await check('6.13 [F3] Technicien : faux mouvement « inventaire » seul (écart nul) : refusé', () => assertFails(fakeInv(jordan)));
+  await check('6.14 [F3] Technicien : faux mouvement « inventaire » sans checkId : refusé', () => assertFails(fakeInv(jordan, { checkId: undefined, qtyAfter: 6, delta: 1 })));
+  await check('6.15 [F3] Responsable : faux mouvement « inventaire » : refusé', () => assertFails(fakeInv(kevin, K)));
+  await check('6.16 [F3] Administrateur : faux mouvement « inventaire » : refusé', () => assertFails(fakeInv(admin, { byName: 'admin', byUserId: '' })));
+
+  console.log('\n--- 6b. États des lieux (stock_checks) — correctif F4 ---');
+  const C = (ctx, id) => ctx.firestore().collection('stock_checks').doc(id || 'c1');
+  const newCheck = (over) => Object.assign({ date: '2026-11-12', semaine: 'S.46', userId: 'jordan', userName: 'Jordan', location: 'Armoire A', totalProducts: 2,
+    checkedProducts: 0, productsToOrder: 0, status: 'in_progress', createdAt: serverTimestamp(), updatedAt: serverTimestamp() }, over || {});
+  await check('6b.1 Technicien : créer un état des lieux (comme orders.js)', () => assertSucceeds(C(jordan, 'c2').set(newCheck())));
+  await check('6b.2 Responsable : créer un état des lieux', () => assertSucceeds(C(kevin, 'c3').set(newCheck({ userId: 'kevin', userName: 'Kevin' }))));
+  await check('6b.3 Créer au nom d\'un autre (userId ≠ jeton) : refusé', () => assertFails(C(jordan, 'c4').set(newCheck({ userId: 'kevin' }))));
+  await check('6b.4 Créer directement « validé » (done) : refusé', () => assertFails(C(jordan, 'c5').set(newCheck({ status: 'done' }))));
+  await check('6b.5 Champ inconnu : refusé', () => assertFails(C(jordan, 'c6').set(newCheck({ hack: 1 }))));
+  await check('6b.6 Session anonyme : créer : refusé', () => assertFails(C(anon, 'c7').set(newCheck({ userId: '' }))));
+  await check('6b.7 Technicien : enregistrer le brouillon (draftCounts)', () => assertSucceeds(C(jordan, 'c2').update({ draftCounts: { p1: '4' }, updatedAt: serverTimestamp() })));
+  await check('6b.8 Technicien : abandonner (cancelled)', () => assertSucceeds(C(jordan, 'c3').update({ status: 'cancelled', updatedAt: serverTimestamp() })));
+  await check('6b.9 Abandonné : rouvrir : refusé (immuable)', () => assertFails(C(jordan, 'c3').update({ status: 'in_progress', updatedAt: serverTimestamp() })));
+  await check('6b.10 Technicien : se déclarer « validé » (done) : refusé', () => assertFails(C(jordan, 'c2').update({ status: 'done', updatedAt: serverTimestamp() })));
+  await check('6b.11 Technicien : modifier la zone : refusé', () => assertFails(C(jordan, 'c2').update({ location: 'Réserve', updatedAt: serverTimestamp() })));
+  await seed('stock_checks/cdone', { status: 'done', location: 'Armoire A', checkedProducts: 2, userId: 'jordan' });
+  await seed('stock_checks/ccomm', { status: 'committing', location: 'Armoire A', userId: 'jordan' });
+  await check('6b.12 [F4] État des lieux VALIDÉ : modification refusée (technicien)', () => assertFails(C(jordan, 'cdone').update({ draftCounts: {}, updatedAt: serverTimestamp() })));
+  await check('6b.13 [F4] État des lieux VALIDÉ : modification refusée (responsable)', () => assertFails(C(kevin, 'cdone').update({ status: 'cancelled', updatedAt: serverTimestamp() })));
+  await check('6b.14 [F4] État des lieux VALIDÉ : modification refusée (administrateur)', () => assertFails(C(admin, 'cdone').update({ status: 'cancelled', updatedAt: serverTimestamp() })));
+  await check('6b.15 [F4] État des lieux « en validation » : modification refusée', () => assertFails(C(jordan, 'ccomm').update({ status: 'cancelled', updatedAt: serverTimestamp() })));
+  await check('6b.16 [F4] Session ANONYME : modifier un état des lieux en cours : refusé', () => assertFails(C(anon, 'c2').update({ draftCounts: {}, updatedAt: serverTimestamp() })));
+  await check('6b.17 [F4] Session ANONYME : supprimer un état des lieux validé : refusé', () => assertFails(C(anon, 'cdone').delete()));
+  await check('6b.18 [F4] Technicien / responsable / admin : suppression refusée', async () => { await assertFails(C(jordan, 'c2').delete()); await assertFails(C(kevin, 'cdone').delete()); await assertFails(C(admin, 'cdone').delete()); });
+  await check('6b.19 Lecture : technicien autorisé', () => assertSucceeds(C(jordan, 'cdone').get()));
+  await check('6b.20 Lecture : session anonyme / sans session refusées', async () => { await assertFails(C(anon, 'cdone').get()); await assertFails(C(unauth, 'cdone').get()); });
+  await check('6b.21 Lignes items : écriture navigateur refusée (même en cours)', () => assertFails(C(jordan, 'c2').collection('items').doc('x').set({ productId: 'p1', countedQty: 1 })));
+  await check('6b.22 Lignes items : lecture technicien autorisée', () => assertSucceeds(C(jordan, 'cdone').collection('items').doc('x').get()));
+  ok('6b.23 Données de l\'état des lieux validé intactes', (await read('stock_checks/cdone')).status === 'done');
+  await seed('stock_checks/ccomm/commit/run1', { counts: { p1: 4 }, order: ['p1'], total: 1 });
+  await check('6b.24 Saisie enregistrée d\'une validation (commit/{runId}) : lecture refusée (technicien, responsable, admin)', async () => {
+    await assertFails(C(jordan, 'ccomm').collection('commit').doc('run1').get());
+    await assertFails(C(kevin, 'ccomm').collection('commit').doc('run1').get());
+    await assertFails(C(admin, 'ccomm').collection('commit').doc('run1').get());
+  });
+  await check('6b.25 Saisie enregistrée : remplacement depuis le navigateur refusé (une autre saisie ne remplace jamais la première)', async () => {
+    await assertFails(C(jordan, 'ccomm').collection('commit').doc('run1').set({ counts: { p1: 99 } }));
+    await assertFails(C(admin, 'ccomm').collection('commit').doc('run2').set({ counts: { p1: 99 } }));
+  });
+  await check('6b.26 État « en validation » : identifiant d\'exécution / verrou non modifiables depuis le navigateur', () => assertFails(C(admin, 'ccomm').update({ commitRunId: 'x', commitLeaseUntil: 0, updatedAt: serverTimestamp() })));
 
   console.log('\n--- 7. Commandes fournisseur ---');
   const O = (ctx, id) => ctx.firestore().collection('orders').doc(id || 'o1');
@@ -157,7 +218,8 @@ async function check(label, fn) {
   await check('7.6 Responsable : supprimer', () => assertSucceeds(O(kevin).delete()));
 
   console.log('\n--- 8. Non-régression ---');
-  await check('8.1 stock_checks : création par un technicien (inchangé)', () => assertSucceeds(jordan.firestore().collection('stock_checks').doc('c2').set({ status: 'in_progress' })));
+  await check('8.1 Ajout technicien après les refus : toujours possible', () => assertSucceeds(move(jordan, 'pf2', 'ajout', 5, 6)));
+  await check('8.1b Correction responsable : toujours possible', () => assertSucceeds(move(kevin, 'pf2', 'correction', 6, 9, K)));
   await check('8.2 transfers (transferts de tâches) : inchangé, ouvert', () => assertSucceeds(unauth.firestore().collection('transfers').doc('t1').set({ taskId: 'x' })));
 
   await testEnv.cleanup();

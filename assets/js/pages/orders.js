@@ -13,6 +13,11 @@
   // ── État des lieux en cours (local) ──
   // { id, location, mode:'all'|'category'|'location', counts:{productId:string} }
   let _check = null;
+  // Verrou local de validation (correctif P1) : un seul appel serveur par
+  // validation, quels que soient les appuis répétés.
+  let _validating = false;
+  // Reprises en cours (par état des lieux) : un seul appel à la fois.
+  const _resuming = {};
   let _checkErr = '';
   let _draftTimer = null;
 
@@ -517,7 +522,7 @@
   function _renderInventaire() {
     if (_check) return _renderCheckForm();
     var esc = MX.esc;
-    var h = '';
+    var h = _renderInterrupted();
     var resume = _myInProgressCheck();
     if (resume) {
       h += '<div class="stk-resume-banner">';
@@ -1015,8 +1020,9 @@
     }
 
     h += '<div class="stk-check-footer">';
-    h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._goTab(\'overview\')">Terminer plus tard</button>';
-    h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._validateCheck()">Valider l\'état des lieux</button>';
+    h += '<button id="stk-check-later" class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._goTab(\'overview\')"' + (_validating ? ' disabled' : '') + '>Terminer plus tard</button>';
+    h += '<button id="stk-check-validate" class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._validateCheck()"' + (_validating ? ' disabled aria-busy="true"' : '') + '>'
+      + (_validating ? '<i class="fas fa-spinner fa-spin"></i> Validation en cours…' : 'Valider l\'état des lieux') + '</button>';
     h += '</div></div>';
     return h;
   }
@@ -1062,7 +1068,6 @@
       if (need > 0) productsToOrder++;
       items.push({
         productId: p.id,
-        qtyBefore: _qty(p),
         productName: p.name || '',
         reference: p.ref || '',
         location: p.location || '',
@@ -1077,16 +1082,101 @@
       if (MX.toast) MX.toast('Saisissez au moins une quantité avant de valider', true);
       return;
     }
+    // Correctif P1 : premier appui = seul appel ; bouton désactivé avec
+    // indicateur ; réactivé UNIQUEMENT si la validation échoue et peut être
+    // relancée.
+    if (_validating) return;
+    _validating = true;
+    _setValidateBusy(true);
+    var checkId = _check.id;
     MX.syncStart && MX.syncStart();
-    MX.DB.commitStockCheck(_check.id, items, { checkedProducts: checkedProducts, productsToOrder: productsToOrder }).then(function () {
+    MX.DB.commitStockCheck(checkId, items).then(function (res) {
+      _validating = false;
       MX.syncEnd && MX.syncEnd();
-      if (MX.toast) MX.toast('État des lieux validé ✓ (' + productsToOrder + ' produit(s) à commander)');
+      var n = res && typeof res.productsToOrder === 'number' ? res.productsToOrder : productsToOrder;
+      if (MX.toast) MX.toast('État des lieux validé ✓ (' + n + ' produit(s) à commander)');
       _check = null;
       _tab = 'articles';
       render();
     }).catch(function (e) {
+      _validating = false;
       MX.syncFail && MX.syncFail();
+      var code = String((e && e.code) || ''), det = (e && e.details) || {};
+      // Validé depuis un autre appareil : information, pas d'erreur, rien de réécrit.
+      if (/already-exists/.test(code)) {
+        _check = null; _tab = 'inventaire'; render();
+        if (MX.toast) MX.toast('Cet état des lieux a déjà été validé (autre appareil).');
+        return;
+      }
+      // Grand inventaire : validation déjà en cours / interrompue, ou
+      // interrompue par un produit changé de zone → la reprise se fait depuis
+      // la vue Inventaire (saisie enregistrée côté serveur).
+      if (det.kind === 'committing' || ((det.kind === 'zone' || det.kind === 'missing') && items.length > 150)) {
+        _check = null; _tab = 'inventaire'; render();
+        if (MX.toast) MX.toast(e.message, true);
+        return;
+      }
+      // Échec relançable (réseau, zone d'un petit inventaire…) : saisie
+      // conservée, bouton réactivé.
+      _setValidateBusy(false);
       if (MX.toast) MX.toast('Erreur: ' + e.message, true);
+    });
+  }
+
+  function _setValidateBusy(on) {
+    var v = document.getElementById('stk-check-validate'), l = document.getElementById('stk-check-later');
+    if (v) {
+      v.disabled = !!on;
+      if (on) v.setAttribute('aria-busy', 'true'); else v.removeAttribute('aria-busy');
+      v.innerHTML = on ? '<i class="fas fa-spinner fa-spin"></i> Validation en cours…' : 'Valider l\'état des lieux';
+    }
+    if (l) l.disabled = !!on;
+  }
+
+  // ── Validations interrompues (grands inventaires) ──
+  // Visibles par tout utilisateur autorisé, sur tout appareil, après
+  // rechargement : l'état « en validation » vient de Firestore, la saisie
+  // est enregistrée côté serveur — rien à ressaisir.
+  function _interruptedChecks() {
+    return (MX.state.stockChecks || []).filter(function (c) { return c.status === 'committing'; });
+  }
+  function _renderInterrupted() {
+    var esc = MX.esc, list = _interruptedChecks();
+    if (!list.length) return '';
+    var h = '';
+    list.forEach(function (c) {
+      var busy = !!_resuming[c.id];
+      var leaseLeft = (c.commitLeaseUntil || 0) - Date.now();
+      h += '<div class="stk-resume-banner stk2-interrupted" data-check="' + esc(c.id) + '">';
+      h += '<div class="stk-resume-txt"><b>Validation interrompue</b> — zone « ' + esc(c.location || '') + ' », créé le ' + _fmtDateTime(c.createdAt) + '.<br>';
+      h += '<span class="stk2-int-prog">' + (c.commitProcessed || 0) + ' / ' + (c.commitTotal || 0) + ' produits déjà traités</span>';
+      if (c.commitError && c.commitError.message) h += '<br><span class="stk2-err" style="display:inline">' + esc(c.commitError.message) + (c.commitError.kind === 'zone' ? ' Remettez le produit dans sa zone puis reprenez.' : '') + '</span>';
+      else if (leaseLeft > 0) h += '<br><span class="stk2-muted">Validation peut-être encore en cours sur un appareil (reprise possible dans ' + Math.ceil(leaseLeft / 1000) + ' s).</span>';
+      h += '</div>';
+      h += '<button class="stk-btn stk-btn-primary" data-resume="' + esc(c.id) + '" onclick="MX.Pages.Orders._resumeValidation(\'' + esc(c.id) + '\')"' + (busy ? ' disabled aria-busy="true"' : '') + '>'
+        + (busy ? '<i class="fas fa-spinner fa-spin"></i> Reprise…' : '<i class="fas fa-rotate-right"></i> Reprendre la validation') + '</button>';
+      h += '</div>';
+    });
+    return h;
+  }
+  function _resumeValidation(id) {
+    if (_resuming[id]) return;
+    var c = _interruptedChecks().find(function (x) { return x.id === id; });
+    if (!c || !c.commitRunId) return;
+    _resuming[id] = true;
+    render();
+    MX.syncStart && MX.syncStart();
+    MX.DB.resumeStockCheck(id, c.commitRunId).then(function (res) {
+      delete _resuming[id];
+      MX.syncEnd && MX.syncEnd();
+      if (MX.toast) MX.toast('État des lieux validé ✓ (' + ((res && res.checkedProducts) || 0) + ' produits, ' + ((res && res.productsToOrder) || 0) + ' à commander)');
+      render();
+    }).catch(function (e) {
+      delete _resuming[id];
+      MX.syncFail && MX.syncFail();
+      if (/already-exists/.test(String((e && e.code) || ''))) { if (MX.toast) MX.toast('Cet état des lieux a déjà été validé.'); render(); return; }
+      if (MX.toast) MX.toast(e.message || 'Erreur de reprise', true);
+      render();
     });
   }
 
@@ -1588,6 +1678,7 @@
     _resumeCheck: _resumeCheck,
     _cancelCheck: _cancelCheck,
     _validateCheck: _validateCheck,
+    _resumeValidation: _resumeValidation,
     _viewCheckDetail: _viewCheckDetail,
     _scanStart: _scanStart,
     _scanCancel: _scanCancel,

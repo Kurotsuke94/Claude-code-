@@ -789,6 +789,27 @@ exports.alertsV2Tick = onSchedule(
     return null;
   }
 );
+// ── STOCK — validation d'un inventaire (functions/stock-check.js) ──────────
+// Seul chemin autorisé pour écrire les quantités inventoriées et les
+// mouvements « inventaire » (les règles Firestore l'interdisent au
+// navigateur — correctifs F1/F2/F3). Appelant : administrateur autorisé ou
+// session PIN valide (révocation, appareil, fiche existante et active).
+const stockCheck = require("./stock-check");
+// Délai porté à 300 s : un grand inventaire (jusqu'à 2 000 lignes, paquets de
+// 150) tient largement ; une exécution plus lente perd son bail (120 s) et ne
+// peut plus rien écrire — la reprise prend le relais sans doublon.
+exports.commitStockCheck = onCall(Object.assign({}, pinAuth.shared.APP_OPTS, { timeoutSeconds: 300 }), async (request) => {
+  pinAuth.shared._assertAppCheck(request, "commitStockCheck");
+  const db = admin.firestore();
+  try {
+    const actor = await stockCheck.resolveActor(db, pinAuth.shared._caller(request), pinAuth.shared._assertPinSession);
+    return await stockCheck.commit(db, actor, request.data || {});
+  } catch (e) {
+    if (e instanceof stockCheck.StockCheckError) throw new HttpsError(e.code, e.message, e.details || undefined);
+    throw e;
+  }
+});
+
 // Simulation d'une règle (bouton « Simuler ») : responsables et
 // administrateurs uniquement ; aucune écriture, aucune notification.
 exports.simulateAlertRule = onCall(pinAuth.shared.APP_OPTS, async (request) => {

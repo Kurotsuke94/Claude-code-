@@ -555,52 +555,30 @@
   async function cancelStockCheck(id) {
     await db.collection("stock_checks").doc(id).update({ status: "cancelled", updatedAt: FV.serverTimestamp() });
   }
-  // Validation finale : écrit les lignes dans la sous-collection items, met à
-  // jour products.qty (dernière quantité constatée = stock actuel), et clôt
-  // le document stock_checks. N'écrit JAMAIS de commande fournisseur — la
-  // commande reste une action séparée (voir MX.Pages.Orders._generatePDF).
-  // Le batch Firestore est limité à 500 opérations : on découpe par
-  // paquets de 200 lignes (2 écritures/ligne) par sécurité.
-  // Lot de 150 lignes : jusqu'à 3 écritures par ligne (ligne d'inventaire,
-  // produit, mouvement de stock) → 450 opérations ≤ 500 par lot.
-  // Mouvement "inventaire" (stock_movements, ajout seul) écrit UNIQUEMENT
-  // quand la quantité comptée diffère de la quantité connue (qtyBefore,
-  // fournie par l'appelant) — les lignes d'inventaire restent la trace
-  // complète des comptages, comme avant.
-  async function commitStockCheck(id, items, summary) {
-    const checkRef = db.collection("stock_checks").doc(id);
-    const actor = _stockActor();
-    const CHUNK = 150;
-    for (let i = 0; i < items.length; i += CHUNK) {
-      const batch = db.batch();
-      items.slice(i, i + CHUNK).forEach(function (it) {
-        const line = Object.assign({}, it);
-        delete line.qtyBefore;
-        batch.set(checkRef.collection("items").doc(), line);
-        if (it.productId) {
-          batch.update(db.collection("products").doc(it.productId), {
-            qty: it.countedQty,
-            lastCheckAt: FV.serverTimestamp(),
-            lastCheckId: id
-          });
-          if (typeof it.qtyBefore === 'number' && it.qtyBefore !== it.countedQty) {
-            batch.set(db.collection("stock_movements").doc(), {
-              productId: it.productId, productName: it.productName || '', location: it.location || '',
-              type: 'inventaire', qtyBefore: it.qtyBefore, qtyAfter: it.countedQty, delta: it.countedQty - it.qtyBefore,
-              reason: '', checkId: id, byName: actor.name, byUserId: actor.userId, at: FV.serverTimestamp()
-            });
-          }
-        }
-      });
-      await batch.commit();
-    }
-    await checkRef.update({
-      status: "done",
-      checkedProducts: summary.checkedProducts,
-      productsToOrder: summary.productsToOrder,
-      draftCounts: FV.delete(),
-      updatedAt: FV.serverTimestamp()
-    });
+  // Validation finale d'un état des lieux — CÔTÉ SERVEUR (fonction
+  // commitStockCheck, functions/stock-check.js). Le navigateur ne transmet
+  // que les quantités comptées par produit ; le serveur vérifie la session,
+  // l'état des lieux (en cours), l'appartenance de chaque ligne à la zone,
+  // relit les quantités actuelles, puis écrit lignes, quantités, mouvements
+  // « inventaire » et clôture de façon atomique (correctifs F1/F2/F3 : ces
+  // écritures sont refusées au navigateur par firestore.rules).
+  // items : [{ productId, countedQty, ... }] (format historique d'orders.js).
+  async function commitStockCheck(id, items) {
+    const fns = window.MX && window.MX.Functions;
+    if (!(fns && fns.httpsCallable)) throw Object.assign(new Error('Service de validation indisponible.'), { code: 'unavailable' });
+    const counts = {};
+    (items || []).forEach(function (it) { if (it && it.productId) counts[it.productId] = it.countedQty; });
+    const r = await fns.httpsCallable('commitStockCheck')({ checkId: id, counts: counts });
+    return (r && r.data) || {};
+  }
+  // Reprise d'une validation interrompue (grand inventaire) : uniquement
+  // l'identifiant d'exécution — le serveur réutilise la saisie qu'il a
+  // enregistrée, jamais une nouvelle saisie du navigateur.
+  async function resumeStockCheck(id, runId) {
+    const fns = window.MX && window.MX.Functions;
+    if (!(fns && fns.httpsCallable)) throw Object.assign(new Error('Service de validation indisponible.'), { code: 'unavailable' });
+    const r = await fns.httpsCallable('commitStockCheck')({ checkId: id, resumeRunId: runId });
+    return (r && r.data) || {};
   }
   // ── STOCK — MOUVEMENTS (ajout / retrait / correction) ──
   // Auteur du mouvement : userId = identifiant de la fiche users (= claim
@@ -3757,7 +3735,7 @@
     updatePresence, listenPresence,
     listenOrders, addOrder, updateOrderStatus, deleteOrder,
     listenStockChecks, createStockCheck, saveStockCheckDraft, cancelStockCheck,
-    commitStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
+    commitStockCheck, resumeStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
     listenPlanningShifts, loadPlanningMonth, listenPlanningEntries, setPlanningEntry, deletePlanningEntry, savePlanningShifts,
     listenShiftTemplates, addShiftTemplate, updateShiftTemplate, deleteShiftTemplate, duplicateShiftTemplate, initShiftTemplateDefaults,
     listenWeekSlots, getWeekSlots, ensureWeekSlots, loadTemplateIntoWeekDay,
