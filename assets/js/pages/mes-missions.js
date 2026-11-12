@@ -1553,7 +1553,10 @@
 
     } else if (src === 'interventions') {
       MX.syncStart && MX.syncStart();
-      db.collection('interventions').doc(t._intId).update({ status: 'terminee', doneDate: _todayISO(), doneBy: cu ? cu.name : '' })
+      // completedAt (horodatage serveur) = date RÉELLE de validation, comme le
+      // bouton « Terminer » de l'onglet Interventions : utilisée par le RVI et
+      // par le masquage automatique des terminées. doneDate/doneBy conservés.
+      db.collection('interventions').doc(t._intId).update({ status: 'terminee', doneDate: _todayISO(), doneBy: cu ? cu.name : '', completedAt: FV.serverTimestamp(), completedBy: cu ? cu.name : '' })
         .then(function () { MX.syncEnd && MX.syncEnd(); MX.toast('Intervention terminée ✓'); _animateCardDone(cardId); })
         .catch(function (err) { MX.syncFail && MX.syncFail(); MX.toast('Erreur: ' + err.message, true); });
 

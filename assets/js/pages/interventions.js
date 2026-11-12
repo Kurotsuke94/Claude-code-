@@ -22,6 +22,13 @@
   let _pickerPrio = 'normale';
   let _intPhotoB64 = null;
   let _intPhotoRemoved = false;
+  // Masquage automatique des terminées (voir assets/js/utils/int-autohide.js) :
+  // délai lu en temps réel dans config/interventions_display (null = défaut
+  // 6 h tant que le document n'est pas lu ou s'il n'existe pas).
+  let _hideHours = null;
+  let _autoHideTimer = null;
+  let _autoHideSig   = '';
+  let _renderNow     = null;   // heure de référence du rendu de liste en cours
 
   // ── FIRESTORE ──
   const DB = {
@@ -238,7 +245,50 @@
         _rerender();
       }, _fsErr('int_transfers'));
 
+    // Délai de masquage des terminées — lecture seule ici (écriture depuis
+    // Paramètres › Interventions, responsables/admin). Une erreur de lecture
+    // retombe sur le délai par défaut, jamais sur un masquage arbitraire.
+    if (MX.DB && MX.DB.listenInterventionsDisplay) {
+      _unsubInt.cfg = MX.DB.listenInterventionsDisplay(cfg => {
+        _hideHours = _AH().hoursFromConfig(cfg);
+        _rerender();
+      });
+    }
+
     _users = MX.state.users || [];
+  }
+
+  // ── MASQUAGE AUTOMATIQUE DES TERMINÉES (affichage de cet onglet uniquement) ──
+  // Rien n'est jamais écrit en base : la décision est recalculée à chaque
+  // affichage à partir de completedAt (Firestore) et de l'heure courante.
+  function _AH() { return window.MX.IntAutoHide; }
+  function _hideH() { return _AH().normalizeHours(_hideHours); }
+  function _isHidden(iv, now) { return _AH().isAutoHidden(iv, now === undefined ? Date.now() : now, _hideH()); }
+
+  // Rafraîchissement d'affichage (60 s + retour sur l'onglet) : sert
+  // UNIQUEMENT à faire disparaître une carte à l'heure prévue sans action de
+  // l'utilisateur. Ce n'est PAS la source de la décision (voir _isHidden) :
+  // sans lui, le prochain affichage donnerait exactement le même résultat.
+  // Ne redessine que si l'ensemble des interventions masquées a changé.
+  function _autoHideSignature() {
+    const now = Date.now();
+    return _interventions.filter(iv => _isHidden(iv, now)).map(iv => iv.id).sort().join(',') + '|' + _hideH();
+  }
+  function _autoHideTick() {
+    if (!document.getElementById('int-body')) { _stopAutoHideTimer(); return; }
+    if (!_ready || _curTab !== 'gestion') return;
+    const sig = _autoHideSignature();
+    if (sig !== _autoHideSig) { _autoHideSig = sig; _rerender(); }
+  }
+  function _startAutoHideTimer() {
+    if (_autoHideTimer) return;
+    _autoHideTimer = setInterval(_autoHideTick, 60 * 1000);
+  }
+  function _stopAutoHideTimer() {
+    if (_autoHideTimer) { clearInterval(_autoHideTimer); _autoHideTimer = null; }
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) _autoHideTick(); });
   }
 
   // Le retard est une information PUREMENT calculée à la lecture — jamais
@@ -295,6 +345,7 @@
         <i class="fas fa-plus"></i>
       </button>
     </div>`;
+    _startAutoHideTimer();
   }
 
   function _rerender() {
@@ -339,20 +390,34 @@
       ? [..._interventions]
       : _interventions.filter(iv => (iv.assignedTo || []).includes(cu?.name));
 
-    // KPI counts always computed from full base — 4 couleurs, jamais
-    // confondues avec le retard (purement informatif, voir _isLate()).
+    // Masquage automatique des terminées — UNE seule heure de référence pour
+    // tout ce rendu (compteurs et liste toujours cohérents entre eux).
+    const now      = Date.now();
+    const isHid    = iv => _isHidden(iv, now);
+    const hidden   = base.filter(isHid);
+    const shown    = base.filter(iv => !isHid(iv));
+    _autoHideSig   = _autoHideSignature();
+
+    // KPI (statistiques) — calculés sur la base COMPLÈTE, interventions
+    // masquées comprises : le masquage ne retire jamais rien des
+    // statistiques. 4 couleurs, jamais confondues avec le retard (purement
+    // informatif, voir _isLate()).
     const nTodo   = base.filter(iv => _effStatus(iv) === 'a_prendre_en_charge').length;
     const nPause  = base.filter(iv => _effStatus(iv) === 'en_pause').length;
     const nEC     = base.filter(iv => _effStatus(iv) === 'en_cours').length;
     const nT      = base.filter(iv => _effStatus(iv) === 'terminee').length;
     const nTot    = base.length;
     const nRetard = base.filter(iv => _isLate(iv)).length;
+    const nTHid   = hidden.length;          // terminées masquées
+    const nTVis   = nT - nTHid;             // terminées visibles (dont sans date de validation)
 
     // Apply pill filter — 'en_retard' reste un filtre à part (_isLate),
-    // jamais un des 4 états de couleur.
-    let list = [...base];
-    if      (_gestionFilter === 'en_retard') list = base.filter(iv => _isLate(iv));
-    else if (_gestionFilter)                 list = base.filter(iv => _effStatus(iv) === _gestionFilter);
+    // jamais un des 4 états de couleur. Hors filtre « Terminées masquées »,
+    // la liste part des interventions NON masquées.
+    let list = [...shown];
+    if      (_gestionFilter === 'en_retard')        list = shown.filter(iv => _isLate(iv));
+    else if (_gestionFilter === 'terminee_masquee') list = [...hidden];
+    else if (_gestionFilter)                        list = shown.filter(iv => _effStatus(iv) === _gestionFilter);
 
     // Apply toolbar filters
     if (_filterPrio) list = list.filter(iv => iv.priority === _filterPrio);
@@ -369,7 +434,13 @@
 
     // Tri — 'recent' = ordre naturel (déjà trié par createdAt desc depuis
     // Firestore), aucune requête supplémentaire nécessaire.
-    if (_sortBy === 'ancien') list = [...list].reverse();
+    // Terminées masquées : 'recent'/'ancien' portent sur la date de
+    // validation (completedAt, toujours présente pour une masquée).
+    if (_gestionFilter === 'terminee_masquee' && _sortBy !== 'priorite') {
+      const c = iv => _AH().tsMs(iv.completedAt) || 0;
+      list = [...list].sort((a, b) => _sortBy === 'ancien' ? c(a) - c(b) : c(b) - c(a));
+    }
+    else if (_sortBy === 'ancien') list = [...list].reverse();
     else if (_sortBy === 'priorite') list = [...list].sort((a, b) => (PRIO_RANK[a.priority] ?? 9) - (PRIO_RANK[b.priority] ?? 9));
 
     const techOpts = canAll && _users.length
@@ -382,36 +453,47 @@
       : '';
 
     // ── KPI bar — Total / À prendre en charge / En attente / En cours / Terminées ──
+    // Total et Terminées comptent AUSSI les masquées (statistiques) ; le
+    // détail « dont X masquées » rend l'écart avec la liste explicite.
+    const hidSub = nTHid ? `dont ${nTHid} masquée${nTHid > 1 ? 's' : ''}` : '';
     const kpiDef = [
-      { f: '',                   val: nTot,   lbl: 'Total',               col: 'var(--cyan)', ico: 'fa-list-check'      },
+      { f: '',                   val: nTot,   lbl: 'Total',               col: 'var(--cyan)', ico: 'fa-list-check',           sub: hidSub },
       { f: 'a_prendre_en_charge',val: nTodo,  lbl: 'À prendre en charge', col: '#EF4444',      ico: 'fa-triangle-exclamation' },
       { f: 'en_pause',           val: nPause, lbl: 'En attente / Pause',  col: '#F59E0B',      ico: 'fa-pause'           },
       { f: 'en_cours',           val: nEC,    lbl: 'En cours',            col: '#22C55E',      ico: 'fa-play'            },
-      { f: 'terminee',           val: nT,     lbl: 'Terminées',           col: '#3B82F6',      ico: 'fa-check'           },
+      { f: 'terminee',           val: nT,     lbl: 'Terminées',           col: '#3B82F6',      ico: 'fa-check',                sub: hidSub },
     ];
     let html = `<div class="int-inner">
       <div class="int-kpis">
         ${kpiDef.map(k => `
-          <button type="button" class="int-kpi-card${_gestionFilter === k.f ? ' int-kpi-active' : ''}" onclick="MX.Pages.Int._setGestionFilter('${k.f}')">
+          <button type="button" class="int-kpi-card${_gestionFilter === k.f ? ' int-kpi-active' : ''}" data-kpi="${k.f}" onclick="MX.Pages.Int._setGestionFilter('${k.f}')">
             <div class="int-kpi-ico" style="color:${k.col};background:${k.col}1F"><i class="fas ${k.ico}"></i></div>
             <div class="int-kpi-val">${k.val}</div>
             <div class="int-kpi-lbl">${k.lbl}</div>
+            ${k.sub ? `<div class="int-kpi-sub">${k.sub}</div>` : ''}
           </button>`).join('')}
       </div>`;
 
-    // ── Filter pills — les 4 couleurs + "Toutes" ; "En retard" préservé
-    // comme filtre SÉPARÉ et informatif (_isLate), jamais un 5ᵉ état. ──
+    // ── Filter pills — chiffre = nombre EXACT de cartes affichées par ce
+    // filtre. Les 4 couleurs (la terminée scindée en visibles / masquées) +
+    // "Toutes" (= non masquées) ; "En retard" préservé comme filtre SÉPARÉ
+    // et informatif (_isLate), jamais un 5ᵉ état. ──
     const pillDef = [
-      { f: '',                    l: 'Toutes',               ico: 'fa-circle',               n: nTot    },
+      { f: '',                    l: 'Toutes',               ico: 'fa-circle',               n: shown.length },
       { f: 'a_prendre_en_charge', l: 'À prendre en charge',  ico: 'fa-triangle-exclamation',  n: nTodo   },
       { f: 'en_pause',            l: 'En attente',           ico: 'fa-pause',                 n: nPause  },
       { f: 'en_cours',            l: 'En cours',             ico: 'fa-play',                  n: nEC     },
-      { f: 'terminee',            l: 'Terminées',            ico: 'fa-check',                 n: nT      },
+      { f: 'terminee',            l: 'Terminées visibles',   ico: 'fa-check',                 n: nTVis   },
+      { f: 'terminee_masquee',    l: 'Terminées masquées',   ico: 'fa-eye-slash',             n: nTHid   },
       { f: 'en_retard',           l: 'En retard',            ico: 'fa-clock',                 n: nRetard },
     ];
     html += `<div class="int-pills">
-      ${pillDef.map(p => `<button class="int-pill${_gestionFilter === p.f ? ' active' : ''}" onclick="MX.Pages.Int._setGestionFilter('${p.f}')"><i class="fas ${p.ico}"></i> ${p.l} <span class="int-pill-n">${p.n}</span></button>`).join('')}
+      ${pillDef.map(p => `<button class="int-pill${_gestionFilter === p.f ? ' active' : ''}" data-pill="${p.f}" onclick="MX.Pages.Int._setGestionFilter('${p.f}')"><i class="fas ${p.ico}"></i> ${p.l} <span class="int-pill-n">${p.n}</span></button>`).join('')}
     </div>`;
+
+    if (_gestionFilter === 'terminee_masquee') {
+      html += `<div class="int-hidden-note"><i class="fas fa-circle-info"></i> Interventions terminées depuis plus de ${esc(_AH().hoursLabel(_hideH()))}, masquées de la liste principale. Elles restent conservées et consultables intégralement.</div>`;
+    }
 
     // ── Toolbar : recherche + tri + filtres ──
     {
@@ -444,7 +526,9 @@
     if (!list.length) {
       html += _emptyState('fa-screwdriver-wrench',
         'Aucune intervention',
-        _gestionFilter
+        _gestionFilter === 'terminee_masquee'
+          ? 'Aucune intervention terminée masquée.'
+          : _gestionFilter
           ? 'Aucune intervention dans cette catégorie.'
           : (canAll ? 'Créez votre première intervention.' : 'Aucune intervention ne vous est affectée.'),
         (!_gestionFilter && canAll)
@@ -452,7 +536,11 @@
           : ''
       );
     } else {
-      list.forEach(iv => { html += _intCard(iv); });
+      // Même heure de référence que les compteurs et le filtre (badge
+      // « Masquée » toujours cohérent avec la liste affichée).
+      _renderNow = now;
+      try { list.forEach(iv => { html += _intCard(iv); }); }
+      finally { _renderNow = null; }
     }
 
     // ── Stats section (Resp/Admin only, inline at bottom) ──
@@ -546,6 +634,7 @@
     const late = _isLate(iv);
     const createdD = _tsDate(iv.createdAt);
     const createdTxt = createdD ? createdD.toLocaleDateString('fr-FR') : '';
+    const doneInfo = _completionInfo(iv);
 
     return `<div class="int-card" onclick="MX.Pages.Int._viewInt('${iv.id}')" style="border-left:4px solid ${sm.col}">
       <div class="int-card-top">
@@ -560,12 +649,15 @@
         ${_statusBadge(iv)}
         ${late ? `<span class="int-badge int-badge--late"><i class="fas fa-clock"></i> En retard</span>` : ''}
         ${_isLegacyRetardAmbiguous(iv) ? `<span class="int-badge int-badge--legacy" title="Ancien retard automatique (fonctionnalité supprimée) : sa progression d'origine ne peut pas être reconstituée."><i class="fas fa-circle-question"></i> Progression d'origine inconnue</span>` : ''}
+        ${doneInfo.hidden ? `<span class="int-badge int-badge--hidden"><i class="fas fa-eye-slash"></i> Masquée</span>` : ''}
+        ${doneInfo.unknown ? `<span class="int-badge int-badge--nodate" title="Ancienne intervention : aucune date de validation enregistrée. Elle n'est jamais masquée automatiquement."><i class="fas fa-circle-question"></i> Date de validation inconnue</span>` : ''}
         ${_prioBadge(iv.priority)}
       </div>
       ${iv.description ? `<div class="int-card-desc">${esc(iv.description)}</div>` : ''}
       <div class="int-card-meta">
         ${iv.location ? `<span><i class="fas fa-location-dot"></i> ${esc(iv.location)}</span>` : ''}
         ${iv.startDate ? `<span><i class="fas fa-calendar"></i> ${_dtFmt(iv.startDate, iv.startTime)}${iv.endDate ? ' → ' + _dtFmt(iv.endDate, iv.endTime) : ''}</span>` : `<span><i class="fas fa-bolt"></i> Aucune date planifiée</span>`}
+        ${doneInfo.text ? `<span class="int-card-done"><i class="fas fa-circle-check"></i> ${doneInfo.text}</span>` : ''}
       </div>
       <div class="int-card-footer">
         <div class="int-card-techs">${_techAvatars(iv.assignedTo)}</div>
@@ -577,6 +669,28 @@
         <button class="int-xfr-btn int-xfr-btn--no" onclick="event.stopPropagation();MX.Pages.Int._refuseXfr('${pendingXfr.id}')">✗ Refuser</button>
       </div>` : ''}
     </div>`;
+  }
+
+  // Informations de validation d'une intervention terminée (affichage seul).
+  //   text    : "Validée le 12/11/2026 10:00 · masquée le 12/11/2026 16:00"
+  //             (heure de Paris)
+  //   hidden  : masquée de la liste principale à cet instant
+  //   unknown : terminée sans date de validation (jamais masquée)
+  function _completionInfo(iv, now) {
+    const AH = _AH();
+    if (now === undefined && _renderNow !== null) now = _renderNow;
+    if (!AH.isCompleted(iv)) return { text: '', hidden: false, unknown: false };
+    const c = AH.tsMs(iv.completedAt);
+    // null = serverTimestamp() en attente de confirmation (clôture à
+    // l'instant) : ni mention, ni masquage. Absent ou invalide = inconnue.
+    if (c === null) return { text: '', hidden: false, unknown: iv.completedAt !== null };
+    const at = AH.hiddenAtMs(iv, _hideH());
+    const hidden = AH.isAutoHidden(iv, now === undefined ? Date.now() : now, _hideH());
+    const atTxt = AH.formatParis(at);
+    return {
+      text: `Validée le ${esc(AH.formatParis(c))}${hidden ? '' : ' · masquée le ' + esc(atTxt)}`,
+      hidden, unknown: false,
+    };
   }
 
   // ── CARD MENU ("···") — actions secondaires regroupées, mêmes permissions
@@ -1209,6 +1323,11 @@
             assignedTo:  assigned,
             photo:       _intPhotoRemoved ? null : (_intPhotoB64 !== null ? _intPhotoB64 : (iv.photo || null)),
             updatedAt:   FV.serverTimestamp(),
+            // Passage RÉEL à « Terminée » depuis un autre statut (y compris
+            // après réouverture) : date de validation serveur, comme le
+            // bouton « Terminer ». terminee → terminee (simple modification)
+            // ou terminee → autre : completedAt n'est ni écrasé ni effacé.
+            ..._AH().completionFields(iv.status, newStatus, FV.serverTimestamp(), _author()),
           };
           try {
             await DB.int().doc(id).update(data);
@@ -1274,6 +1393,8 @@
           <div class="int-view-desc">${esc(iv.completionNotes)}</div>
           ${iv.timeSpentMin ? `<div class="int-view-row"><i class="fas fa-clock"></i> ${iv.timeSpentMin < 60 ? iv.timeSpentMin + ' min' : (Math.round(iv.timeSpentMin / 60 * 10) / 10) + ' h'} · ${esc(iv.completedBy || '')}</div>` : ''}
         </div>` : ''}
+        ${_viewCompletionHtml(iv)}
+        ${_viewCommentsHtml(iv)}
         ${iv.photo ? `<div>
           <div class="int-form-label"><i class="fas fa-camera"></i> Photo</div>
           <img src="${esc(iv.photo)}" alt="Photo intervention" class="mob-photo-preview">
@@ -1282,6 +1403,34 @@
       </div>`,
       actions: acts
     });
+  }
+
+  // Fiche détaillée — validation (date réelle, auteur, masquage) : lecture seule.
+  function _viewCompletionHtml(iv) {
+    const AH = _AH();
+    if (!AH.isCompleted(iv)) return '';
+    const info = _completionInfo(iv);
+    const by = iv.completedBy || iv.doneBy || '';
+    if (info.unknown) {
+      return `<div class="int-view-row int-view-done"><i class="fas fa-circle-question"></i> Date de validation inconnue${iv.doneDate ? ' (terminée le ' + esc(_dateFmt(String(iv.doneDate).slice(0, 10))) + ', heure non enregistrée)' : ''}${by ? ' · ' + esc(by) : ''} — jamais masquée automatiquement</div>`;
+    }
+    if (!info.text) return '';
+    return `<div class="int-view-row int-view-done"><i class="fas fa-circle-check"></i> ${info.text}${by ? ' · ' + esc(by) : ''}${info.hidden ? ' · <b>masquée de la liste principale</b>' : ''}</div>`;
+  }
+
+  // Fiche détaillée — commentaires (interventionComments, ajoutés depuis Mes
+  // missions) : lecture seule, affichés intégralement, du plus ancien au plus récent.
+  function _viewCommentsHtml(iv) {
+    const list = Array.isArray(iv.interventionComments) ? iv.interventionComments.filter(c => c && c.text) : [];
+    if (!list.length) return '';
+    return `<div class="int-view-comments">
+      <div class="int-form-label"><i class="fas fa-comment"></i> Commentaires (${list.length})</div>
+      ${list.map(c => {
+        const d = c.ts ? new Date(c.ts) : null;
+        const when = d && !isNaN(d) ? _AH().formatParis(d.getTime()) : '';
+        return `<div class="int-view-comment"><div class="int-view-comment-meta">${esc(c.by || '?')}${when ? ' · ' + esc(when) : ''}</div><div class="int-view-desc">${esc(c.text)}</div></div>`;
+      }).join('')}
+    </div>`;
   }
 
   // ROUGE → VERT ("Prendre en charge") ET JAUNE → VERT ("Reprendre") — même
@@ -1514,6 +1663,10 @@
     _transferInt, _acceptXfr, _refuseXfr, _cardMenu,
     _setFilter, _toggleTech, _toggleSched, _setPrio, _filterTechPicker, _onIntPhoto, _removeIntPhoto,
     _calPrev, _calNext, _calToday, _calSetView, _calDayClick,
+    // Masquage automatique : délai effectif (heures) et vérification
+    // immédiate (identique au rafraîchissement périodique de 60 s).
+    getHideHours: function () { return _hideH(); },
+    _autoHideTick,
     // Déclenche le chargement (idempotent, _load() est déjà gardé par
     // _loaded) et prévient l'appelant une fois les données disponibles.
     ensureLoaded: function (cb) {

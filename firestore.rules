@@ -150,9 +150,12 @@ service cloud.firestore {
     // docId != 'adminSession' : même raison (révocation forcée des sessions
     // admin, règle Super-Admin-only plus bas). Lecture inchangée : la règle
     // dédiée l'autorise déjà à tous (vérification périodique par auth.js).
+    // docId != 'interventions_display' : ouvert aux responsables avec un
+    // schéma strict dans son bloc dédié plus bas — exclu ici pour que
+    // l'admin ne puisse pas contourner cette validation.
     match /config/{docId} {
       allow read: if true;
-      allow create, update: if isAdmin() && docId != 'navigation_visibility' && docId != 'adminSession';
+      allow create, update: if isAdmin() && docId != 'navigation_visibility' && docId != 'adminSession' && docId != 'interventions_display';
       // delete : interdit — aucune suppression de config
 
       // Sous-collection : config/maintenance/deploy_log
@@ -217,6 +220,27 @@ service cloud.firestore {
     match /config/navigation_visibility {
       allow read: if true;
       allow create, update: if isSuperAdmin();
+    }
+
+    // config/interventions_display : délai de masquage automatique des
+    // interventions terminées dans l'onglet Interventions (affichage seul —
+    // aucune intervention n'est jamais modifiée par ce paramètre). Géré
+    // depuis Paramètres › Interventions par les responsables et admins.
+    // Lecture libre (tout client applique le même délai). Écriture :
+    // responsable au rôle RELU en direct (rétrogradation immédiate) ou
+    // administrateur, schéma strict, entier 1..720 h. Le bloc générique
+    // /config/{docId} exclut ce docId : l'administrateur passe donc lui aussi
+    // par cette validation. Suppression : interdite.
+    // Testé par tests/firestore_rules_interventions_display_test.js.
+    match /config/interventions_display {
+      allow read: if true;
+      allow create, update: if isLiveResponsableOrAdmin()
+        && request.resource.data.keys().hasOnly(['hideCompletedAfterHours', 'updatedAt', 'updatedBy'])
+        && request.resource.data.hideCompletedAfterHours is int
+        && request.resource.data.hideCompletedAfterHours >= 1
+        && request.resource.data.hideCompletedAfterHours <= 720
+        && (!('updatedBy' in request.resource.data) || request.resource.data.updatedBy is string)
+        && (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time);
     }
 
     // ── USERS ────────────────────────────────────────────────────────────────

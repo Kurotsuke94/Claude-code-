@@ -2643,6 +2643,23 @@
     );
   }
 
+  // ── INTERVENTIONS — MASQUAGE AUTOMATIQUE DES TERMINÉES ──
+  // Doc config/interventions_display : { hideCompletedAfterHours: int 1..720,
+  // updatedAt, updatedBy }. Lecture libre ; écriture réservée aux
+  // responsables (rôle relu en direct) et administrateurs côté
+  // firestore.rules. Absent → délai par défaut (6 h, voir int-autohide.js).
+  // Ne touche JAMAIS aux interventions elles-mêmes ni à leur completedAt.
+  function listenInterventionsDisplay(cb) {
+    return db.collection('config').doc('interventions_display')
+      .onSnapshot(snap => cb(snap.exists ? snap.data() : null), () => cb(null));
+  }
+  async function saveInterventionsDisplay(hours, actor) {
+    await db.collection('config').doc('interventions_display').set(
+      { hideCompletedAfterHours: hours, updatedAt: FV.serverTimestamp(), updatedBy: actor || '' },
+      { merge: true }
+    );
+  }
+
   // ── NOTIFICATIONS ──
   const R_NOTIFS = () => db.collection('notifications');
 
@@ -3553,6 +3570,7 @@
     getVersions, saveVersions,
     listenMaintenance, saveMaintenance, logDeploy, listenDeployLog,
     listenNavVisibility, saveNavVisibility,
+    listenInterventionsDisplay, saveInterventionsDisplay,
     getRecentBibleArticles,
     listenBadges, listenUserBadges,
     addBadge, updateBadge, deleteBadge,

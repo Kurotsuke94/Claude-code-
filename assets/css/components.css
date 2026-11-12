@@ -6087,6 +6087,18 @@ textarea.fi { min-height: 80px; resize: vertical; line-height: 1.5; }
    indécidable à partir des données. Gris neutre : ni une 5ᵉ couleur d'état,
    ni une alerte de retard (déjà couverte par .int-badge--late). */
 .int-badge--legacy { background: rgba(148,163,184,.15); color: #94a3b8; }
+/* Terminée masquée de la liste principale (délai de masquage dépassé) —
+   affichée uniquement dans le filtre « Terminées masquées ». */
+.int-badge--hidden { background: rgba(59,130,246,.10); color: #60a5fa; }
+/* Terminée sans date de validation (ancienne) : jamais masquée. */
+.int-badge--nodate { background: rgba(148,163,184,.15); color: #94a3b8; }
+.int-card-done { color: var(--text3); }
+.int-hidden-note {
+  display: flex; gap: 8px; align-items: flex-start;
+  margin: 0 0 12px; padding: 10px 12px; border-radius: 10px;
+  background: var(--bg2); border: 1px solid var(--border);
+  font-size: 12px; color: var(--text2); line-height: 1.5;
+}
 .int-prio {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 700;
@@ -6320,6 +6332,13 @@ textarea.fi { min-height: 80px; resize: vertical; line-height: 1.5; }
   font-size: 13px; color: var(--text2); line-height: 1.6;
 }
 .int-view-meta { font-size: 11px; color: var(--text3); }
+.int-view-done { color: var(--text2); }
+.int-view-comments { display: flex; flex-direction: column; gap: 6px; }
+.int-view-comment {
+  background: var(--bg2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px;
+}
+.int-view-comment-meta { font-size: 11px; color: var(--text3); margin-bottom: 2px; }
 
 /* ──────────────────────────────────────────────────────
    CALENDAR
@@ -6476,6 +6495,8 @@ textarea.fi { min-height: 80px; resize: vertical; line-height: 1.5; }
 }
 .int-kpi-val { font-size: 22px; font-weight: 700; line-height: 1; font-family: var(--ffm); color: var(--text1); }
 .int-kpi-lbl { font-size: 9px; color: var(--text3); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; margin-top: 2px; text-align: center; }
+.int-kpi-sub { font-size: 9px; color: var(--text3); margin-top: 2px; text-align: center; white-space: nowrap; }
+.stt-int-hide-help { font-size: 12px; color: var(--text3); line-height: 1.5; margin: 0 0 10px; }
 
 /* Filter pills */
 .int-pills {

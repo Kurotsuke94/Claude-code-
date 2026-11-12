@@ -23,6 +23,9 @@
     { id: 'planning',      icon: 'fa-calendar-days',   l: 'Planning' },
     { id: 'application',   icon: 'fa-sliders',         l: 'Application' },
     { id: 'permissions',   icon: 'fa-lock',            l: 'Permissions', adminOnly: true },
+    // Responsables + administrateurs (canSeeAll) — même périmètre que la
+    // règle Firestore config/interventions_display (isLiveResponsableOrAdmin).
+    { id: 'interventions', icon: 'fa-wrench',          l: 'Interventions', respOnly: true },
     { id: 'journal',       icon: 'fa-clock-rotate-left', l: 'Journal' },
     { id: 'nouveautes',    icon: 'fa-rocket',           l: 'Nouveautés' },
     { id: 'informations',  icon: 'fa-shield-halved',    l: 'Informations' },
@@ -1894,10 +1897,63 @@
       maintenance:   _renderMaintenance,
       energie:       _renderEnergie,
       etablissement: _renderEtablissement,
+      interventions: _renderInterventions,
       'push-diag':   _renderPushDiag,
     };
     if (id === 'maintenance') _maintInit();
     content.innerHTML = (renderers[id] || (() => ''))();
+  }
+
+  // ── INTERVENTIONS — délai de masquage automatique des terminées ──
+  // Responsables + administrateurs uniquement (gate UI = règle Firestore
+  // config/interventions_display). Changer le délai ne modifie AUCUNE
+  // intervention : seul l'affichage de l'onglet Interventions en dépend
+  // (completedAt, RVI et statistiques restent inchangés).
+  function _renderInterventions() {
+    if (!(MX.Auth.canSeeAll && MX.Auth.canSeeAll())) {
+      return '<div class="stt-card"><p>Accès réservé aux responsables et à l\'administrateur.</p></div>';
+    }
+    const AH = MX.IntAutoHide;
+    const cur = (MX.Pages.Int && MX.Pages.Int.getHideHours) ? MX.Pages.Int.getHideHours() : AH.DEFAULT_HOURS;
+    // Lecture fraîche du paramètre (la page Interventions peut ne pas être chargée).
+    if (MX.DB && MX.DB.listenInterventionsDisplay && !_intDispUnsub) {
+      _intDispUnsub = MX.DB.listenInterventionsDisplay(cfg => {
+        _intDispHours = AH.hoursFromConfig(cfg);
+        if (_section === 'interventions' && document.getElementById('stt-int-hide')) _showSection('interventions');
+      });
+    }
+    const h = _intDispHours !== null ? _intDispHours : cur;
+    return `
+      <div class="stt-section-head"><i class="fas fa-wrench"></i> Interventions</div>
+      <div class="stt-card" id="stt-int-hide">
+        <div class="stt-card-title">Masquage automatique des interventions terminées</div>
+        <p class="stt-int-hide-help">Une intervention terminée reste visible dans la liste principale pendant ce délai, calculé à partir de sa date réelle de validation, puis elle est masquée automatiquement. Elle reste conservée et consultable via le filtre « Terminées masquées ». Les dates de validation, le RVI et les statistiques ne sont jamais modifiés.</p>
+        <div class="stt-radio-group">
+          ${AH.CHOICES.map(v => `
+            <label class="stt-radio-opt ${h === v ? 'active' : ''}" data-hours="${v}" onclick="MX.Pages.Settings._setIntHideHours(${v})">
+              <span>${AH.hoursLabel(v)}${v === AH.DEFAULT_HOURS ? ' (par défaut)' : ''}</span>
+              <span class="stt-radio-dot ${h === v ? 'on' : ''}"></span>
+            </label>`).join('')}
+        </div>
+      </div>`;
+  }
+  var _intDispUnsub = null;
+  var _intDispHours = null;
+  async function _setIntHideHours(hours) {
+    if (!(MX.Auth.canSeeAll && MX.Auth.canSeeAll())) { MX.toast('Accès réservé aux responsables', true); return; }
+    const AH = MX.IntAutoHide;
+    if (AH.CHOICES.indexOf(hours) === -1) { MX.toast('Durée non valide', true); return; }
+    const cu = MX.state.currentUser, ad = MX.state.adminUser;
+    const actor = cu ? cu.name : (ad ? (ad.email || 'Admin') : '');
+    try {
+      await MX.DB.saveInterventionsDisplay(hours, actor);
+      _intDispHours = hours;
+      MX.toast('Délai de masquage : ' + AH.hoursLabel(hours));
+      if (_section === 'interventions') _showSection('interventions');
+    } catch (e) {
+      console.error(e);
+      MX.toast(e && e.code === 'permission-denied' ? 'Modification refusée : droits insuffisants' : 'Erreur lors de l\'enregistrement', true);
+    }
   }
 
   // ── PUSH DIAGNOSTIC SECTION (admin-only) ──
@@ -1977,7 +2033,9 @@
     }
     const isAdmin = MX.Auth.isAdmin && MX.Auth.isAdmin();
 
-    const navItems = SECTIONS.filter(s => !s.adminOnly || isAdmin).map(s => `
+    const canResp = !!(MX.Auth.canSeeAll && MX.Auth.canSeeAll());
+    if (_section === 'interventions' && !canResp) _section = 'profil';
+    const navItems = SECTIONS.filter(s => (!s.adminOnly || isAdmin) && (!s.respOnly || canResp)).map(s => `
       <button class="stt-nav-item ${_section === s.id ? 'active' : ''}" data-sec="${s.id}"
         onclick="MX.Pages.Settings._showSection('${s.id}')">
         <i class="fas ${s.icon}"></i>
@@ -2021,6 +2079,7 @@
     _setCompactMode,
     _setPlanView,
     _clearCache,
+    _setIntHideHours,
     _cropRotate: (deg) => { _cropRot = (_cropRot + deg + 360) % 360; _renderCropCanvas(); },
     _cropZoom:   (val) => { _cropScale = parseInt(val, 10) / 100; _renderCropCanvas(); },
     _avatarHtml,
