@@ -397,13 +397,15 @@ async function fixClock(page) { await page.clock.install({ time: FIXED_NOW }); a
     const res = await MX.DB.applyWeekTemplateToWeek(a.w2, 'x', a.tplId, {}, 'Sophie');
     const after = wk();
     const s = after.days.samedi.find(i => i.id === inst.id);
+    // Phase C3 : la coche vit dans week_slot_checks — valeur effective (getWeekSlots).
+    const sEff = (await MX.DB.getWeekSlots(a.w2)).days.samedi.find(i => i.id === inst.id);
     const shiftsNow = Object.entries(store.shift_templates).map(([id, d]) => Object.assign({ id }, d));
     const orig = JSON.parse(a.shiftsSnap);
     const shiftsKept = orig.every(o => { const n = shiftsNow.find(x => x.id === o.id); return n && n.name === o.name && n.start === o.start && n.end === o.end && JSON.stringify(n.tasks) === JSON.stringify(o.tasks); });
     // Chargement d'un modèle de créneau : toujours fonctionnel.
     const loadedId = await MX.DB.loadTemplateIntoWeekDay(a.w2, 'x', 'dimanche', a.matinId, 'kevin', 'Kevin', 'Sophie');
     const loaded = wk().days.dimanche.find(i => i.id === loadedId);
-    return { written: res.written, sameWeek: JSON.stringify(after) === before, userKept: s.userName === 'Dorian' && s.userId === 'dorian', doneKept: s.tasks[0].done === true, shiftsKept, loadedOk: !!loaded && loaded.userName === 'Kevin' };
+    return { written: res.written, sameWeek: JSON.stringify(after) === before, userKept: s.userName === 'Dorian' && s.userId === 'dorian', doneKept: sEff.tasks[0].done === true, shiftsKept, loadedOk: !!loaded && loaded.userName === 'Kevin' };
   }, ctx);
   ok('8.1 « Compléter » sur une semaine déjà générée : rien écrit, semaine identique', keep.written === false && keep.sameWeek);
   ok('8.2 Technicien (Dorian) et case cochée conservés', keep.userKept && keep.doneKept);

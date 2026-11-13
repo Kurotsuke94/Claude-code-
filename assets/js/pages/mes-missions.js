@@ -302,6 +302,7 @@
             zone: '', subZone: '', estimatedDuration: '', dueDate: todayId, sortOrder: 0,
             movedFrom: task.movedFrom || null,
             movedFromName: task.movedFrom ? (instNameById[task.movedFrom] || '') : '',
+            sync: task.sync || null,
           });
         });
       });
@@ -992,7 +993,7 @@
       + '<i class="fas fa-square mm-cp-check-off"></i><i class="fas fa-square-check mm-cp-check-on"></i>'
       + '</button>'
       + '<div class="mm-cp-row-body">'
-      + '<div class="mm-cp-row-title">' + e(t.text || '(sans titre)') + '</div>'
+      + '<div class="mm-cp-row-title">' + e(t.text || '(sans titre)') + (t.sync && MX.DB.wsSyncBadge ? MX.DB.wsSyncBadge(t.sync) : '') + '</div>'
       + '<div class="mm-cp-row-meta">' + metaBits.join(' · ') + '</div>'
       + '</div>'
       + (!t.done && status === 'late' ? '<span class="mm-cp-row-flag" title="En retard"></span>' : '')
@@ -1832,7 +1833,7 @@
     }
 
     h += '</div>'
-      + '<div class="mm-tc-title">' + e(t.text || '(Sans titre)') + '</div>'
+      + '<div class="mm-tc-title">' + e(t.text || '(Sans titre)') + (t.sync && MX.DB.wsSyncBadge ? MX.DB.wsSyncBadge(t.sync) : '') + '</div>'
       + '</div>'
       + '<button class="mm-tc-quick-v' + (t.done ? ' mm-tc-quick-v--done' : '') + '"'
       + ' onclick="event.stopPropagation();MX.MM._quickValidate(\'' + e(cid) + '\')" title="' + (t.done ? 'Validé' : 'Valider') + '">'
@@ -3931,8 +3932,11 @@
       var task = (inst.tasks || []).filter(function (t) { return t.id === taskId; })[0];
       var newDone = !(task && task.done);
       var actor = MX.state.currentUser ? MX.state.currentUser.name : 'inconnu';
+      // Phase C3 : refus / conflit signalés précisément (et sur la tâche).
       MX.DB.setWeekSlotTaskDone(MX.weekKeyOf(new Date()), dayId, slot, taskId, newDone, actor)
-        .catch(function () { MX.toast('Erreur validation', true); });
+        .catch(function (e) {
+          MX.toast((e && e.mxMessage) ? ((e.code === 'ws-conflict' ? 'Conflit à résoudre : ' : 'Coche refusée : ') + e.mxMessage) : 'Erreur validation', true);
+        });
       return;
     }
     MX.Pages.Checklist.toggle(dayId, slot, taskId);

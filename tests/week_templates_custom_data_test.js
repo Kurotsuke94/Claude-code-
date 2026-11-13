@@ -141,7 +141,8 @@ async function bootPage(page) {
     return out;
   });
   const apply = (wk, extra) => ev(async (a) => { const r = await MX.DB.applyWeekTemplateToWeek(a.wk, 'x', a.id, a.extra || {}, 'Kevin'); return { written: r.written, counts: r.counts, items: r.items.map(i => i.dayId + ':' + i.columnName + ':' + i.action + ':' + i.reason) }; }, { wk, id: T.id, extra });
-  const week = (wk) => ev((w) => JSON.parse(JSON.stringify((window.__mockDb._debugStore.week_slots[w] || { days: {} }).days || {})), wk);
+  // Phase C3 : valeur EFFECTIVE (coches de week_slot_checks superposées, comme l'application).
+  const week = (wk) => ev((w) => { const st = window.__mockDb._debugStore; const raw = st.week_slots[w] || { days: {} }; return JSON.parse(JSON.stringify(MX.DB.wsApplyChecks(raw, (st.week_slot_checks || {})[w] || {}, w).days || {})); }, wk);
   const roseOf = (days, day) => (days[day] || []).filter(i => i.templateId === 'custom:rose');
   r = await apply(W.ordinary[0]);
   let w = await week(W.ordinary[0]);

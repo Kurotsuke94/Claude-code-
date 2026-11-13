@@ -361,7 +361,7 @@
             '" onclick="MX.Pages.Checklist._clWsOpen(\'' + esc(dayId) + '\',\'' + esc(sl) + '\',\'' + esc(t.id) + '\',true)">';
           h +=   '<div class="cl-ws-tr-stripe"></div>';
           h +=   '<div class="cl-ws-tr-cb' + (isChk ? ' on' : '') + '"><i class="fas fa-check"></i></div>';
-          h +=   '<span class="cl-ws-tr-text">' + esc(t.text) + '</span>';
+          h +=   '<span class="cl-ws-tr-text">' + esc(t.text) + (t.sync && MX.DB.wsSyncBadge ? MX.DB.wsSyncBadge(t.sync) : '') + '</span>';
           if (hasNote) h += '<i class="fas fa-note-sticky cl-ws-tr-note" title="Note"></i>';
           h +=   '<div class="cl-ws-tr-arr"><i class="fas fa-chevron-right"></i></div>';
           h += '</div>';
@@ -710,11 +710,14 @@
       const cu2        = state.currentUser;
       const actorName2 = cu2 ? cu2.name : (state.adminUser ? state.adminUser.email : "inconnu");
       try {
-        await MX.DB.setWeekSlotTaskDone(wk.weekKey, dayId, slot, taskId, newDone, actorName2);
+        // Phase C3 : coche écrite dans week_slot_checks ; hors ligne, la
+        // promesse n'aboutit qu'à la synchronisation (état « En attente de
+        // synchronisation » affiché sur la tâche entre-temps).
+        await MX.DB.setWeekSlotTaskDone(wk.weekKey || MX.weekKeyOf(new Date()), dayId, slot, taskId, newDone, actorName2);
         MX.DB.addLog({ workerName: actorName2, action: newDone ? "check" : "uncheck", taskText: wsTask.text, dayId, slot }).catch(() => {});
       } catch (e) {
         wsTask.done = !newDone; // rollback
-        MX.toast("Erreur lors de la validation", true);
+        MX.toast((e && e.mxMessage) ? ((e.code === 'ws-conflict' ? 'Conflit à résoudre : ' : 'Coche refusée : ') + e.mxMessage) : "Erreur lors de la validation", true);
       }
       return;
     }

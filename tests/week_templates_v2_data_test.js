@@ -157,7 +157,8 @@ async function bootPage(page) {
     return out;
   });
   const apply = (wk, id) => ev(async (a) => { const r = await MX.DB.applyWeekTemplateToWeek(a.wk, 'x', a.id, {}, 'Kevin'); return { written: r.written, counts: r.counts, items: r.items.map(i => ({ day: i.dayId, col: i.columnName, action: i.action, reason: i.reason, add: i.missionsToAdd || [], removed: i.removedFromModel || [], notAdded: i.notAdded || [], wasCompleted: !!i.wasCompleted, renamed: i.renamedInModel || [] })) }; }, { wk, id: id || T.id });
-  const week = (wk) => ev((w) => JSON.parse(JSON.stringify((window.__mockDb._debugStore.week_slots[w] || { days: {} }).days || {})), wk);
+  // Phase C3 : valeur EFFECTIVE (coches de week_slot_checks superposées, comme l'application).
+  const week = (wk) => ev((w) => { const st = window.__mockDb._debugStore; const raw = st.week_slots[w] || { days: {} }; return JSON.parse(JSON.stringify(MX.DB.wsApplyChecks(raw, (st.week_slot_checks || {})[w] || {}, w).days || {})); }, wk);
   const shape = (days) => ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'].map(x => (days[x] || []).map(i => i.name + ':' + (i.tasks || []).length).join('+') || '-').join(' | ');
   const EXPECT = 'Matin:1+Soir:0 | Matin:1+Soir:1 | Matin:1+Soir:0 | Matin:0+Soir:0 | Matin:0+Soir:1 | Soir week/JFL:1 | Soir week/JFL:1';
 

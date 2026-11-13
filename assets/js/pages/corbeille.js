@@ -154,7 +154,11 @@
           bulkActions += '<button class="corb-btn corb-btn--archive" onclick="MX._corbBulkArchive()">' +
                          '<i class="fas fa-box-archive"></i> Archiver</button>';
         }
-        if (isAdmin) {
+        // Phase C3 : purge groupée — administrateur, ou responsable dès que la
+        // sélection contient au moins une intervention (seules celles-ci
+        // seront supprimées ; le bilan indique les éléments non autorisés).
+        var canBulkPurge = isAdmin || _selectedItems(items).some(function (it) { return MX.Trash.canPurge(it._col); });
+        if (canBulkPurge) {
           bulkActions += '<button class="corb-btn corb-btn--purge corb-btn--purge-wide" onclick="MX._corbBulkPurge()">' +
                          '<i class="fas fa-trash-can"></i> Supprimer</button>';
         }
@@ -327,24 +331,51 @@
     });
   };
 
+  // Bilan détaillé d'une purge groupée (phase C3) : supprimés, non autorisés
+  // (jamais envoyés), refusés par le serveur — par type d'élément.
+  function _purgeReport(res) {
+    var lbl = {};
+    COLS.forEach(function (c) { lbl[c.col] = c.label; });
+    var byCol = function (list) {
+      var m = {};
+      list.forEach(function (it) { m[it.col] = (m[it.col] || 0) + 1; });
+      return Object.keys(m).map(function (c) { return (lbl[c] || c) + ' : ' + m[c]; }).join(', ');
+    };
+    var notAllowed = (res.errors || []).filter(function (e) { return e.code === 'not-allowed'; });
+    var denied = (res.errors || []).filter(function (e) { return e.code !== 'not-allowed'; });
+    var row = function (icon, color, text, detail) {
+      return '<div style="display:flex;gap:8px;align-items:flex-start;margin:6px 0"><i class="fas ' + icon + '" style="color:' + color + ';margin-top:3px"></i><div><div style="font-weight:600">' + MX.esc(text) + '</div>' + (detail ? '<div style="font-size:12px;color:var(--text3)">' + MX.esc(detail) + '</div>' : '') + '</div></div>';
+    };
+    var body = '<div class="corb-purge-report" style="font-size:13px">'
+      + row('fa-circle-check', '#16a34a', _cnt(res.succeeded.length, 'élément supprimé définitivement', 'éléments supprimés définitivement'), res.succeeded.length ? byCol(res.succeeded) : '')
+      + (notAllowed.length ? row('fa-lock', '#a16207', _cnt(notAllowed.length, 'élément non autorisé (conservé)', 'éléments non autorisés (conservés)'), byCol(notAllowed) + ' — suppression réservée à l\'administrateur') : '')
+      + (denied.length ? row('fa-ban', '#dc2626', _cnt(denied.length, 'élément refusé par le serveur (conservé)', 'éléments refusés par le serveur (conservés)'), byCol(denied)) : '')
+      + '</div>';
+    MX.showModal({ title: 'Bilan de la suppression', sub: '', body: body, actions: [{ label: 'Fermer', cls: 'cancel' }] });
+  }
+
   window.MX._corbBulkPurge = function () {
-    if (!MX.Auth.isAdmin()) return; // filet de sécurité — le bouton n'est déjà rendu que pour l'admin
     var refs = _bulkRefs();
     if (!refs.length) return;
+    // Filet de sécurité : le bouton n'est rendu que si au moins un élément
+    // sélectionné peut être purgé par l'utilisateur courant.
+    if (!refs.some(function (r) { return MX.Trash.canPurge(r.col); })) return;
+    var nOk = refs.filter(function (r) { return MX.Trash.canPurge(r.col); }).length;
     MX.showModal({
-      title: 'Supprimer définitivement ' + _cnt(refs.length, 'élément', 'éléments') + ' ?',
-      sub: 'Cette action est irréversible.',
+      title: 'Supprimer définitivement ' + _cnt(nOk, 'élément', 'éléments') + ' ?',
+      sub: 'Cette action est irréversible.' + (nOk < refs.length ? ' ' + _cnt(refs.length - nOk, 'élément sélectionné ne sera pas supprimé (non autorisé).', 'éléments sélectionnés ne seront pas supprimés (non autorisés).') : ''),
       actions: [
         { label: 'Supprimer définitivement', cls: 'danger', fn: async function () {
           try {
             var res = await MX.Trash.purgeMany(refs);
             _selected = {};
+            _render();
             if (res.failed.length) {
-              MX.toast(res.succeeded.length + ' supprimé(s), ' + res.failed.length + ' échec(s)', true);
+              MX.toast(res.succeeded.length + ' supprimé(s), ' + res.failed.length + ' échec(s) — voir le bilan', true);
+              setTimeout(function () { _purgeReport(res); }, 50);
             } else {
               MX.toast(_cnt(res.succeeded.length, 'élément supprimé définitivement', 'éléments supprimés définitivement') + '.');
             }
-            _render();
           } catch (e) { MX.toast('Erreur suppression : ' + (e.message || ''), true); }
         } },
         { label: 'Annuler', cls: 'cancel' },

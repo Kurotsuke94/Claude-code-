@@ -163,8 +163,14 @@ const kpis = (page) => ev(page, () => Array.from(document.querySelectorAll('.mm-
     // Le technicien coche toujours comme avant (MX.MM.toggle → week_slots).
     await ev(page, (a) => MX.MM.toggle(a.day, a.inst, a.task), { day: S.D.today, inst: S.jMatin.instId, task: S.jMatin.taskIds[0] });
     await page.waitForTimeout(400);
-    const done = await ev(page, (a) => window.__mockDb._debugStore.week_slots[a.wk].days[a.day].find(i => i.id === a.inst).tasks[0].done, { wk: S.D.wk, day: S.D.today, inst: S.jMatin.instId });
-    ok('1.7 Technicien : la coche fonctionne comme avant (week_slots mis à jour)', done === true);
+    // Phase C3 : la coche est enregistrée dans week_slot_checks (week_slots est
+    // réservé aux responsables) ; l'application affiche la valeur effective.
+    const done = await ev(page, (a) => {
+      const c = (window.__mockDb._debugStore.week_slot_checks || {})[a.wk] || {};
+      const eff = MX.state.weekSlots.days[a.day].find(i => i.id === a.inst).tasks[0].done;
+      return !!(c[a.task] && c[a.task].done === true) && eff === true;
+    }, { wk: S.D.wk, day: S.D.today, inst: S.jMatin.instId, task: S.jMatin.taskIds[0] });
+    ok('1.7 Technicien : la coche fonctionne (week_slot_checks, valeur effective affichée)', done === true);
     ok('1.8 Aucune erreur JS (technicien)', errs.length === 0);
     if (errs.length) console.error(errs);
     await ctx.close();

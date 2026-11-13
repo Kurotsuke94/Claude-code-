@@ -130,7 +130,7 @@
     return _unsub.assignments;
   }
   function listenChecks(cb) {
-    _unsub.checks = R.checks().onSnapshot(snap => { cb(snap.exists ? snap.data() : {}); });
+    _unsub.checks = R.checks().onSnapshot(snap => { cb(snap.exists ? _stripMeta(snap.data(), ['_ck', '_ckBy']) : {}); });
     return _unsub.checks;
   }
   function listenTasks(dayId, slot, cb) {
@@ -187,7 +187,22 @@
   }
 
   // ── WRITES ──
-  async function setCheck(taskKey, done) { await R.checks().update({ [taskKey]: done }); }
+  // Phase C3 : _ck / _ckBy désignent la coche écrite et son auteur — les
+  // règles vérifient que la clé appartient à l'auteur (technicien).
+  function _sessUid() {
+    const cu = window.MX && MX.state && MX.state.currentUser;
+    if (cu && cu.id) return cu.id;
+    return (typeof auth !== 'undefined' && auth.currentUser) ? auth.currentUser.uid : '';
+  }
+  function _isManager() {
+    return !!(window.MX && MX.Auth && (MX.Auth.isAdmin() || (MX.Auth.canSeeAll && MX.Auth.canSeeAll())));
+  }
+  function _stripMeta(data, keys) {
+    const o = Object.assign({}, data || {});
+    keys.forEach(k => { delete o[k]; });
+    return o;
+  }
+  async function setCheck(taskKey, done) { await R.checks().update({ [taskKey]: done, _ck: taskKey, _ckBy: _sessUid() }); }
   async function setAssignment(dayId, slot, name) {
     await R.assignments().update({ [`${dayId}_${slot}`]: name });
   }
@@ -313,15 +328,24 @@
     await R.missions().doc(id).delete();
   }
 
+  // Phase C3 : chaque note a un propriétaire (_owners.{clé} = identifiant de
+  // session de son auteur technicien) ; _nk désigne la note écrite. Un
+  // responsable gère les notes sans en changer le propriétaire.
   async function setNote(key, text) {
     const ref = db.collection("config").doc("notes");
+    const tech = !_isManager();
+    const uid = _sessUid();
     if (text) {
-      await ref.set({ [key]: text }, { merge: true });
+      const data = { [key]: text, _nk: key };
+      if (tech) data._owners = { [key]: uid };
+      await ref.set(data, { merge: true });
     } else {
       const snap = await ref.get();
       if (snap.exists) {
         const u = {};
         u[key] = firebase.firestore.FieldValue.delete();
+        u._nk = key;
+        if (tech) u['_owners.' + key] = uid;
         await ref.update(u);
       }
     }
@@ -332,7 +356,7 @@
 
   function listenNotes(cb) {
     _unsub.notes = db.collection("config").doc("notes").onSnapshot(snap => {
-      cb(snap.exists ? snap.data() : {});
+      cb(snap.exists ? _stripMeta(snap.data(), ['_nk', '_owners']) : {});
     });
     return _unsub.notes;
   }
@@ -1046,14 +1070,238 @@
   // app.js pour la semaine en cours, et la navigation propre à l'écran
   // Gestion semaine tech, potentiellement sur une AUTRE semaine) doivent
   // pouvoir coexister sans se couper l'un l'autre.
+  //
+  // Sécurisation phase C (C3) : les coches vivent dans week_slot_checks/
+  // {weekKey} (voir firestore.rules) et sont SUPERPOSÉES ici à la lecture —
+  // tous les écrans (checklist, Mes missions, Accueil, Gestion semaine tech,
+  // RVI…) reçoivent donc la valeur effective sans modification. Chaque tâche
+  // du technicien courant dont la synchronisation n'est pas confirmée porte
+  // en plus t.sync = { state: 'pending'|'refused'|'conflict', reason }.
   function listenWeekSlots(weekKey, cb) {
-    return R_WEEK_SLOTS().doc(weekKey).onSnapshot(snap => {
-      cb(snap.exists ? snap.data() : null);
+    let wk, ck, timer = null;
+    const emit = () => {
+      if (wk === undefined) return;
+      if (ck === undefined) {
+        // Coches pas encore reçues : court délai pour éviter d'afficher un
+        // état « non coché » transitoire, puis affichage sans superposition.
+        if (!timer) timer = setTimeout(() => { timer = null; if (ck === undefined) { ck = null; emit(); } }, 1500);
+        return;
+      }
+      cb(wk ? _wsApplyChecks(wk, ck || {}, weekKey, true) : null);
+    };
+    const u1 = R_WEEK_SLOTS().doc(weekKey).onSnapshot(snap => {
+      wk = snap.exists ? snap.data() : null;
+      _wsRaw[weekKey] = wk;
+      emit();
     }, _fsError('week_slots'));
+    const u2 = R_WSC().doc(weekKey).onSnapshot(snap => {
+      ck = snap.exists ? (snap.data() || {}) : {};
+      _wsChecksCache[weekKey] = ck;
+      const md = snap.metadata;
+      if (!md || (!md.fromCache && !md.hasPendingWrites)) _wsReconcile(weekKey, ck);
+      emit();
+    }, err => { if (ck === undefined) ck = null; emit(); _fsError('week_slot_checks')(err); });
+    const l = { weekKey, emit };
+    _wsListeners.push(l);
+    return () => {
+      u1(); u2(); if (timer) clearTimeout(timer);
+      const i = _wsListeners.indexOf(l); if (i >= 0) _wsListeners.splice(i, 1);
+    };
   }
   async function getWeekSlots(weekKey) {
-    const snap = await R_WEEK_SLOTS().doc(weekKey).get();
-    return snap.exists ? snap.data() : null;
+    const [snap, cs] = await Promise.all([
+      R_WEEK_SLOTS().doc(weekKey).get(),
+      R_WSC().doc(weekKey).get().catch(() => null),
+    ]);
+    if (!snap.exists) return null;
+    return _wsApplyChecks(snap.data(), cs && cs.exists ? cs.data() : {}, weekKey, false);
+  }
+
+  // ── COCHES DES CRÉNEAUX — week_slot_checks/{weekKey} (phase C3) ─────────
+  const R_WSC = () => db.collection('week_slot_checks');
+  const _wsRaw = {};           // dernier week_slots/{wk} brut reçu
+  const _wsChecksCache = {};   // dernier week_slot_checks/{wk} reçu
+  const _wsListeners = [];
+  const _wsInflight = {};      // clé wk|tâche → écriture en cours sur ce client
+  const _wsLocalRev = {};
+  const WS_PENDING_KEY = 'mx_wsc_pending_v1';
+  function _wsLoadPending() {
+    try { const v = JSON.parse(localStorage.getItem(WS_PENDING_KEY) || '{}'); return (v && typeof v === 'object') ? v : {}; }
+    catch (e) { return {}; }
+  }
+  let _wsPending = _wsLoadPending();
+  function _wsSavePending() {
+    // Purge des entrées anciennes (> 14 jours) : jamais de croissance infinie.
+    const lim = Date.now() - 14 * 86400000;
+    Object.keys(_wsPending).forEach(k => { if (!_wsPending[k] || (_wsPending[k].ts || 0) < lim) delete _wsPending[k]; });
+    try { localStorage.setItem(WS_PENDING_KEY, JSON.stringify(_wsPending)); } catch (e) {}
+  }
+  function _wsMe() {
+    const cu = window.MX && MX.state && MX.state.currentUser;
+    if (cu && cu.id) return { id: cu.id, name: cu.name || '' };
+    const ad = window.MX && MX.state && MX.state.adminUser;
+    const uid = (typeof auth !== 'undefined' && auth.currentUser) ? auth.currentUser.uid : '';
+    return { id: uid, name: ad ? (ad.email || 'Administrateur') : '' };
+  }
+  function _wsEmit(weekKey) { _wsListeners.forEach(l => { if (l.weekKey === weekKey) { try { l.emit(); } catch (e) {} } }); }
+  function _wsSyncStateOf(weekKey, taskId) {
+    const p = _wsPending[weekKey + '|' + taskId];
+    if (!p) return null;
+    const me = _wsMe();
+    if (!me.id || p.userId !== me.id) return null;
+    return { state: p.state, reason: p.reason || '', done: p.done };
+  }
+  // Valeur effective = entrée week_slot_checks si présente, sinon done
+  // historique de week_slots. Sans entrée : objet d'origine conservé.
+  function _wsApplyChecks(weekData, checks, weekKey, withSync) {
+    if (!weekData) return weekData;
+    const ck = checks || {};
+    const hasCk = Object.keys(ck).some(k => k !== '_k');
+    const hasSync = withSync && Object.keys(_wsPending).some(k => k.indexOf(weekKey + '|') === 0);
+    if (!hasCk && !hasSync) return weekData;
+    const days = weekData.days || {};
+    const outDays = {};
+    Object.keys(days).forEach(dayId => {
+      const list = days[dayId];
+      outDays[dayId] = !Array.isArray(list) ? list : list.map(inst => {
+        if (!inst || !Array.isArray(inst.tasks)) return inst;
+        return Object.assign({}, inst, { tasks: inst.tasks.map(t => {
+          if (!t || !t.id) return t;
+          let nt = t;
+          const e = ck[t.id];
+          if (e && typeof e === 'object' && typeof e.done === 'boolean' && e.done !== !!t.done) nt = Object.assign({}, nt, { done: e.done });
+          if (hasSync) { const s = _wsSyncStateOf(weekKey, t.id); if (s) nt = Object.assign({}, nt, { sync: s }); }
+          return nt;
+        }) });
+      });
+    });
+    return Object.assign({}, weekData, { days: outDays });
+  }
+  function _wsErr(code, message) { const e = new Error(message); e.code = code; e.mxMessage = message; return e; }
+  function _wsOwns(inst, me) {
+    if (!inst || !me.id) return false;
+    if (inst.userId) return inst.userId === me.id;
+    return !!(inst.userName && inst.userName === me.name);
+  }
+  function _wsCanManage() {
+    return !!(window.MX && MX.Auth && (MX.Auth.isAdmin() || (MX.Auth.canSeeAll && MX.Auth.canSeeAll())));
+  }
+  async function _wsWrite(weekKey, dayId, instanceId, taskId, done, me, fromServer) {
+    const opt = fromServer ? { source: 'server' } : undefined;
+    let wkData = fromServer ? undefined : _wsRaw[weekKey];
+    if (wkData === undefined) { const s = await R_WEEK_SLOTS().doc(weekKey).get(opt); wkData = s.exists ? s.data() : null; }
+    const list = (wkData && wkData.days && wkData.days[dayId]) || [];
+    const i = list.findIndex(x => x && x.id === instanceId);
+    if (i < 0) throw _wsErr('ws-not-found', 'Créneau introuvable (retiré ou modifié par un responsable).');
+    const j = (list[i].tasks || []).findIndex(t => t && t.id === taskId);
+    if (j < 0) throw _wsErr('ws-not-found', 'Tâche introuvable (déplacée ou retirée par un responsable).');
+    let ck = fromServer ? undefined : _wsChecksCache[weekKey];
+    if (ck === undefined) { const s = await R_WSC().doc(weekKey).get(opt); ck = s.exists ? (s.data() || {}) : {}; }
+    const key = weekKey + '|' + taskId;
+    const srvRev = (ck[taskId] && typeof ck[taskId].rev === 'number') ? ck[taskId].rev : 0;
+    const prevRev = fromServer ? srvRev : Math.max(srvRev, _wsLocalRev[key] || 0);
+    const rev = prevRev + 1;
+    _wsLocalRev[key] = rev;
+    if (_wsPending[key]) { _wsPending[key].rev = rev; _wsSavePending(); }
+    const entry = { done: !!done, by: me.id, byName: (me.name || '').slice(0, 120), at: FV.serverTimestamp(), dayId, instanceId, i, j, rev };
+    try {
+      await R_WSC().doc(weekKey).set({ _k: taskId, [taskId]: entry }, { merge: true });
+    } catch (e) {
+      if (_wsLocalRev[key] === rev) _wsLocalRev[key] = prevRev;
+      throw e;
+    }
+  }
+  // Refus du serveur : diagnostic sur l'état SERVEUR (jamais le cache) —
+  // créneau réaffecté/retiré → Refusé ; modifiée entre-temps par quelqu'un
+  // d'autre → Conflit à résoudre (rien n'est écrasé) ; simple position
+  // décalée (réorganisation) → nouvel essai unique avec les positions à jour.
+  async function _wsOnRejected(weekKey, dayId, instanceId, taskId, done, me, baseRev, err) {
+    let wkData = null, ck = {};
+    try {
+      const [a, b] = await Promise.all([R_WEEK_SLOTS().doc(weekKey).get({ source: 'server' }), R_WSC().doc(weekKey).get({ source: 'server' })]);
+      wkData = a.exists ? a.data() : null; ck = b.exists ? (b.data() || {}) : {};
+    } catch (e) {
+      return { state: 'refused', reason: 'Enregistrement refusé par le serveur.' };
+    }
+    const list = (wkData && wkData.days && wkData.days[dayId]) || [];
+    const inst = list.find(x => x && x.id === instanceId);
+    const task = inst && (inst.tasks || []).find(t => t && t.id === taskId);
+    if (!inst || !task) return { state: 'refused', reason: 'Créneau ou tâche retiré(e) par un responsable.' };
+    if (!_wsCanManage() && !_wsOwns(inst, me)) return { state: 'refused', reason: 'Ce créneau est désormais affecté à ' + (inst.userName || 'un autre technicien') + '.' };
+    const e = ck[taskId];
+    const srvRev = (e && typeof e.rev === 'number') ? e.rev : 0;
+    if (e && e.by !== me.id && srvRev >= baseRev) {
+      if (e.done === !!done) return { state: 'synced' };
+      return { state: 'conflict', reason: 'Modifiée entre-temps par ' + (e.byName || 'un responsable') + ' (' + (e.done ? 'cochée' : 'décochée') + ').' };
+    }
+    try {
+      await _wsWrite(weekKey, dayId, instanceId, taskId, done, me, true);
+      return { state: 'synced' };
+    } catch (e2) {
+      return { state: 'refused', reason: (e2 && e2.mxMessage) || 'Refusé par le serveur (session expirée ou droits insuffisants).' };
+    }
+  }
+  async function _wsCommit(weekKey, dayId, instanceId, taskId, done) {
+    const me = _wsMe();
+    const key = weekKey + '|' + taskId;
+    _wsPending[key] = { weekKey, dayId, instanceId, taskId, done: !!done, userId: me.id, state: 'pending', ts: Date.now(), rev: 0 };
+    _wsSavePending();
+    _wsInflight[key] = (_wsInflight[key] || 0) + 1;
+    _wsEmit(weekKey);
+    let res;
+    try {
+      await _wsWrite(weekKey, dayId, instanceId, taskId, done, me, false);
+      res = { state: 'synced' };
+    } catch (err) {
+      if (err && err.code === 'ws-not-found') res = { state: 'refused', reason: err.mxMessage };
+      else {
+        const p = _wsPending[key];
+        res = await _wsOnRejected(weekKey, dayId, instanceId, taskId, done, me, p && p.rev ? p.rev : 1, err);
+      }
+    } finally {
+      _wsInflight[key] = Math.max(0, (_wsInflight[key] || 1) - 1);
+    }
+    const cur = _wsPending[key];
+    // Une coche plus récente sur la même tâche remplace celle-ci : seul le
+    // dernier geste détermine l'état affiché.
+    if (cur && cur.done === !!done && cur.userId === me.id) {
+      if (res.state === 'synced') delete _wsPending[key];
+      else Object.assign(cur, { state: res.state, reason: res.reason || '' });
+      _wsSavePending();
+    }
+    _wsEmit(weekKey);
+    if (res.state !== 'synced') throw _wsErr(res.state === 'conflict' ? 'ws-conflict' : 'ws-refused', res.reason || 'Enregistrement refusé.');
+    return res;
+  }
+  // Après un rechargement : une coche restée « en attente » (file locale
+  // perdue avec la page) est confirmée si le serveur l'a reçue, rejouée si
+  // personne n'a modifié la tâche depuis, sinon signalée en conflit.
+  function _wsReconcile(weekKey, ck) {
+    const me = _wsMe();
+    let changed = false;
+    Object.keys(_wsPending).forEach(key => {
+      const p = _wsPending[key];
+      if (!p || p.weekKey !== weekKey || p.state !== 'pending' || p.userId !== me.id || _wsInflight[key]) return;
+      const e = ck[p.taskId];
+      const srvRev = (e && typeof e.rev === 'number') ? e.rev : 0;
+      if (e && e.by === me.id && e.done === p.done && (!p.rev || srvRev >= p.rev)) { delete _wsPending[key]; changed = true; return; }
+      if (e && e.by !== me.id && p.rev && srvRev >= p.rev) {
+        Object.assign(p, { state: 'conflict', reason: 'Modifiée entre-temps par ' + (e.byName || 'un responsable') + '.' }); changed = true; return;
+      }
+      _wsCommit(weekKey, p.dayId, p.instanceId, p.taskId, p.done).catch(() => {});
+    });
+    if (changed) { _wsSavePending(); setTimeout(() => _wsEmit(weekKey), 0); }
+  }
+  function wsSyncBadge(sync) {
+    if (!sync || !sync.state) return '';
+    const esc = (window.MX && MX.esc) ? MX.esc : (s => String(s));
+    const M = {
+      pending:  ['fa-clock', 'En attente de synchronisation', '#a16207', 'rgba(234,179,8,.14)'],
+      refused:  ['fa-ban', 'Refusé', '#dc2626', 'rgba(239,68,68,.12)'],
+      conflict: ['fa-triangle-exclamation', 'Conflit à résoudre', '#c2410c', 'rgba(249,115,22,.14)'],
+    }[sync.state];
+    if (!M) return '';
+    return '<span class="mx-sync mx-sync--' + sync.state + '" title="' + esc(M[1] + (sync.reason ? ' — ' + sync.reason : '')) + '" style="display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:8px;margin-left:6px;white-space:nowrap;color:' + M[2] + ';background:' + M[3] + '"><i class="fas ' + M[0] + '"></i> ' + M[1] + '</span>';
   }
   async function ensureWeekSlots(weekKey, weekLabel, actor) {
     const snap = await R_WEEK_SLOTS().doc(weekKey).get();
@@ -1099,18 +1347,16 @@
       days: { [dayId]: list }, updatedAt: FV.serverTimestamp(), updatedBy: actor || ''
     }, { merge: true });
   }
+  // Sécurisation phase C (C3) : la coche n'est plus écrite dans week_slots
+  // (réservé aux responsables) mais dans week_slot_checks/{weekKey} — une
+  // entrée vérifiable par les règles (tâche réelle, titulaire, révision).
+  // Hors ligne : l'écriture est mise en file par le SDK et l'état « En attente
+  // de synchronisation » est affiché jusqu'à la confirmation du serveur ;
+  // refus / conflit : rejet de la promesse (code ws-refused / ws-conflict,
+  // message dans e.mxMessage) et état affiché sur la tâche. `actor` est
+  // conservé pour la compatibilité des appelants (l'auteur vient de la session).
   async function setWeekSlotTaskDone(weekKey, dayId, instanceId, taskId, done, actor) {
-    const snap = await R_WEEK_SLOTS().doc(weekKey).get();
-    const days = (snap.exists && snap.data().days) || {};
-    const list = (days[dayId] || []).map(inst => {
-      if (inst.id !== instanceId) return inst;
-      return Object.assign({}, inst, {
-        tasks: (inst.tasks || []).map(t => t.id === taskId ? Object.assign({}, t, { done: !!done }) : t)
-      });
-    });
-    await R_WEEK_SLOTS().doc(weekKey).set({
-      days: { [dayId]: list }, updatedAt: FV.serverTimestamp(), updatedBy: actor || ''
-    }, { merge: true });
+    return _wsCommit(weekKey, dayId, instanceId, taskId, !!done);
   }
   async function deleteWeekSlotInstance(weekKey, dayId, instanceId, actor) {
     const snap = await R_WEEK_SLOTS().doc(weekKey).get();
@@ -2440,7 +2686,14 @@
       catch (e) { throw _wtErr('invalid-week-template', 'Modèle invalide, application refusée : ' + e.message); }
       tplName = tpl.name;
       const wkSnap = await tx.get(wkRef);
-      const wkDoc = wkSnap.exists ? _wtClone(wkSnap.data()) : null;
+      // Phase C3 : coches superposées (week_slot_checks) — un créneau coché
+      // par un technicien reste reconnu comme « commencé » (jamais remplacé).
+      const wscSnap = await tx.get(R_WSC().doc(weekKey));
+      // wkDoc (valeur effective) sert au CLASSEMENT ; l'écriture repart du
+      // document BRUT (wkRaw) : les coches restent dans week_slot_checks et
+      // les créneaux non concernés sont réécrits octet pour octet.
+      const wkDoc = wkSnap.exists ? _wtClone(_wsApplyChecks(wkSnap.data(), wscSnap.exists ? (wscSnap.data() || {}) : {}, weekKey, false)) : null;
+      const wkRaw = wkSnap.exists ? _wtClone(wkSnap.data()) : null;
 
       let activity = null;
       if (o.replaceNotStarted && preTransfers) {
@@ -2473,7 +2726,7 @@
       const daysOut = {};
       const v2 = isWeekTemplateV2(tpl);
       todo.forEach(it => {
-        if (!daysOut[it.dayId]) daysOut[it.dayId] = ((wkDoc && wkDoc.days && wkDoc.days[it.dayId]) || []).slice();
+        if (!daysOut[it.dayId]) daysOut[it.dayId] = ((wkRaw && wkRaw.days && wkRaw.days[it.dayId]) || []).slice();
         const list = daysOut[it.dayId];
         const col = colByKey[it.columnKey];
         // V2 — poste déjà présent : ajout EN FIN de liste des seules missions
@@ -3704,9 +3957,14 @@
   }
   async function getRviMonthSources(month, weekKeys, opts) {
     const o = opts || {};
+    // Phase C3 — couche de CHARGEMENT : les coches de week_slot_checks sont
+    // superposées (valeur effective) avant transmission au moteur ; une
+    // semaine sans entrée est transmise strictement telle quelle.
     const weeks = await Promise.all((weekKeys || []).map(async wk => {
-      const s = await R_WEEK_SLOTS().doc(wk).get();
-      return { weekKey: wk, days: s.exists ? ((s.data() || {}).days || {}) : {}, exists: s.exists };
+      const [s, c] = await Promise.all([R_WEEK_SLOTS().doc(wk).get(), R_WSC().doc(wk).get()]);
+      const raw = s.exists ? (s.data() || {}) : {};
+      const eff = (s.exists && c.exists) ? _wsApplyChecks(raw, c.data() || {}, wk, false) : raw;
+      return { weekKey: wk, days: s.exists ? (eff.days || {}) : {}, exists: s.exists };
     }));
     const missionDecisions = [];
     await Promise.all((weekKeys || []).map(async wk => {
@@ -3824,6 +4082,7 @@
     listenShiftTemplates, addShiftTemplate, updateShiftTemplate, deleteShiftTemplate, duplicateShiftTemplate, initShiftTemplateDefaults,
     listenWeekSlots, getWeekSlots, ensureWeekSlots, loadTemplateIntoWeekDay,
     setWeekSlotAssignee, setWeekSlotTaskDone, deleteWeekSlotInstance, copyWeekSlots,
+    wsSyncBadge, wsApplyChecks: (w, c, wk) => _wsApplyChecks(w, c, wk, false),
     moveWeekSlotTask, restoreWeekSlotTask, resetWeekSlotDayMoves,
     listenWeekTemplates, addWeekTemplate, updateWeekTemplate, setWeekTemplateActive, archiveWeekTemplate, duplicateWeekTemplate,
     buildWeekTemplateColumns, emptyWeekTemplateDays, normalizeWeekTemplate, diffWeekTemplateColumns, refreshWeekTemplateColumn, addWeekTemplateColumn,

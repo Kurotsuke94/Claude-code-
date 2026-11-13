@@ -119,30 +119,63 @@
       });
     },
 
+    // Phase C3 : purge groupée — administrateur (toutes collections),
+    // responsable (interventions uniquement, comme la purge unitaire). Les
+    // éléments non autorisés ne sont JAMAIS envoyés : ils figurent dans
+    // `refused` (motif 'not-allowed') ; un technicien ne purge jamais.
     purgeMany: async function (items) {
-      if (!MX.Auth.isAdmin()) {
-        MX.toast('Suppression définitive réservée à l\'administrateur', true);
-        return { succeeded: [], failed: items.slice() };
+      var list = (items || []).slice();
+      var allowed = list.filter(function (it) { return window.MX.Trash.canPurge(it.col); });
+      var refused = list.filter(function (it) { return !window.MX.Trash.canPurge(it.col); })
+        .map(function (it) { return { col: it.col, id: it.id, code: 'not-allowed' }; });
+      if (!allowed.length) {
+        if (list.length) MX.toast('Suppression définitive non autorisée pour ' + (list.length > 1 ? 'ces éléments' : 'cet élément'), true);
+        return { succeeded: [], failed: list, errors: refused };
       }
-      return _batchApply(items, function (batch, ref) { batch.delete(ref); });
+      var res = await _batchApply(allowed, function (batch, ref) { batch.delete(ref); });
+      return {
+        succeeded: res.succeeded,
+        failed: res.failed.concat(refused.map(function (r) { return { col: r.col, id: r.id }; })),
+        errors: res.errors.concat(refused),
+      };
     },
   };
 
+  // Lots de 10 écritures au plus : chaque opération d'un lot évalue les règles
+  // (rôle relu dans users / users_private) et Firestore limite le nombre de
+  // lectures de règles par requête groupée (20) — des lots courts restent
+  // sous cette limite même sans mise en cache. Lot refusé → chaque élément
+  // est réessayé SEUL : le bilan distingue exactement ce qui a été appliqué
+  // de ce qui a été refusé (jamais de suppression partielle non signalée ;
+  // chaque lot est atomique).
+  var CHUNK_SIZE = 10;
   async function _batchApply(items, applyToBatch) {
-    var CHUNK = 400;
     var succeeded = [];
     var failed = [];
-    for (var i = 0; i < items.length; i += CHUNK) {
-      var chunk = items.slice(i, i + CHUNK);
+    var errors = [];
+    for (var i = 0; i < items.length; i += CHUNK_SIZE) {
+      var chunk = items.slice(i, i + CHUNK_SIZE);
       var batch = db.batch();
       chunk.forEach(function (it) { applyToBatch(batch, db.collection(it.col).doc(it.id)); });
       try {
         await batch.commit();
         succeeded = succeeded.concat(chunk);
       } catch (e) {
-        failed = failed.concat(chunk);
+        for (var k = 0; k < chunk.length; k++) {
+          var it = chunk[k];
+          var one = db.batch();
+          applyToBatch(one, db.collection(it.col).doc(it.id));
+          try {
+            await one.commit();
+            succeeded.push(it);
+          } catch (e1) {
+            failed.push(it);
+            errors.push({ col: it.col, id: it.id, code: String((e1 && e1.code) || 'error') });
+          }
+        }
       }
     }
-    return { succeeded: succeeded, failed: failed };
+    return { succeeded: succeeded, failed: failed, errors: errors };
   }
+  window.MX.Trash._chunkSize = CHUNK_SIZE;
 })();

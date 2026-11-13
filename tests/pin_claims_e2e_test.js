@@ -279,7 +279,10 @@ const srv = http.createServer((req, res) => {
     MX.MM.toggle(d, 'i1', 'k1'); await new Promise(r => setTimeout(r, 1200));
     return { sees, noSup: !document.querySelector('.mm-sv-switch') };
   }, today);
-  const doneSrv = ((await adb.collection('week_slots').doc(wk).get()).data().days[today][0].tasks[0].done);
+  // Phase C3 : la coche du technicien est enregistrée dans week_slot_checks
+  // (week_slots est réservé aux responsables) ; valeur effective = l'entrée.
+  const wscDoc = await adb.collection('week_slot_checks').doc(wk).get();
+  const doneSrv = !!(wscDoc.exists && wscDoc.data().k1 && wscDoc.data().k1.done === true && wscDoc.data().k1.by === 'jordan');
   ok('7.6 Mes missions (technicien) : checklist visible, pas de supervision', mm.sees && mm.noSup);
   ok('7.7 Checklist technicien : la coche est enregistrée sur le serveur (règles réelles)', doneSrv === true);
   ok('7.8 Technicien : changer SON propre PIN (setOwnPin, PIN actuel exigé) autorisé', (await tryOp(page, `await MX.DB.changeOwnPin('2222', '2468'); await MX.DB.changeOwnPin('2468', '2222');`)) === 'ok');

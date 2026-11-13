@@ -140,7 +140,10 @@ async function check(label, fn) {
     await check('3.3 Modifier « ' + n + ' » sur SA propre intervention → refusé', () => assertFails(IV(jordan, n.indexOf('retirer') >= 0 ? 'ivShared' : 'iv1').update(upd)));
   }
   await check('3.4 Clôture avec completedAt fourni par le client (antidaté) → refusé', () => assertFails(IV(jordan, 'iv1').update(Object.assign({}, CLOSE, { completedAt: new Date('2026-11-01T08:00:00Z') }))));
-  await check('3.5 Clôture avec completedAt client « maintenant » → refusé (heure serveur uniquement)', () => assertFails(IV(jordan, 'iv1').update(Object.assign({}, CLOSE, { completedAt: new Date() }))));
+  // Horloge client décalée de 1,5 s : une heure client ne peut coïncider avec
+  // request.time qu'à la milliseconde près (coïncidence observée sur l'émulateur
+  // local, où client et serveur partagent la même horloge).
+  await check('3.5 Clôture avec completedAt client « maintenant » (horloge client) → refusé (heure serveur uniquement)', () => assertFails(IV(jordan, 'iv1').update(Object.assign({}, CLOSE, { completedAt: new Date(Date.now() - 1500) }))));
   await check('3.6 Clôture sans completedAt → refusé', () => assertFails(IV(jordan, 'iv1').update({ status: 'terminee', completedBy: 'Jordan' })));
   await check('3.7 Rouvrir une intervention terminée → refusé', () => assertFails(IV(jordan, 'ivDone').update(START)));
   await check('3.8 Rouvrir une intervention annulée → refusé', () => assertFails(IV(jordan, 'ivCancel').update(START)));
@@ -280,14 +283,15 @@ async function check(label, fn) {
   for (const [n, c] of OUT) {
     await check('9.1 ' + n + ' : cocher / bloquer une tâche → refusé', async () => { await assertFails(CK(c).update({ 'x': true })); await assertFails(NT(c).set({ k2: 'x' }, { merge: true })); });
   }
-  await check('9.2 Technicien : cocher une tâche (db.js:setCheck)', () => assertSucceeds(CK(jordan).update({ 'jordan_2026_W46_2026-11-12_matin_t1': true })));
+  // Phase C3 : protocole de propriété (_ck / _ckBy, _nk / _owners) — détail : firestore_rules_c3_test.js.
+  await check('9.2 Technicien : cocher SA tâche (db.js:setCheck, _ck / _ckBy)', () => assertSucceeds(CK(jordan).update({ 'jordan_2026_W46_2026-11-12_matin_t1': true, _ck: 'jordan_2026_W46_2026-11-12_matin_t1', _ckBy: 'jordan' })));
   await check('9.3 Technicien : remise à zéro (resetChecks : set {}) → refusé', () => assertFails(CK(jordan).set({})));
   await check('9.4 Technicien : modification globale (plusieurs coches) → refusé', () => assertFails(CK(jordan).update({ 'a': true, 'b': true })));
   await check('9.5 Technicien : supprimer une coche → refusé', () => assertFails(CK(jordan).update({ 'dorian_2026_W46_2026-11-12_matin_t2': deleteField() })));
   await check('9.6 Responsable : remise à zéro (admin.js:1407)', () => assertSucceeds(CK(kevin).set({})));
   await check('9.7 Technicien : note de blocage (db.js:setNote, ajout puis retrait)', async () => {
-    await assertSucceeds(NT(jordan).set({ k2: 'Bloquée : pièce' }, { merge: true }));
-    await assertSucceeds(NT(jordan).update({ k2: deleteField() }));
+    await assertSucceeds(NT(jordan).set({ k2: 'Bloquée : pièce', _nk: 'k2', _owners: { k2: 'jordan' } }, { merge: true }));
+    await assertSucceeds(NT(jordan).update({ k2: deleteField(), _nk: 'k2', '_owners.k2': 'jordan' }));
   });
   await check('9.8 Technicien : réécrire toutes les notes (2 notes) → refusé', async () => { await seed('config/notes', { k1: 'a', k4: 'b' }); await assertFails(NT(jordan).set({})); });
   await check('9.9 Responsable / administrateur : notes', async () => { await assertSucceeds(NT(kevin).set({})); await assertSucceeds(NT(admin).set({ k3: 'x' })); });

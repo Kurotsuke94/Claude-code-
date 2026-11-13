@@ -144,8 +144,11 @@ function tpl(over) {
   await check('8.1 Responsable PIN : écrire config/hotel_config (réservé admin) REFUSÉ', () => assertFails(kevin.firestore().collection('config').doc('hotel_config').set({ x: 1 })));
   await check('8.2 Administrateur : écrire config/hotel_config autorisé', () => assertSucceeds(admin.firestore().collection('config').doc('hotel_config').set({ x: 1 })));
   await check('8.3 Technicien PIN : supprimer une mission (réservé admin) REFUSÉ', () => assertFails(jordan.firestore().collection('missions').doc('m1').delete()));
-  await check('8.4 week_slots : écriture technicien PIN toujours autorisée (coche, inchangé)', () => assertSucceeds(jordan.firestore().collection('week_slots').doc('2026_W50').set({ days: {} }, { merge: true })));
-  await check('8.5 config/checks : écriture session PIN toujours autorisée (inchangé)', () => assertSucceeds(jordan.firestore().collection('config').doc('checks').set({ a: 1 }, { merge: true })));
+  // Phase C3 : week_slots réservé aux responsables (coches dans week_slot_checks)
+  // et config/checks soumis à la propriété des coches — détail : firestore_rules_c3_test.js.
+  await check('8.4 week_slots : écriture technicien PIN désormais REFUSÉE (phase C3)', () => assertFails(jordan.firestore().collection('week_slots').doc('2026_W50').set({ days: {} }, { merge: true })));
+  await check('8.4b week_slots : écriture responsable autorisée', () => assertSucceeds(kevin.firestore().collection('week_slots').doc('2026_W50').set({ days: {} }, { merge: true })));
+  await check('8.5 config/checks : écriture technicien hors protocole de propriété REFUSÉE (phase C3)', () => assertFails(jordan.firestore().collection('config').doc('checks').set({ a: 1 }, { merge: true })));
   await check('8.6 Collection inconnue : toujours REFUSÉE', () => assertFails(kevin.firestore().collection('collection_inconnue').doc('x').set({ x: 1 })));
 
   console.log('\n--- 9. LOT A — Durée et révocation des sessions PIN ---');

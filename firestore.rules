@@ -186,32 +186,64 @@ service cloud.firestore {
     // Ce chemin plus précis prend le pas sur /config/{docId} pour ces deux
     // documents uniquement — le reste de /config/* reste Admin-only.
     //
-    // Sécurisation phase C (C2) — session anonyme / sans PIN : refusée.
-    // config/checks (coches de l'ancienne checklist, clés {propriétaire}_…) :
-    //   • technicien (session PIN valide) : UNE coche par écriture
-    //     (db.js:setCheck — checklist.js:736 / :990), jamais de suppression de
-    //     clé → impossible de vider ou de réécrire globalement les contrôles ;
-    //   • remise à zéro (db.js:resetChecks — admin.js, promoteWeeklyToActive,
-    //     newWeek) : responsables et administrateurs ;
-    //   • création du document ABSENT (premier lancement) : session valide.
-    // Limite connue : le propriétaire d'une clé n'est pas vérifiable par les
-    // règles (clé libre, ensemble non indexable) — sans effet sur le RVI, qui
-    // ne lit pas config/checks (il lit week_slots, phase C3).
-    // config/notes (db.js:setNote — blocage d'une tâche, checklist.js:617 /
-    // :1033) : UNE note par écriture pour un technicien ; responsables libres.
+    // Sécurisation phase C (C2, finalisée en C3) — session anonyme / sans
+    // PIN : refusée. PROPRIÉTÉ vérifiée par le SERVEUR :
+    // config/checks (coches de l'ancienne checklist, clé
+    //   {propriétaire}_{semaine}_{date}_{créneau}_{tâche}, helpers.js:checkKey ;
+    //   propriétaire = identifiant de la fiche, ou « name:{nom} ») :
+    //   • technicien (session PIN valide) : UNE coche par écriture, désignée
+    //     par le champ _ck (db.js:setCheck), dont le PROPRIÉTAIRE (préfixe)
+    //     est SON identifiant de session (jeton) ou « name:{nom de SA fiche} »
+    //     — la coche d'un collègue est refusée ; valeur booléenne ; jamais de
+    //     suppression de clé → impossible de vider, de réinitialiser ou de
+    //     réécrire globalement les contrôles ;
+    //   • remise à zéro et gestion (db.js:resetChecks — admin.js,
+    //     promoteWeeklyToActive, newWeek) : responsables et administrateurs.
+    // config/notes (db.js:setNote — note / blocage d'une tâche,
+    //   checklist.js) : chaque note a un PROPRIÉTAIRE enregistré dans
+    //   _owners.{clé} (identifiant de session de son auteur). Technicien :
+    //   UNE note par écriture, désignée par _nk ; création d'une note absente
+    //   (il en devient propriétaire), modification / suppression de SES notes
+    //   uniquement. La note d'un collègue — ou une note antérieure sans
+    //   propriétaire enregistré — n'est modifiable que par un responsable.
+    function sessUserId() {
+      return request.auth.token.userId;
+    }
+    function checksTechOk(old) {
+      let d = request.resource.data;
+      let k = d.get('_ck', '');
+      return pinSessionValid()
+          && k is string && k.size() > 0 && k.size() <= 300 && !(k in ['_ck', '_ckBy'])
+          && d.diff(old).affectedKeys().hasOnly([k, '_ck', '_ckBy'])
+          && d.diff(old).removedKeys().size() == 0
+          && d.get(k, null) is bool
+          && d.get('_ckBy', '') == sessUserId()
+          && (k.split('_')[0] == sessUserId() || k.split('_')[0] == 'name:' + sessName());
+    }
     match /config/checks {
       allow read: if true;
-      allow create: if isLiveResponsableOrAdmin() || isAppUser();
-      allow update: if isLiveResponsableOrAdmin()
-        || (isAppUser()
-            && request.resource.data.diff(resource.data).affectedKeys().size() <= 1
-            && request.resource.data.diff(resource.data).removedKeys().size() == 0);
+      allow create: if isLiveResponsableOrAdmin() || checksTechOk({});
+      allow update: if isLiveResponsableOrAdmin() || checksTechOk(resource.data);
+    }
+    function notesTechOk(old) {
+      let d = request.resource.data;
+      let k = d.get('_nk', '');
+      let oldOwners = old.get('_owners', {});
+      let newOwners = d.get('_owners', {});
+      return pinSessionValid()
+          && k is string && k.size() > 0 && k.size() <= 300 && !(k in ['_nk', '_owners'])
+          && d.diff(old).affectedKeys().hasOnly([k, '_nk', '_owners'])
+          && newOwners is map
+          && newOwners.diff(oldOwners).affectedKeys().hasOnly([k])
+          && newOwners.get(k, '') == sessUserId()
+          && (oldOwners.get(k, null) == sessUserId()
+              || (old.get(k, null) == null && oldOwners.get(k, null) == null))
+          && (d.get(k, null) == null || (d.get(k, null) is string && d.get(k, null).size() <= 2000));
     }
     match /config/notes {
       allow read: if true;
-      allow create: if isLiveResponsableOrAdmin() || isAppUser();
-      allow update: if isLiveResponsableOrAdmin()
-        || (isAppUser() && request.resource.data.diff(resource.data).affectedKeys().size() <= 1);
+      allow create: if isLiveResponsableOrAdmin() || notesTechOk({});
+      allow update: if isLiveResponsableOrAdmin() || notesTechOk(resource.data);
     }
 
     // config/adminSession : version de session admin (mécanisme de
@@ -390,8 +422,13 @@ service cloud.firestore {
     }
 
     // weekly_checks : delete utilisé (suppression de templates)
+    // Sécurisation phase C (C3) : modèles de tâches des semaines (ancienne
+    // checklist) — écrivains : checklist.js (vue « Semaines », rotation,
+    // déplacements : écrans réservés aux responsables). Écriture :
+    // responsables et administrateurs. LECTURE INCHANGÉE (planning.js).
     match /weekly_checks/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if true;
+      allow create, update, delete: if isLiveResponsableOrAdmin();
     }
 
     // weekHistory : batch.delete pour purge 30 jours
@@ -1275,8 +1312,12 @@ service cloud.firestore {
     // inaccessible en production jusqu'à ce correctif (voir diagnostic
     // Phase 3-bis). delete utilisé (suppression d'un modèle par le
     // responsable/admin, db.js deleteShiftTemplate).
+    // Sécurisation phase C (C3) : configuration des tâches — écrivain unique
+    // gestion-semaine-tech.js (écran responsables). Écriture : responsables et
+    // administrateurs. LECTURE INCHANGÉE.
     match /shift_templates/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if true;
+      allow create, update, delete: if isLiveResponsableOrAdmin();
     }
 
     // ── GESTION SEMAINE TECH — WEEK_SLOTS (affectations datées) ──────────────
@@ -1284,8 +1325,92 @@ service cloud.firestore {
     // set()/set(merge:true) sur le document de la semaine (db.js) — jamais de
     // delete de document (le retrait d'un créneau est un update du tableau
     // days.{dayId}) — pas de suppression autorisée ici.
+    //
+    // Sécurisation phase C (C3) — source du RVI (rvi-engine.js lit
+    // days.{jour}[].tasks[].done et userId). Écrivains recensés : gestion-
+    // semaine-tech.js et week-templates.js (préparation, affectation, retrait,
+    // copie, déplacement de tâches, application d'une semaine type) — écrans
+    // réservés aux responsables. Écriture : responsables et administrateurs
+    // UNIQUEMENT. Les coches des techniciens ne sont PLUS écrites ici (un
+    // tableau ne peut pas être vérifié élément par élément) : elles vivent
+    // dans week_slot_checks/{semaine} (ci-dessous), superposées à la lecture.
     match /week_slots/{docId} {
-      allow read, create, update: if true;
+      allow read: if true;
+      allow create, update: if isLiveResponsableOrAdmin();
+    }
+
+    // ── COCHES DES CRÉNEAUX (week_slot_checks/{semaine}) — phase C3 ──────────
+    // Un document par semaine ; une entrée par tâche, clé = identifiant de la
+    // tâche : { done, by, byName, at, dayId, instanceId, i, j, rev }. La
+    // valeur effective d'une tâche = l'entrée si elle existe, sinon le champ
+    // done historique de week_slots (db.js:_wsApplyChecks — couche de
+    // chargement ; le moteur RVI n'est pas modifié).
+    // UNE entrée par écriture, désignée par _k. Contrôles SERVEUR :
+    //   • l'entrée désigne une tâche RÉELLE de la semaine : week_slots/{semaine}
+    //     .days[dayId][i] a l'identifiant instanceId et sa tâche j a
+    //     l'identifiant _k (i, j : positions fournies par le client, vérifiées
+    //     — une réorganisation entre-temps fait refuser l'écriture) ;
+    //   • at == heure serveur ; by == identifiant de l'auteur (jeton) ;
+    //   • rev == révision précédente + 1 : une écriture préparée hors ligne
+    //     sur une version dépassée (correction d'un responsable entre-temps)
+    //     est REFUSÉE au lieu d'écraser (conflit signalé par l'application) ;
+    //   • technicien (session PIN valide) : uniquement une tâche d'un créneau
+    //     dont il est le TITULAIRE (userId de l'instance == son identifiant de
+    //     session ; à défaut d'userId, nom de SA fiche) — jamais celui d'un
+    //     collègue ni un créneau sans titulaire ; jamais quand le mois RVI du
+    //     jour est clôturé (rvi_config/{AAAA-MM}.status == 'closed') ;
+    //   • responsables / administrateurs : toute tâche réelle de la semaine.
+    // Aucune suppression.
+    function wscDayIdx(dayId) {
+      return {'lundi': 0, 'mardi': 1, 'mercredi': 2, 'jeudi': 3, 'vendredi': 4, 'samedi': 5, 'dimanche': 6}[dayId];
+    }
+    // Date réelle du jour (semaine ISO AAAA_Wnn : le lundi de la semaine 1 est
+    // celui de la semaine du 4 janvier) → mois AAAA-MM.
+    function wscMonthOf(wk, dayId) {
+      let parts = wk.split('_W');
+      let jan4 = timestamp.date(int(parts[0]), 1, 4);
+      let mon1 = jan4 - duration.value(jan4.dayOfWeek() - 1, 'd');
+      let dt = mon1 + duration.value((int(parts[1]) - 1) * 7 + wscDayIdx(dayId), 'd');
+      return string(dt.year()) + '-' + ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'][dt.month() - 1];
+    }
+    function wscMonthClosed(wk, dayId) {
+      let p = /databases/$(database)/documents/rvi_config/$(wscMonthOf(wk, dayId));
+      return exists(p) && get(p).data.get('status', '') == 'closed';
+    }
+    function wscWriteOk(wk, old) {
+      let d = request.resource.data;
+      let k = d.get('_k', '');
+      let e = d.get(k, null);
+      let prev = old.get(k, null);
+      let inst = get(/databases/$(database)/documents/week_slots/$(wk)).data.days[e.dayId][e.i];
+      return k is string && k.size() > 0 && k.size() <= 64 && k != '_k'
+          && wk.matches('^[0-9]{4}_W[0-9]{2}$')
+          && d.diff(old).affectedKeys().hasOnly([k, '_k'])
+          && e is map
+          && e.keys().hasOnly(['done', 'by', 'byName', 'at', 'dayId', 'instanceId', 'i', 'j', 'rev'])
+          && e.keys().hasAll(['done', 'by', 'at', 'dayId', 'instanceId', 'i', 'j', 'rev'])
+          && e.done is bool
+          && e.at == request.time
+          && e.rev is int && e.rev == (prev == null ? 1 : prev.get('rev', 0) + 1)
+          && e.get('byName', '') is string && e.get('byName', '').size() <= 120
+          && e.dayId is string && wscDayIdx(e.dayId) is int
+          && e.instanceId is string && e.i is int && e.j is int
+          && inst.id == e.instanceId
+          && inst.tasks[e.j].id == k
+          && (
+            (isLiveResponsableOrAdmin() && e.by == ivDeciderId())
+            || (pinSessionValid()
+                && e.by == sessUserId()
+                && (inst.get('userId', null) == sessUserId()
+                    || ((inst.get('userId', null) == null || inst.get('userId', null) == '')
+                        && inst.get('userName', '') != '' && inst.get('userName', '') == sessName()))
+                && !wscMonthClosed(wk, e.dayId))
+          );
+    }
+    match /week_slot_checks/{wk} {
+      allow read: if true;
+      allow create: if wscWriteOk(wk, {});
+      allow update: if wscWriteOk(wk, resource.data);
     }
 
     // ── GESTION SEMAINE TECH — WEEK_TEMPLATES (semaines types, Lot 2) ─────────

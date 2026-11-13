@@ -34,13 +34,20 @@ function _docs(snap) { return snap.docs.map(d => Object.assign({ id: d.id }, d.d
 
 // ── Programmation du jour (même priorité que helpers.js:getEffectiveDaySchedule)
 async function loadSchedule(db, parts, users) {
-  const ws = await db.collection("week_slots").doc(parts.weekKey).get();
+  const [ws, wsc] = await Promise.all([
+    db.collection("week_slots").doc(parts.weekKey).get(),
+    // Phase C3 : coches des créneaux superposées (week_slot_checks), même
+    // valeur effective que db.js:_wsApplyChecks.
+    db.collection("week_slot_checks").doc(parts.weekKey).get(),
+  ]);
+  const ck = wsc.exists ? (wsc.data() || {}) : {};
+  const effDone = t => (ck[t.id] && typeof ck[t.id] === "object" && typeof ck[t.id].done === "boolean") ? ck[t.id].done : !!t.done;
   const days = ws.exists ? ((ws.data().days || {})[parts.dayId] || null) : null;
   if (Array.isArray(days) && days.length) {
     return {
       source: "week_slots",
       instances: days.map(inst => {
-        const tasks = (inst.tasks || []).map(t => ({ id: t.id, text: t.text || "", done: !!t.done, assignedTo: null }));
+        const tasks = (inst.tasks || []).map(t => ({ id: t.id, text: t.text || "", done: effDone(t), assignedTo: null }));
         return {
           id: inst.id, templateId: inst.templateId || null, name: inst.name || "", start: inst.start || "", end: inst.end || "",
           userId: inst.userId || null, userName: inst.userName || "",

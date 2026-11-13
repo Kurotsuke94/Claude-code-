@@ -304,8 +304,11 @@ async function bootPage(page) {
     const noOpt = await MX.DB.applyWeekTemplateToWeek(a.nextWk, MX.weekLabelOf(a.nextWk), a.tplId, {}, 'Sophie');
     const lSoirAfterNoOpt = wk().days.lundi.find(i => i.id === lSoir.id);
     const tplNow = JSON.parse(JSON.stringify(store.week_templates[a.tplId]));
-    const activity = await MX.DB.collectWeekActivity(a.nextWk, wk(), tplNow);
-    const preview = MX.DB.previewWeekTemplateApplication(wk(), tplNow, a.nextWk, { replaceNotStarted: true, activity });
+    // Phase C3 : l'aperçu porte sur la semaine EFFECTIVE (coches de
+    // week_slot_checks superposées), comme week-templates.js (getWeekSlots).
+    const wkEff = await MX.DB.getWeekSlots(a.nextWk);
+    const activity = await MX.DB.collectWeekActivity(a.nextWk, wkEff, tplNow);
+    const preview = MX.DB.previewWeekTemplateApplication(wkEff, tplNow, a.nextWk, { replaceNotStarted: true, activity });
     const withOpt = await MX.DB.applyWeekTemplateToWeek(a.nextWk, MX.weekLabelOf(a.nextWk), a.tplId, { replaceNotStarted: true }, 'Sophie');
     const after = wk();
     const reason = (d, src) => (withOpt.items.find(i => i.dayId === d && i.sourceShiftTemplateId === src) || {}).reason;
