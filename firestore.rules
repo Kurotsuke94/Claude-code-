@@ -56,8 +56,12 @@ service cloud.firestore {
     //   • devicesValidAfter.<uid> (endSession : cet appareil seulement).
     // Valeurs écrites uniquement par les fonctions serveur (users_private est
     // fermé aux navigateurs) ; get() des règles n'est pas soumis à ce blocage.
+    // Phase D1 : UNE seule lecture de users_private (variable d) au lieu de
+    // exists() + 3 get() — mêmes contrôles, coût borné à 1 appel de règles
+    // (limites Firestore : 10 par opération, 20 par lot), que la production
+    // regroupe ou non les lectures répétées d'un même document.
     function pinSessionValid() {
-      let p = /databases/$(database)/documents/users_private/$(request.auth.token.userId);
+      let d = get(/databases/$(database)/documents/users_private/$(request.auth.token.userId));
       return request.auth != null
           && request.auth.token.firebase.sign_in_provider == 'custom'
           && ('userId' in request.auth.token)
@@ -65,11 +69,11 @@ service cloud.firestore {
           && request.time.toMillis() - request.auth.token.auth_time * 1000 < 30 * 24 * 3600 * 1000
           // Fiche privée OBLIGATOIRE (créée par verifyPin à chaque connexion) :
           // sans elle, aucune révocation vérifiable → session refusée.
-          && exists(p)
+          && d != null
           // Appareil ENREGISTRÉ par verifyPin (uid de session = clé de devices).
-          && request.auth.uid in get(p).data.get('devices', {})
-          && request.auth.token.auth_time >= get(p).data.get('sessionsValidAfter', 0)
-          && request.auth.token.auth_time >= get(p).data.get(['devicesValidAfter', request.auth.uid], 0);
+          && request.auth.uid in d.data.get('devices', {})
+          && request.auth.token.auth_time >= d.data.get('sessionsValidAfter', 0)
+          && request.auth.token.auth_time >= d.data.get(['devicesValidAfter', request.auth.uid], 0);
     }
     function isPinRole(r) {
       return request.auth != null
@@ -84,10 +88,11 @@ service cloud.firestore {
     // Rôle RÉEL actuel de la fiche users/{userId} (relu à chaque requête) :
     // un claim est figé jusqu'à la reconnexion ; cette relecture rend une
     // rétrogradation immédiate pour les écritures qui l'utilisent.
+    // Phase D1 : UNE seule lecture de users/{userId} (variable u).
     function _isResponsable(userId) {
-      let p = /databases/$(database)/documents/users/$(userId);
-      return exists(p)
-          && (get(p).data.get('rank', '') == 'responsable' || get(p).data.get('role', '') == 'responsable');
+      let u = get(/databases/$(database)/documents/users/$(userId));
+      return u != null
+          && (u.data.get('rank', '') == 'responsable' || u.data.get('role', '') == 'responsable');
     }
     function isLiveResponsableOrAdmin() {
       return isAdmin()
@@ -244,6 +249,36 @@ service cloud.firestore {
       allow read: if true;
       allow create: if isLiveResponsableOrAdmin() || notesTechOk({});
       allow update: if isLiveResponsableOrAdmin() || notesTechOk(resource.data);
+    }
+
+    // config/assignments (affectations de l'ancienne checklist, clé
+    // {jour}_{créneau} → nom du technicien) — Phase D1, option A : les
+    // RESPONSABLES (rôle relu en direct) peuvent les gérer — db.js:setAssignment,
+    // promoteWeeklyToActive, rotation hebdomadaire (checklist.js) — avec un
+    // schéma strict : uniquement les 21 clés jour × créneau, valeur = nom
+    // (texte de 120 caractères au plus) ; aucune suppression du document.
+    // Technicien, session anonyme ou sans session : refusés. L'administrateur
+    // garde en plus la règle générique /config/{docId}.
+    function asnVal(d, k) {
+      return d.get(k, '') is string && d.get(k, '').size() <= 120;
+    }
+    function assignmentsOk(d) {
+      return d.keys().hasOnly([
+            'lundi_matin', 'lundi_journee', 'lundi_soir', 'mardi_matin', 'mardi_journee', 'mardi_soir',
+            'mercredi_matin', 'mercredi_journee', 'mercredi_soir', 'jeudi_matin', 'jeudi_journee', 'jeudi_soir',
+            'vendredi_matin', 'vendredi_journee', 'vendredi_soir', 'samedi_matin', 'samedi_journee', 'samedi_soir',
+            'dimanche_matin', 'dimanche_journee', 'dimanche_soir'])
+          && asnVal(d, 'lundi_matin') && asnVal(d, 'lundi_journee') && asnVal(d, 'lundi_soir')
+          && asnVal(d, 'mardi_matin') && asnVal(d, 'mardi_journee') && asnVal(d, 'mardi_soir')
+          && asnVal(d, 'mercredi_matin') && asnVal(d, 'mercredi_journee') && asnVal(d, 'mercredi_soir')
+          && asnVal(d, 'jeudi_matin') && asnVal(d, 'jeudi_journee') && asnVal(d, 'jeudi_soir')
+          && asnVal(d, 'vendredi_matin') && asnVal(d, 'vendredi_journee') && asnVal(d, 'vendredi_soir')
+          && asnVal(d, 'samedi_matin') && asnVal(d, 'samedi_journee') && asnVal(d, 'samedi_soir')
+          && asnVal(d, 'dimanche_matin') && asnVal(d, 'dimanche_journee') && asnVal(d, 'dimanche_soir');
+    }
+    match /config/assignments {
+      allow read: if true;
+      allow create, update: if isLiveResponsableOrAdmin() && assignmentsOk(request.resource.data);
     }
 
     // config/adminSession : version de session admin (mécanisme de

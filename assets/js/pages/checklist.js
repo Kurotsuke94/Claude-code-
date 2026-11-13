@@ -1776,16 +1776,18 @@
 
     // 2. Promote current week (use W+1 future doc tasks if available)
     const futureDoc = _mvD[currKey] || await MX.DB.getWeeklyChecks(currKey);
+    // Phase D1 (correctif reprise) : les coches ne sont JAMAIS remises à zéro
+    // globalement — seules celles des semaines antérieures à currKey sont
+    // supprimées (db.js:resetChecksBeforeWeek). Une rotation reprise après un
+    // échec conserve donc les coches faites entre-temps sur la semaine active.
     if (futureDoc && futureDoc.tasks && Object.keys(futureDoc.tasks).length > 0) {
-      await MX.DB.promoteWeeklyToActive(futureDoc.tasks);
+      await MX.DB.promoteWeeklyToActive(futureDoc.tasks, currKey);
       await MX.DB.deleteWeeklyChecks(currKey);
       delete _mvD[currKey];
     } else {
-      // No future prepared — reset checks/assignments only
-      const batch = firebase.firestore().batch();
-      batch.set(firebase.firestore().collection('config').doc('checks'), {});
-      batch.set(firebase.firestore().collection('config').doc('assignments'), {});
-      await batch.commit();
+      // No future prepared — old-week checks + assignments only
+      await MX.DB.resetChecksBeforeWeek(currKey);
+      await firebase.firestore().collection('config').doc('assignments').set({});
     }
 
     // 3. Update week label in config
@@ -1801,8 +1803,17 @@
 
     // Detect and run week rotation
     const storedKey = localStorage.getItem('mx_cl_wk');
+    // Phase D1 : une rotation en échec (ex. promote-partial) n'est PAS marquée
+    // comme faite — elle sera reprise au prochain chargement (étapes
+    // idempotentes : archive déjà faite ignorée, tâches réécrites à l'identique).
+    let rotationOk = true;
     if (storedKey && storedKey !== currKey) {
-      try { await _runWeekRotation(storedKey, currKey); } catch(e) { console.error('[Checklist] rotation:', e); }
+      try { await _runWeekRotation(storedKey, currKey); }
+      catch(e) {
+        rotationOk = false;
+        console.error('[Checklist] rotation:', e);
+        MX.toast('Rotation de la semaine incomplète' + (e && e.code === 'promote-partial' ? ' : ' + e.message : '') + ' — elle sera reprise au prochain chargement.', true);
+      }
     }
 
     // Seed missing future weeks W+1, W+2, W+3
@@ -1831,7 +1842,7 @@
     } catch(e) { console.warn('[Checklist] prune archives:', e); }
 
     _wsCurrentKey = currKey;
-    localStorage.setItem('mx_cl_wk', currKey);
+    if (rotationOk) localStorage.setItem('mx_cl_wk', currKey);
   }
 
   // ── 8-WEEK SLOTS OVERVIEW (Responsable / Admin) ──

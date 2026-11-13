@@ -3493,14 +3493,84 @@
     await R_WC().doc(weekKey).update({ [`tasks.${dayId}_${slot}`]: items });
   }
 
-  async function promoteWeeklyToActive(tasksData) {
-    const batch = db.batch();
-    Object.entries(tasksData).forEach(([key, items]) => {
-      batch.set(db.collection('tasks').doc(key), { items });
+  // Phase D1 : écriture des tâches par lots de 10 au plus (10 opérations ×
+  // 2 lectures de règles = 20, limite Firestore d'un lot), avec nouvel essai
+  // élément par élément si un lot est refusé. Le nettoyage des coches (semaines
+  // ANTÉRIEURES à la semaine active seulement, voir resetChecksBeforeWeek) et
+  // la remise à zéro des affectations sont faits EN DERNIER, uniquement si
+  // TOUTES les tâches sont écrites : en cas d'échec partiel, rien n'est
+  // supprimé et une erreur 'promote-partial' (failedKeys) est levée ; la
+  // relance réécrit les mêmes valeurs (set) — sans doublon ni perte de coche.
+  const PROMOTE_CHUNK = 10;
+
+  // ── Remise à zéro CIBLÉE de config/checks (Phase D1, correctif rotation) ──
+  // Clé de coche (helpers.js:checkKey) :
+  //   {propriétaire}_{AAAA_Wnn}_{AAAA-MM-JJ}_{créneau}_{tâche}
+  // Le propriétaire (« name:{nom} ») et l'identifiant de tâche peuvent
+  // contenir « _ » : la semaine est lue par le motif _AAAA_Wnn_AAAA-MM-JJ_,
+  // jamais par découpage. Seules les coches des semaines ANTÉRIEURES à la
+  // semaine active sont supprimées ; la semaine active, les semaines futures,
+  // les champs techniques (_ck, _ckBy) et toute clé au format non reconnu
+  // sont CONSERVÉS. Jamais de set({}) : une reprise de rotation ne peut donc
+  // pas effacer une coche faite après un premier échec. Écriture unique
+  // (update) : en cas d'erreur, rien n'est supprimé.
+  const CHECK_KEY_WEEK_RE = /_(\d{4}_W\d{2})_\d{4}-\d{2}-\d{2}_/;
+  function checkKeyWeek(key) {
+    const m = CHECK_KEY_WEEK_RE.exec(String(key || ''));
+    return m ? m[1] : null;
+  }
+  async function resetChecksBeforeWeek(activeWeekKey) {
+    if (!isValidWeekKey(activeWeekKey)) throw _wtErr('invalid-week-key', 'Semaine active invalide : ' + activeWeekKey);
+    const snap = await R.checks().get();
+    const data = snap.exists ? (snap.data() || {}) : {};
+    const plain = {}, dotted = [];
+    const kept = { active: 0, future: 0, unrecognized: 0, meta: 0 };
+    Object.keys(data).forEach(k => {
+      if (k === '_ck' || k === '_ckBy') { kept.meta++; return; }
+      const wk = checkKeyWeek(k);
+      if (!wk) { kept.unrecognized++; return; }
+      if (wk === activeWeekKey) { kept.active++; return; }
+      if (wk > activeWeekKey) { kept.future++; return; }
+      if (k.indexOf('.') >= 0) dotted.push(k); else plain[k] = FV.delete();
     });
-    batch.set(db.collection('config').doc('checks'), {});
-    batch.set(db.collection('config').doc('assignments'), {});
-    await batch.commit();
+    const deleted = Object.keys(plain).length + dotted.length;
+    if (Object.keys(plain).length) await R.checks().update(plain);
+    // Clé contenant « . » (nom de propriétaire) : FieldPath, sinon update()
+    // l'interpréterait comme un chemin imbriqué.
+    for (const k of dotted) await R.checks().update(new firebase.firestore.FieldPath(k), FV.delete());
+    return { deleted, kept };
+  }
+
+  async function promoteWeeklyToActive(tasksData, activeWeekKey) {
+    // Semaine active obligatoire, vérifiée AVANT toute écriture.
+    if (!isValidWeekKey(activeWeekKey)) throw _wtErr('invalid-week-key', 'Semaine active invalide : ' + activeWeekKey);
+    const entries = Object.entries(tasksData || {});
+    const failedKeys = [];
+    for (let i = 0; i < entries.length; i += PROMOTE_CHUNK) {
+      const chunk = entries.slice(i, i + PROMOTE_CHUNK);
+      const batch = db.batch();
+      chunk.forEach(([key, items]) => batch.set(db.collection('tasks').doc(key), { items }));
+      try {
+        await batch.commit();
+      } catch (e) {
+        for (const [key, items] of chunk) {
+          try { await db.collection('tasks').doc(key).set({ items }); }
+          catch (e1) { failedKeys.push(key); }
+        }
+      }
+    }
+    if (failedKeys.length) {
+      const err = new Error(failedKeys.length + ' liste(s) de tâches non enregistrée(s) : ' + failedKeys.join(', ') + ' — coches et affectations NON remises à zéro.');
+      err.code = 'promote-partial';
+      err.failedKeys = failedKeys;
+      throw err;
+    }
+    // Coches : suppression CIBLÉE des semaines antérieures à la semaine active
+    // (jamais de remise à zéro globale). Affectations : remise à zéro de la
+    // nouvelle semaine, comme avant (elles ont été archivées par la rotation).
+    const checks = await resetChecksBeforeWeek(activeWeekKey);
+    await db.collection('config').doc('assignments').set({});
+    return { tasks: entries.length, checks };
   }
 
   // ── CHAUFFAGE CTA/VC — DJU, circuits, relevés manuels, recommandations ──
@@ -4060,7 +4130,7 @@
     listenUsers, listenLogs, listenTransfers, listenMissions,
     listenNotes, listenHistory,
     setCheck, setAssignment, setTasks,
-    saveAlerts, resetChecks, newWeek,
+    saveAlerts, resetChecks, newWeek, resetChecksBeforeWeek, checkKeyWeek,
     addProduct, updateProduct, deleteProduct,
     uploadMessageImage, sendMessage, deleteMessage,
     listenPlanning, uploadPlanningImage, savePlanning, clearPlanning,

@@ -178,4 +178,7 @@
     return { succeeded: succeeded, failed: failed, errors: errors };
   }
   window.MX.Trash._chunkSize = CHUNK_SIZE;
+  // Phase D1 : même mécanisme réutilisable (lots de 10, nouvel essai élément
+  // par élément, bilan exact) pour d'autres écritures groupées (pmp.js).
+  window.MX.Trash.applyChunked = _batchApply;
 })();

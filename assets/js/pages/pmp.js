@@ -1898,6 +1898,78 @@
     } catch (e) { console.error(e); MX.toast('Erreur : ' + e.message, true); }
   }
 
+  // ── SUPPRESSION D'UN ÉQUIPEMENT — Phase D1 ──────────────────────────────
+  // 1. Missions liées (requêtes 'in' par 30 identifiants) : seules celles qui
+  //    ne sont PAS déjà en corbeille sont traitées (reprise idempotente : une
+  //    relance ne réécrit jamais trashedAt / trashedBy) ; lots de 10 au plus
+  //    avec nouvel essai élément par élément (MX.Trash.applyChunked).
+  // 2. Interventions et plans PMP liés : même principe.
+  // 3. L'équipement n'est supprimé QUE si tout ce qui en dépend a été mis en
+  //    corbeille. Sinon il est conservé et le bilan liste les refus ; une
+  //    nouvelle tentative reprend là où l'opération s'est arrêtée.
+  async function _deleteEquipmentSafely(id) {
+    var now = FV.serverTimestamp();
+    var by  = (MX.state.currentUser && (MX.state.currentUser.name || MX.state.currentUser.id)) ||
+              (MX.state.adminUser && MX.state.adminUser.email) || 'Inconnu';
+    var res = {
+      missions: { done: 0, already: 0, failed: [] },
+      interventions: { done: 0, already: 0, failed: [] },
+      plans: { done: 0, already: 0, failed: [] },
+      equipmentDeleted: false,
+    };
+    var allIntSnap = await PMP_DB.int().where('equipmentId', '==', id).get();
+    var allIntIds  = allIntSnap.docs.map(function (d) { return d.id; });
+    var missionDocs = {};
+    for (var j = 0; j < allIntIds.length; j += 30) {
+      var mSnap = await db.collection('missions').where('pmpIntId', 'in', allIntIds.slice(j, j + 30)).get();
+      mSnap.docs.forEach(function (d) { missionDocs[d.id] = d.data() || {}; });
+    }
+    var allPlanSnap = await PMP_DB.plans().where('equipmentId', '==', id).get();
+    var step = async function (col, docsById, nameOf, type, out) {
+      var todo = [];
+      Object.keys(docsById).forEach(function (did) {
+        if (docsById[did].inTrash === true) out.already++;
+        else todo.push({ col: col, id: did });
+      });
+      if (!todo.length) return;
+      var r = await MX.Trash.applyChunked(todo, function (batch, ref) {
+        batch.update(ref, { inTrash: true, trashedAt: now, trashedBy: by, trashReason: 'Équipement supprimé', _trashName: nameOf(docsById[ref.id]), _trashType: type });
+      });
+      out.done += r.succeeded.length;
+      out.failed = out.failed.concat(r.errors);
+    };
+    var byId = function (snap) { var o = {}; snap.docs.forEach(function (d) { o[d.id] = d.data() || {}; }); return o; };
+    // Arrêt dès qu'une étape comporte des refus : rien de la suite n'est
+    // modifié (pas d'état incohérent « interventions en corbeille, missions
+    // et équipement actifs ») ; une nouvelle tentative reprend à cette étape.
+    await step('missions', missionDocs, function (d) { return d.title || d.text || ''; }, 'Mission PMP', res.missions);
+    if (res.missions.failed.length) return res;
+    await step(PMP_DB.int().id, byId(allIntSnap), function (d) { return d.name || d.equipmentName || ''; }, 'Intervention PMP', res.interventions);
+    if (res.interventions.failed.length) return res;
+    await step(PMP_DB.plans().id, byId(allPlanSnap), function (d) { return d.name || ''; }, 'Plan PMP', res.plans);
+    if (res.plans.failed.length) return res;
+    await PMP_DB.eq().doc(id).delete();
+    res.equipmentDeleted = true;
+    return res;
+  }
+
+  function _showDelEqReport(name, res) {
+    var line = function (label, o) {
+      return '<div style="margin:4px 0"><b>' + label + '</b> : ' + o.done + ' mise(s) en corbeille' +
+        (o.already ? ', ' + o.already + ' déjà en corbeille' : '') +
+        (o.failed.length ? ', <span style="color:#dc2626">' + o.failed.length + ' refusée(s)</span>' : '') + '</div>';
+    };
+    var body = '<div style="font-size:13px">' +
+      line('Missions', res.missions) + line('Interventions PMP', res.interventions) + line('Plans PMP', res.plans) +
+      '<div style="margin-top:8px;font-weight:600;color:' + (res.equipmentDeleted ? '#16a34a' : '#dc2626') + '">' +
+      (res.equipmentDeleted ? 'Équipement « ' + esc(name) + ' » supprimé.'
+        : 'Équipement « ' + esc(name) + ' » CONSERVÉ : des éléments liés n\'ont pas pu être mis en corbeille. Relancez la suppression pour reprendre.') +
+      '</div></div>';
+    if (res.equipmentDeleted && !res.missions.failed.length) MX.toast('Équipement supprimé, données placées en corbeille');
+    else MX.toast('Suppression incomplète — équipement conservé', true);
+    setTimeout(function () { MX.showModal({ title: 'Bilan de la suppression', sub: '', body: body, actions: [{ label: 'Fermer', cls: 'cancel' }] }); }, 50);
+  }
+
   function _delEq(id) {
     if (!id) { MX.toast('Identifiant introuvable', true); return; }
     var eq   = _pmpEq.find(function (e) { return e.id === id; });
@@ -1907,37 +1979,9 @@
       [
         { label: 'Supprimer', cls: 'danger', fn: async function () {
           try {
-            var now = FV.serverTimestamp();
-            var by  = (MX.state.currentUser && (MX.state.currentUser.name || MX.state.currentUser.id)) ||
-                      (MX.state.adminUser && MX.state.adminUser.email) || 'Inconnu';
-            // Fetch all pmp_interventions (including those already in trash for this eq)
-            var allIntSnap = await PMP_DB.int().where('equipmentId', '==', id).get();
-            var allIntIds  = allIntSnap.docs.map(function (d) { return d.id; });
-            // Trash linked missions
-            for (var j = 0; j < allIntIds.length; j += 30) {
-              var chunk = allIntIds.slice(j, j + 30);
-              var mSnap = await db.collection('missions').where('pmpIntId', 'in', chunk).get();
-              if (!mSnap.empty) {
-                var mBatch = db.batch();
-                mSnap.docs.forEach(function (d) {
-                  mBatch.update(d.ref, { inTrash: true, trashedAt: now, trashedBy: by, trashReason: 'Équipement supprimé', _trashName: d.data().title || '', _trashType: 'Mission PMP' });
-                });
-                await mBatch.commit();
-              }
-            }
-            // Trash pmp_interventions and pmp_plans; physically delete pmp_equipment
-            var allPlanSnap = await PMP_DB.plans().where('equipmentId', '==', id).get();
-            var batch = db.batch();
-            batch.delete(PMP_DB.eq().doc(id));
-            allIntSnap.docs.forEach(function (d) {
-              batch.update(d.ref, { inTrash: true, trashedAt: now, trashedBy: by, trashReason: 'Équipement supprimé', _trashName: d.data().name || d.data().equipmentName || '', _trashType: 'Intervention PMP' });
-            });
-            allPlanSnap.docs.forEach(function (d) {
-              batch.update(d.ref, { inTrash: true, trashedAt: now, trashedBy: by, trashReason: 'Équipement supprimé', _trashName: d.data().name || '', _trashType: 'Plan PMP' });
-            });
-            await batch.commit();
-            if (_viewEqId === id) { _viewEqId = null; }
-            MX.toast('Équipement supprimé, données placées en corbeille');
+            var res = await _deleteEquipmentSafely(id);
+            if (res.equipmentDeleted && _viewEqId === id) { _viewEqId = null; }
+            _showDelEqReport(name, res);
           } catch (e) { console.error('[PMP] delEq:', e); MX.toast('Erreur suppression : ' + e.message, true); }
         }},
         { label: 'Annuler', cls: 'cancel' },
@@ -3209,7 +3253,7 @@
   window.MX.Pages.PMP = {
     render,
     _tab, _setEqSearch, _setEqType, _setIntFilter, _setCalMonth,
-    _eqForm, _eqFormBack, _onDurChange, _saveEqForm, _delEq,
+    _eqForm, _eqFormBack, _onDurChange, _saveEqForm, _delEq, _deleteEquipmentSafely,
     _viewEq, _backToEq,
     _planForm, _planFormBack, _onDurChange2, _savePlanForm, _delPlan,
     _createInt, _createIntManual, _markDone, _delInt,
