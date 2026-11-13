@@ -141,7 +141,8 @@ function _near(cur, deadline) {
 // pre-recalc heuristic value) — it always re-reads the meter's true two most
 // recent readings from Firestore and derives the delta itself from their raw
 // `index` values. It never writes to `index`/`consumption`: that calculation
-// stays entirely owned by consommations.js (_saveReading / _recalcMeter).
+// is owned by onReadingRecalc (cso-recalc.js, Phase D2-A) — and, for
+// responsables only, the manual recalculation in consommations.js.
 const CSO_ALERT_COOLDOWN_MIN = 60;   // minutes between repeat push notifications for a still-active anomaly
 const CSO_AUTO_WARN_PCT      = 30;   // mirrors the existing client-side thresholds (consommations.js _detectAlerts)
 const CSO_AUTO_CRIT_PCT      = 80;
@@ -390,6 +391,24 @@ function _cso_lastIndexAt(readings, dateBound, strictBefore) {
   }
   return best ? best.index : null;
 }
+
+// ── RECALCUL DES CONSOMMATIONS (Phase D2-A) — voir functions/cso-recalc.js ──
+// Remplace le recalcul fait par le navigateur pour les techniciens (qui ne
+// peuvent plus modifier un relevé existant) : Admin SDK, hors règles.
+const csoRecalc = require("./cso-recalc");
+exports.onReadingRecalc = onDocumentWritten(
+  { document: "cso_readings/{readingId}", region: REGION },
+  async event => {
+    const before = event.data.before && event.data.before.exists ? event.data.before.data() : null;
+    const after  = event.data.after  && event.data.after.exists  ? event.data.after.data()  : null;
+    try {
+      return await csoRecalc.onReadingChange(admin.firestore(), before, after);
+    } catch (e) {
+      console.error("[onReadingRecalc] recalcul impossible :", e);
+      return null;
+    }
+  }
+);
 
 exports.onReadingWrittenRatioClient = onDocumentWritten(
   { document: "cso_readings/{readingId}", region: REGION },

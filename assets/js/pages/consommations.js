@@ -541,6 +541,15 @@
     if (MX.state.adminUser) return true;
     return MX.Auth ? MX.Auth.isResponsable() : false;
   }
+  // Phase D2-A : garde unique des actions de gestion (relevés existants,
+  // compteurs, clients, alertes, graphiques partagés, configuration) —
+  // l'interface masque ces actions aux techniciens ET les règles Firestore
+  // les refusent (firestore.rules, bloc CONSOMMATIONS).
+  function _respOnly() {
+    if (_isResp()) return true;
+    MX.toast('Action réservée au responsable', true);
+    return false;
+  }
   function _logActivity(action, meterId, meterName, allowed) {
     try {
       CSO.log().add({
@@ -1088,9 +1097,12 @@
   }
 
   function _supView() { _stopBeep(); MX.Pages.Conso._tab('alertes'); }
-  function _critDismiss(id) { _stopBeep(); const b = document.getElementById('cso-crit-banner'); if (b) b.remove(); _resolveAlert(id); }
+  // Phase D2-A : un technicien masque la bannière sur SON écran ; seule la
+  // gestion des alertes (acquittement / résolution) est réservée au responsable.
+  function _critDismiss(id) { _stopBeep(); const b = document.getElementById('cso-crit-banner'); if (b) b.remove(); if (_isResp()) _resolveAlert(id); }
 
   async function _resolveAlert(id) {
+    if (!_respOnly()) return;
     try {
       await CSO.alerts().doc(id).update({
         acknowledged: true, acknowledgedAt: FV.serverTimestamp(), acknowledgedBy: _author(),
@@ -1114,7 +1126,7 @@
     _stopBeep(); const b = document.getElementById('cso-crit-banner'); if (b) b.remove();
     const alert = _csoAlerts.find(a => a.id === id);
     if (alert) { window._intPrefill = { title: alert.title || 'Alerte énergie', priority: 'haute', zone: alert.zone || '', desc: alert.msg || alert.message || '', source: 'cso_alert' }; MX.nav && MX.nav('interventions'); }
-    await _resolveAlert(id);
+    if (_isResp()) await _resolveAlert(id);   // Phase D2-A : résolution par le responsable uniquement
   }
 
   function _salCreateInt(idx) {
@@ -1124,6 +1136,7 @@
   }
 
   async function _salSave(idx) {
+    if (!_respOnly()) return;   // Phase D2-A
     const a = _lastSmartAlerts[idx]; if (!a) return;
     try {
       await CSO.alerts().add({ type: a.type, level: a.level, metric: a.metric, title: a.title, msg: a.msg, zone: a.zone || '', ecart: a.ecart || null, date: _today(), ts: FV.serverTimestamp(), acknowledged: false });
@@ -1698,9 +1711,9 @@
           <div class="cso-cli-val">${hasCliToday ? cliToday : '<span style="color:var(--text3);font-size:14px">Non renseigné</span>'}</div>
           <div class="cso-cli-lbl">Clients présents · ${_dateLbl(today)}</div>
         </div>
-        <button class="cso-cli-btn" onclick="MX.Pages.Conso._editCli('${today}',${hasCliToday ? cliToday : 0})">
+        ${_isResp() ? `<button class="cso-cli-btn" onclick="MX.Pages.Conso._editCli('${today}',${hasCliToday ? cliToday : 0})">
           <i class="fas fa-pen"></i> ${hasCliToday ? 'Modifier' : 'Renseigner'}
-        </button>
+        </button>` : ''}
       </div>
 
       <div class="cso-kpi-grid">
@@ -1972,9 +1985,9 @@
           <div class="cso-cli-val">${cli > 0 ? cli : '—'}</div>
           <div class="cso-cli-lbl">Clients présents · ${_dateLbl(selDate)}</div>
         </div>
-        <button class="cso-cli-btn" onclick="MX.Pages.Conso._editCli('${selDate}',${cli})">
+        ${_isResp() ? `<button class="cso-cli-btn" onclick="MX.Pages.Conso._editCli('${selDate}',${cli})">
           <i class="fas fa-pen"></i> ${cli > 0 ? 'Modifier' : 'Saisir'}
-        </button>
+        </button>` : ''}
       </div>`;
 
     if (!_meters.length) {
@@ -2093,6 +2106,7 @@
   // ── TAB: RELEVÉS ──
   function _tReleves() {
     const nowMs = Date.now();
+    const respR = _isResp();   // Phase D2-A : modification / suppression réservées au responsable
     const exp7  = 7 * 86400000;
     let html = `<div class="cso-inner">
       <div class="cso-ph">
@@ -2149,8 +2163,8 @@
             </div>
             <div class="cso-rbtns">
               ${hasPhoto ? `<button class="cso-ibtn" title="Photo" onclick="MX.Pages.Conso._showPhoto('${r.id}')"><i class="fas fa-image"></i></button>` : ''}
-              <button class="cso-ibtn" title="Modifier l'index" onclick="MX.Pages.Conso._editReading('${r.id}')"><i class="fas fa-pen"></i></button>
-              <button class="cso-ibtn red" title="Supprimer" onclick="MX.Pages.Conso._delReading('${r.id}')"><i class="fas fa-trash"></i></button>
+              ${respR ? `<button class="cso-ibtn" title="Modifier l'index" onclick="MX.Pages.Conso._editReading('${r.id}')"><i class="fas fa-pen"></i></button>
+              <button class="cso-ibtn red" title="Supprimer" onclick="MX.Pages.Conso._delReading('${r.id}')"><i class="fas fa-trash"></i></button>` : ''}
             </div>
           </div>`;
         });
@@ -2279,6 +2293,7 @@
   // `scope` ('local'|'shared') détermine où _anSaveChartForm écrira —
   // obligatoire à la création, déduit du graphique lui-même en modification.
   window._anOpenChartForm = function(chartId, scope) {
+    if (scope === 'shared' && !_respOnly()) return;   // Phase D2-A : graphiques partagés gérés par le responsable
     _anEditingChartId = chartId || null;
     _anEditingScope = scope || 'local';
     const chart = chartId ? _anStoreFor(_anEditingScope).find(c => c.id === chartId) : null;
@@ -2403,6 +2418,7 @@
   // chemins restent strictement séparés — jamais de repli implicite d'un
   // store vers l'autre, jamais d'écriture croisée.
   window._anSaveChartForm = async function() {
+    if (_anEditingScope === 'shared' && !_respOnly()) return;   // Phase D2-A
     _anChartFormSync();
     const st = _anChartFormState;
     if (!st) return;
@@ -2463,6 +2479,7 @@
   };
 
   window._anDuplicateChart = async function(id, scope) {
+    if (scope === 'shared' && !_respOnly()) return;   // Phase D2-A
     const store = _anStoreFor(scope);
     const chart = store.find(c => c.id === id);
     if (!chart) return;
@@ -2501,6 +2518,7 @@
   };
 
   window._anDeleteChart = function(id, scope) {
+    if (scope === 'shared' && !_respOnly()) return;   // Phase D2-A
     const store = _anStoreFor(scope);
     const chart = store.find(c => c.id === id);
     if (!chart) return;
@@ -2671,11 +2689,11 @@
       </div>
       <div style="margin-top:8px">${panelsHtml}</div>
       ${missingNote}
-      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+      ${(scope !== 'shared' || _isResp()) ? `<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
         <button class="an2-rb" onclick="window._anOpenChartForm('${esc(chart.id)}','${scope}')"><i class="fas fa-pen"></i> Modifier</button>
         <button class="an2-rb" onclick="window._anDuplicateChart('${esc(chart.id)}','${scope}')"><i class="fas fa-copy"></i> Dupliquer</button>
         <button class="an2-rb" onclick="window._anDeleteChart('${esc(chart.id)}','${scope}')"><i class="fas fa-trash"></i> Supprimer</button>
-      </div>
+      </div>` : ''}
     </div>`;
   }
 
@@ -3376,7 +3394,7 @@
     const anSharedChartsSectionHtml = `<div class="an2-card" style="margin-bottom:14px">
       <div class="an2-card-hdr" style="flex-wrap:wrap;gap:10px">
         <span><i class="fas fa-cloud"></i> Graphiques partagés <small style="color:var(--text-3);font-weight:400">— visibles par tous les utilisateurs</small></span>
-        <button class="an2-rb an2-rb--act" onclick="window._anOpenChartForm(null,'shared')"><i class="fas fa-plus"></i> Ajouter un graphique</button>
+        ${_isResp() ? `<button class="an2-rb an2-rb--act" onclick="window._anOpenChartForm(null,'shared')"><i class="fas fa-plus"></i> Ajouter un graphique</button>` : ''}
       </div>
       <div style="margin-top:10px;display:flex;flex-direction:column;gap:14px">${anSharedChartsHtml}</div>
     </div>`;
@@ -4000,7 +4018,7 @@
 
       return `<div class="pe-section pe-section--chart">
         <div class="pe-section-head"><i class="fas fa-calendar-days"></i> Ratio réel mensuel
-          <button class="pe-cfg-btn" onclick="MX.Pages.Conso._peOpenGeneralMetersConfig()"><i class="fas fa-crosshairs"></i> Compteurs généraux</button>
+          ${_isResp() ? `<button class="pe-cfg-btn" onclick="MX.Pages.Conso._peOpenGeneralMetersConfig()"><i class="fas fa-crosshairs"></i> Compteurs généraux</button>` : ''}
         </div>
         <div class="pe-date-row">
           <button class="cso-ibtn" onclick="MX.Pages.Conso._peRatioMonthPrev()" title="Mois précédent"><i class="fas fa-chevron-left"></i></button>
@@ -4875,6 +4893,7 @@
   // côté du bloc "Ratio réel mensuel" plutôt que noyée dans la configuration
   // générale de Performance.
   function _peOpenGeneralMetersConfig() {
+    if (!_respOnly()) return;   // Phase D2-A : configuration réservée au responsable
     var ex = document.getElementById('pe-genmeter-drawer');
     if (ex) { ex.remove(); return; }
     var esc3 = MX.esc || function(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); };
@@ -5070,10 +5089,12 @@
       const lvlC = item.level === 'critical' ? '#f87171' : item.level === 'warning' ? '#f59e0b' : '#34d399';
       const tmStr = item.ts.toLocaleTimeString('fr-FR', {hour:'2-digit',minute:'2-digit'});
       const dtStr = item.ts.toLocaleDateString('fr-FR', {day:'2-digit',month:'2-digit'});
+      // Phase D2-A : sauvegarde / résolution réservées au responsable.
+      const respA = _isResp();
       const actBtns = item.isSmart
-        ? `<button class="sv-tl-act" onclick="MX.Pages.Conso._salSave(${item.salIdx})" title="Sauvegarder"><i class="fas fa-floppy-disk"></i></button>
+        ? (respA ? `<button class="sv-tl-act" onclick="MX.Pages.Conso._salSave(${item.salIdx})" title="Sauvegarder"><i class="fas fa-floppy-disk"></i></button>` : '') + `
            <button class="sv-tl-act" onclick="MX.Pages.Conso._salCreateInt(${item.salIdx})" title="Créer intervention"><i class="fas fa-screwdriver-wrench"></i></button>`
-        : `<button class="sv-tl-act" onclick="MX.Pages.Conso._resolveAlert('${esc(item.id)}')" title="Résoudre"><i class="fas fa-check"></i></button>`;
+        : (respA ? `<button class="sv-tl-act" onclick="MX.Pages.Conso._resolveAlert('${esc(item.id)}')" title="Résoudre"><i class="fas fa-check"></i></button>` : '');
       // PHASE 9.1 : étiquette Ratio client / Technique — uniquement pour les alertes
       // persistées (jamais sur les alertes locales _detectAlerts, qui ne sont pas
       // persistées dans cso_energy_alerts et n'ont donc pas de "catégorie").
@@ -5177,7 +5198,7 @@
           <span class="sv-hist-date">${ds}</span>
           ${a.acknowledged
             ? `<span class="sv-hist-done"><i class="fas fa-check"></i></span>`
-            : `<button class="sv-tl-act" onclick="MX.Pages.Conso._resolveAlert('${esc(a.id)}')"><i class="fas fa-check"></i></button>`}
+            : (_isResp() ? `<button class="sv-tl-act" onclick="MX.Pages.Conso._resolveAlert('${esc(a.id)}')"><i class="fas fa-check"></i></button>` : '')}
         </div>
       </div>`;
     });
@@ -5288,6 +5309,7 @@
 
   // ── ACTIONS: CLIENTS ──
   function _editCli(date, current) {
+    if (!_respOnly()) return;   // Phase D2-A : données clients gérées par le responsable
     MX.showModal({
       title: '👥 Clients présents',
       sub: `<div style="color:var(--text2);margin-bottom:4px">${_dateLbl(date)}</div>`,
@@ -5626,6 +5648,10 @@
   // even when a recalc is already in progress for the same meter (waiter pattern).
   function recalculateConsumption(meterId) {
     if (!meterId) return Promise.resolve();
+    // Phase D2-A : le recalcul faisant foi est fait côté serveur (Cloud
+    // Function onReadingRecalc). Un technicien ne modifie jamais un relevé
+    // existant : son navigateur ne recalcule donc rien.
+    if (!_isResp()) return Promise.resolve();
     if (_recalcLocks.has(meterId)) {
       // Recalc in progress — queue one re-run and return a Promise that resolves
       // after that re-run finishes (not immediately).
@@ -5667,31 +5693,35 @@
       return _tsMs(a.createdAt) - _tsMs(b.createdAt);
     });
 
-    const CHUNK = 499;
-    let batchStart   = 0;
+    // Phase D2-A : lots de 10 au plus (borne D1 : 10 opérations × 2 lectures
+    // de règles = 20) et uniquement les relevés dont la valeur change —
+    // même algorithme que la Cloud Function onReadingRecalc (cso-recalc.js).
+    const CHUNK = 10;
     let lastIndex    = null;
     let newLastIndex = null;
-
-    while (batchStart < all.length) {
-      const b     = db.batch();
-      const chunk = all.slice(batchStart, batchStart + CHUNK);
-      chunk.forEach(r => {
-        const newCons = (lastIndex !== null && r.index != null && r.index >= lastIndex)
-          ? Math.round((r.index - lastIndex) * 1000) / 1000
-          : null;
-        b.update(CSO.readings().doc(r.id), { consumption: newCons });
-        if (r.index != null) { lastIndex = r.index; newLastIndex = r.index; }
-      });
+    const changes = [];
+    all.forEach(r => {
+      const newCons = (lastIndex !== null && r.index != null && r.index >= lastIndex)
+        ? Math.round((r.index - lastIndex) * 1000) / 1000
+        : null;
+      const cur = (r.consumption === undefined) ? null : r.consumption;
+      if (cur !== newCons) changes.push({ id: r.id, consumption: newCons });
+      if (r.index != null) { lastIndex = r.index; newLastIndex = r.index; }
+    });
+    for (let i = 0; i < changes.length; i += CHUNK) {
+      const b = db.batch();
+      changes.slice(i, i + CHUNK).forEach(c => b.update(CSO.readings().doc(c.id), { consumption: c.consumption }));
       await b.commit();
-      batchStart += CHUNK;
     }
 
-    if (newLastIndex !== null) {
+    const m = _meters.find(x => x.id === meterId) || _archivedMeters.find(x => x.id === meterId);
+    if (newLastIndex !== null && (!m || m.lastIndex !== newLastIndex)) {
       await CSO.meters().doc(meterId).update({ lastIndex: newLastIndex });
     }
   }
 
   function _delReading(id) {
+    if (!_respOnly()) return;   // Phase D2-A : suppression réservée au responsable
     // Look up meterId BEFORE the modal so it's captured in the closure after deletion
     const _delR    = _readings.find(x => x.id === id);
     const _delMId  = _delR ? _delR.meterId : null;
@@ -5851,7 +5881,12 @@
         photoB64:       _photoB64 || null,
         photoExpiresAt: _photoB64 ? firebase.firestore.Timestamp.fromDate(expAt) : null,
       });
-      await CSO.meters().doc(meterId).update({ lastIndex: index, lastReadAt: FV.serverTimestamp() });
+      // Phase D2-A : le technicien ne met à jour que lastReadAt et, si ce
+      // relevé est le plus récent du compteur, lastIndex (un relevé
+      // rétroactif ne doit pas faire reculer l'index) ; la Cloud Function
+      // onReadingRecalc recalcule ensuite consommations et lastIndex.
+      const isLatest = !_readings.some(r => r.meterId === meterId && (r.date || '') > dateStr);
+      await CSO.meters().doc(meterId).update(Object.assign({ lastReadAt: FV.serverTimestamp() }, isLatest ? { lastIndex: index } : {}));
       _photoB64 = null;
       MX.toast(consumption !== null ? `Relevé enregistré · +${_fmtIdx(consumption)} ${m.unit}` : 'Relevé enregistré');
       // Recalculate ALL consumptions for this meter to keep subsequent readings consistent
@@ -5977,6 +6012,30 @@
       _load();
       if (_ready) { if (cb) cb(); return; }
       if (cb) _readyCbs.push(cb);
+    },
+    // Phase D2-A : changement de session (app.js:_resetPagesForSession). Les
+    // collections cso_* exigent désormais une session PIN valide : des
+    // écouteurs ouverts avant la connexion (accueil, session anonyme) sont
+    // refusés puis arrêtés par Firestore. Ils sont fermés ici et l'état est
+    // remis à zéro ; le prochain affichage (_load) les rouvre avec la
+    // nouvelle identité. Les rappels ensureLoaded en attente sont conservés.
+    _destroy: function () {
+      const wasLoaded = _loaded;
+      Object.keys(_unsubCso).forEach(k => { try { if (typeof _unsubCso[k] === 'function') _unsubCso[k](); } catch (e) {} });
+      _unsubCso = {};
+      _loaded = false; _ready = false;
+      _gotMeters = false; _gotReadings = false; _gotClients = false;
+      _meters = []; _archivedMeters = []; _readings = []; _clients = {}; _csoAlerts = [];
+      _anSharedCharts = []; _readingIndexCache = {};
+      _extReadingsFrom = null; _extReadingsFetching = null;
+      _clientsLiveMinDate = null; _clientsExtDates.clear(); _extClientsFetching = null;
+      // Module déjà utilisé (ex. Accueil, qui ne demande le chargement qu'une
+      // seule fois — home.js:_ensureDataLoaded) : rechargement immédiat avec
+      // la nouvelle session, puis nouvel affichage de l'Accueil s'il est ouvert.
+      if (wasLoaded) {
+        _readyCbs.push(() => { try { if (MX.state.currentPage === 'home' && MX.Pages.Home && MX.Pages.Home.render) MX.Pages.Home.render(); } catch (e) {} });
+        _load();
+      }
     },
     isReady: function () { return _ready; },
   };
