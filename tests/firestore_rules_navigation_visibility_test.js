@@ -95,11 +95,14 @@ async function check(label, fn) {
   await check('7. config/hotel_config — un utilisateur PIN ne peut toujours pas écrire (comportement inchangé)',
     () => assertFails(pinUser.firestore().collection('config').doc('hotel_config').set({ hotelName: 'Test' })));
 
-  await check('8. config/checks — un utilisateur PIN peut toujours écrire (exception opérationnelle inchangée)',
-    () => assertSucceeds(pinUser.firestore().collection('config').doc('checks').set({ done: true })));
+  // Phase C (C2) : pinUser est ici une session ANONYME (ancien modèle, avant
+  // les sessions PIN par jeton) — config/checks et config/notes exigent
+  // désormais une session PIN valide (détail : firestore_rules_rvi_sources_test.js).
+  await check('8. config/checks — une session anonyme ne peut plus écrire (phase C)',
+    () => assertFails(pinUser.firestore().collection('config').doc('checks').set({ done: true })));
 
-  await check('9. config/notes — un utilisateur PIN peut toujours écrire (exception opérationnelle inchangée)',
-    () => assertSucceeds(pinUser.firestore().collection('config').doc('notes').set({ text: 'x' })));
+  await check('9. config/notes — une session anonyme ne peut plus écrire (phase C)',
+    () => assertFails(pinUser.firestore().collection('config').doc('notes').set({ text: 'x' })));
 
   await check('10. Toute lecture config/* reste libre (comportement inchangé)',
     () => assertSucceeds(pinUser.firestore().collection('config').doc('hotel_config').get()));

@@ -185,13 +185,33 @@ service cloud.firestore {
     // client), qui nécessiterait une Cloud Function + jetons personnalisés.
     // Ce chemin plus précis prend le pas sur /config/{docId} pour ces deux
     // documents uniquement — le reste de /config/* reste Admin-only.
+    //
+    // Sécurisation phase C (C2) — session anonyme / sans PIN : refusée.
+    // config/checks (coches de l'ancienne checklist, clés {propriétaire}_…) :
+    //   • technicien (session PIN valide) : UNE coche par écriture
+    //     (db.js:setCheck — checklist.js:736 / :990), jamais de suppression de
+    //     clé → impossible de vider ou de réécrire globalement les contrôles ;
+    //   • remise à zéro (db.js:resetChecks — admin.js, promoteWeeklyToActive,
+    //     newWeek) : responsables et administrateurs ;
+    //   • création du document ABSENT (premier lancement) : session valide.
+    // Limite connue : le propriétaire d'une clé n'est pas vérifiable par les
+    // règles (clé libre, ensemble non indexable) — sans effet sur le RVI, qui
+    // ne lit pas config/checks (il lit week_slots, phase C3).
+    // config/notes (db.js:setNote — blocage d'une tâche, checklist.js:617 /
+    // :1033) : UNE note par écriture pour un technicien ; responsables libres.
     match /config/checks {
       allow read: if true;
-      allow create, update: if isAuthenticated();
+      allow create: if isLiveResponsableOrAdmin() || isAppUser();
+      allow update: if isLiveResponsableOrAdmin()
+        || (isAppUser()
+            && request.resource.data.diff(resource.data).affectedKeys().size() <= 1
+            && request.resource.data.diff(resource.data).removedKeys().size() == 0);
     }
     match /config/notes {
       allow read: if true;
-      allow create, update: if isAuthenticated();
+      allow create: if isLiveResponsableOrAdmin() || isAppUser();
+      allow update: if isLiveResponsableOrAdmin()
+        || (isAppUser() && request.resource.data.diff(resource.data).affectedKeys().size() <= 1);
     }
 
     // config/adminSession : version de session admin (mécanisme de
@@ -358,9 +378,15 @@ service cloud.firestore {
     }
 
     // ── CHECKLISTS ───────────────────────────────────────────────────────────
-    // tasks : batch.set uniquement, jamais supprimé → pas de delete
+    // tasks : batch.set uniquement, jamais supprimé → pas de delete.
+    // Sécurisation phase C (C2) : modèles de tâches du jour — écrivains
+    // recensés : checklist.js setTasks / promoteWeeklyToActive (réservés aux
+    // responsables dans l'interface) et db.js:initDefaults (création des
+    // documents ABSENTS au premier lancement). Écriture : responsables et
+    // administrateurs. LECTURE INCHANGÉE (checklist, slotReminders, alertes).
     match /tasks/{docId} {
-      allow read, create, update: if true;
+      allow read: if true;
+      allow create, update: if isLiveResponsableOrAdmin();
     }
 
     // weekly_checks : delete utilisé (suppression de templates)
@@ -376,22 +402,214 @@ service cloud.firestore {
     // ── MISSIONS ─────────────────────────────────────────────────────────────
     // PHILOSOPHIE GMAO : suppression physique réservée à l'Admin via Corbeille.
     // Cycle normal : opérationnel → inTrash:true → archived:true → delete (Admin).
+    //
+    // Sécurisation phase C (C2). Écrivains recensés :
+    //   • responsables / administrateurs : admin.js (création, modification,
+    //     réactivation), pmp.js (missions PMP), ios-diag.js (diagnostic,
+    //     administrateur) ;
+    //   • technicien CONCERNÉ (mission à son nom, ou prise par lui) :
+    //     mes-missions.js (acceptation, commentaires, pièces, photos, liste de
+    //     contrôle, observations, prise / libération, validation) et
+    //     checklist.js:1089 (clôture avec commentaire).
+    // Un technicien ne modifie jamais les champs de gestion de la mission
+    // (texte, jour, priorité, catégorie, échéance, auteur, type PMP…), ne la
+    // réactive pas (done → false) et ne fournit jamais completedAt (heure
+    // serveur imposée). Prise d'une mission libre : assignedTo et takenBy
+    // passent à SON nom, uniquement si personne ne l'a déjà prise.
+    function sessName() {
+      return get(/databases/$(database)/documents/users/$(request.auth.token.userId)).data.get('name', '');
+    }
+    function namesOf(v) {
+      return v is list ? v : [v];
+    }
+    function missionTechOk() {
+      let me = sessName();
+      let df = request.resource.data.diff(resource.data).affectedKeys();
+      let taking = df.hasAny(['assignedTo'])
+          && (resource.data.get('takenBy', null) == null || resource.data.get('takenBy', null) == '')
+          && request.resource.data.assignedTo == me
+          && request.resource.data.get('takenBy', null) == me;
+      return me != ''
+          && (namesOf(resource.data.get('assignedTo', '')).hasAny([me])
+              || resource.data.get('takenBy', null) == me
+              || taking)
+          && (!df.hasAny(['assignedTo']) || taking)
+          && !df.hasAny(['text', 'dayId', 'priority', 'category', 'deadline', 'createdBy', 'missionType',
+                         'isPmp', 'pmpIntId', 'equipmentId', 'ts', '_diag', 'inTrash', 'archived'])
+          && (!df.hasAny(['done']) || request.resource.data.done == true)
+          && (!df.hasAny(['completedAt']) || request.resource.data.completedAt == request.time);
+    }
     match /missions/{docId} {
-      allow read, create, update: if true;
+      allow read: if true;
+      allow create: if isLiveResponsableOrAdmin();
+      allow update: if isLiveResponsableOrAdmin() || (pinSessionValid() && missionTechOk());
       allow delete: if isAdmin();
     }
 
     // ── INTERVENTIONS ────────────────────────────────────────────────────────
-    // PHILOSOPHIE GMAO : suppression physique réservée à l'Admin via Corbeille.
-    // Le JS remplace les .delete() par MX.Trash.sendToTrash().
+    // PHILOSOPHIE GMAO : suppression physique via Corbeille (responsables et
+    // administrateurs) ; le JS remplace les .delete() par MX.Trash.sendToTrash().
+    //
+    // Sécurisation phase C (C1) — données sources du RVI (status, assignedTo,
+    // endDate, completedAt, inTrash). Écrivains recensés :
+    //   • responsables / administrateurs : interventions.js (création,
+    //     modification, annulation, corbeille), org-resp.js (glisser-déposer),
+    //     trash.js / corbeille.js (restauration, archivage, purge) ;
+    //   • technicien AFFECTÉ (assignedTo contient le nom de SA fiche, relu en
+    //     direct ; liste ou ancienne chaîne) : prise en charge, pause, clôture
+    //     (interventions.js, mes-missions.js), commentaires, créneau (cpSlot) ;
+    //     intervention partagée : CHAQUE technicien affecté a ces droits ;
+    //   • technicien destinataire d'un transfert ACCEPTÉ (lot atomique avec
+    //     int_transfers, champ transferId vérifié par getAfter) ;
+    //   • création par un technicien (interventions.js « + », mes-missions.js
+    //     « Signaler une anomalie ») : à SON nom, statut initial, MARQUÉE
+    //     techReport == true et validationStatus == 'en_attente' — elle ne
+    //     compte pas dans le RVI tant qu'un responsable ne l'a pas validée
+    //     (db.js:getRviMonthSources) ; personne ne peut retirer ce marquage.
+    // completedAt : TOUJOURS l'heure serveur (request.time), pour tous.
+    // Un technicien ne modifie jamais assignedTo (hors transfert), endDate,
+    // inTrash, la validation, et ne rouvre jamais une intervention terminée
+    // ou annulée.
+    function ivAssignees(d) {
+      return namesOf(d.get('assignedTo', []));
+    }
+    function ivIsAssignee(d) {
+      let me = sessName();
+      return me != '' && ivAssignees(d).hasAny([me]);
+    }
+    function ivDeciderId() {
+      return isAdmin() ? request.auth.uid : request.auth.token.userId;
+    }
+    // Invariants de toute modification (responsable compris).
+    function ivUpdateInvariants() {
+      let df = request.resource.data.diff(resource.data).affectedKeys();
+      return request.resource.data.get('techReport', null) == resource.data.get('techReport', null)
+          && (!df.hasAny(['completedAt']) || request.resource.data.completedAt == request.time);
+    }
+    // Validation / refus d'une intervention créée par un technicien.
+    function ivValidationOk() {
+      let df = request.resource.data.diff(resource.data).affectedKeys();
+      let d = request.resource.data;
+      return !df.hasAny(['validationStatus', 'validatedBy', 'validatedByUserId', 'validatedAt', 'validationNote'])
+          || (resource.data.get('techReport', false) == true
+              && d.validationStatus in ['validee', 'refusee']
+              && d.validatedAt == request.time
+              && d.validatedBy is string && d.validatedBy.size() > 0 && d.validatedBy.size() <= 120
+              && d.validatedByUserId == ivDeciderId()
+              && d.get('validationNote', '') is string && d.get('validationNote', '').size() <= 500);
+    }
+    // Opérations du technicien affecté.
+    function ivTechUpdateOk() {
+      let df = request.resource.data.diff(resource.data).affectedKeys();
+      let d = request.resource.data;
+      let oldFinal = resource.data.get('status', '') in ['terminee', 'annulee'];
+      let closing = df.hasAny(['status']) && d.status == 'terminee';
+      let oldComments = resource.data.get('interventionComments', []);
+      return df.hasOnly(['status', 'updatedAt', 'pauseReason', 'pausedAt', 'pausedBy', 'completionNotes',
+                         'timeSpentMin', 'completedBy', 'completedAt', 'doneDate', 'doneBy',
+                         'interventionComments', 'cpSlot'])
+          && (!oldFinal || df.hasOnly(['interventionComments', 'cpSlot', 'updatedAt']))
+          && (!df.hasAny(['status']) || d.status in ['en_cours', 'en_pause', 'terminee'])
+          && (!closing || df.hasAny(['completedAt']))
+          && (closing || !df.hasAny(['completedAt', 'completedBy', 'doneDate', 'doneBy', 'completionNotes', 'timeSpentMin']))
+          && (!df.hasAny(['pausedAt']) || d.pausedAt == request.time)
+          && (!df.hasAny(['updatedAt']) || d.updatedAt == request.time)
+          && (!df.hasAny(['interventionComments'])
+              || (d.interventionComments is list
+                  && d.interventionComments.size() > oldComments.size()
+                  && d.interventionComments.hasAll(oldComments)));
+    }
+    // Transfert accepté : seul le nom de l'émetteur est remplacé par celui
+    // du destinataire (l'appelant), dans le MÊME lot que l'acceptation.
+    function ivTransferOk(docId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assignedTo', 'updatedAt', 'transferId'])
+          && request.resource.data.get('transferId', '') is string
+          && request.resource.data.get('transferId', '') != ''
+          && ivTransferCheck(docId, request.resource.data.transferId);
+    }
+    function ivTransferCheck(docId, tid) {
+      let df = request.resource.data.diff(resource.data).affectedKeys();
+      let tPath = /databases/$(database)/documents/int_transfers/$(tid);
+      let before = get(tPath).data;
+      let after = getAfter(tPath).data;
+      let olds = ivAssignees(resource.data).toSet();
+      let news = request.resource.data.assignedTo;
+      return before.status == 'pending'
+          && after.status == 'accepted'
+          && after.interventionId == docId
+          && after.toTech == sessName()
+          && olds.hasAny([after.fromTech])
+          && news is list
+          && news.toSet().size() == news.size()
+          && news.toSet() == olds.difference([after.fromTech].toSet()).union([after.toTech].toSet())
+          && (!df.hasAny(['updatedAt']) || request.resource.data.updatedAt == request.time);
+    }
+    function ivTechCreateOk() {
+      let d = request.resource.data;
+      let me = sessName();
+      return me != ''
+          && d.get('techReport', false) == true
+          && d.get('validationStatus', '') == 'en_attente'
+          && d.get('status', '') in ['a_prendre_en_charge', 'ouverte']
+          && d.get('createdBy', '') == me
+          && d.get('assignedTo', []) is list
+          && (d.get('assignedTo', []).size() == 0 || d.get('assignedTo', []) == [me])
+          && !d.keys().hasAny(['completedAt', 'completedBy', 'doneDate', 'doneBy', 'inTrash', 'trashedAt',
+                               'trashedBy', 'archived', 'archivedAt', 'cancelledBy', 'transferId',
+                               'validatedBy', 'validatedByUserId', 'validatedAt', 'validationNote']);
+    }
+    function ivRespCreateOk() {
+      let d = request.resource.data;
+      return !d.keys().hasAny(['techReport', 'validationStatus', 'validatedBy', 'validatedByUserId',
+                               'validatedAt', 'validationNote', 'transferId'])
+          && (!('completedAt' in d) || d.completedAt == request.time);
+    }
     match /interventions/{docId} {
-      allow read, create, update: if true;
-      allow delete: if isAdmin();
+      allow read: if true;
+      allow create: if (isLiveResponsableOrAdmin() && ivRespCreateOk())
+                    || (pinSessionValid() && ivTechCreateOk());
+      allow update: if ivUpdateInvariants() && (
+          (isLiveResponsableOrAdmin() && ivValidationOk())
+          || (pinSessionValid() && ivIsAssignee(resource.data) && ivTechUpdateOk())
+          || (pinSessionValid() && ivTransferOk(docId))
+        );
+      allow delete: if isLiveResponsableOrAdmin();
     }
 
-    // Transferts liés aux interventions — pas de delete dans le code
+    // Transferts liés aux interventions (interventions.js) — Sécurisation
+    // phase C (C1). Création : technicien AFFECTÉ à une intervention non
+    // terminée, à son nom (fromTech), vers un autre technicien. Réponse :
+    // UNIQUEMENT le destinataire (toTech = nom de SA fiche) ; l'acceptation
+    // exige, dans le même lot, l'intervention portant transferId == ce
+    // transfert (vérifié aussi côté interventions). Responsables : gestion.
+    function xfrCreateOk() {
+      let d = request.resource.data;
+      let ivPath = /databases/$(database)/documents/interventions/$(d.get('interventionId', '_'));
+      return d.keys().hasOnly(['interventionId', 'fromTech', 'toTech', 'status', 'requestedAt'])
+          && d.interventionId is string && d.interventionId.size() > 0
+          && d.status == 'pending'
+          && d.requestedAt == request.time
+          && d.toTech is string && d.toTech.size() > 0 && d.toTech.size() <= 120
+          && d.fromTech is string && d.toTech != d.fromTech
+          && exists(ivPath)
+          && !(get(ivPath).data.get('status', '') in ['terminee', 'annulee'])
+          && (isLiveResponsableOrAdmin()
+              || (pinSessionValid() && d.fromTech == sessName() && ivIsAssignee(get(ivPath).data)));
+    }
+    function xfrAnswerOk(xfrId) {
+      let d = request.resource.data;
+      return resource.data.get('status', '') == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && resource.data.toTech == sessName()
+          && (d.status == 'refused'
+              || (d.status == 'accepted'
+                  && getAfter(/databases/$(database)/documents/interventions/$(resource.data.interventionId)).data.get('transferId', '') == xfrId));
+    }
     match /int_transfers/{docId} {
-      allow read, create, update: if true;
+      allow read: if true;
+      allow create: if (isLiveResponsableOrAdmin() || pinSessionValid()) && xfrCreateOk();
+      allow update: if isLiveResponsableOrAdmin() || (pinSessionValid() && xfrAnswerOk(docId));
+      allow delete: if isLiveResponsableOrAdmin();
     }
 
     // ── RESP_TASKS ───────────────────────────────────────────────────────────
@@ -474,9 +692,39 @@ service cloud.firestore {
         && request.resource.data.validated is bool;
       allow delete: if isLiveResponsableOrAdmin();
     }
-    // daily_claims : set merge uniquement, pas de delete
+    // daily_claims : set merge uniquement, pas de delete.
+    // Sécurisation phase C (C2) : {matin|journee|soir: {name, lockedBy}} par
+    // jour (db.js:setDailyClaim / clearDailyClaim — aucun appelant actuel ;
+    // lu par la checklist, helpers.js:checkOwnerId et alerts-v2.js).
+    // Technicien (session PIN) : SON créneau uniquement — prendre un créneau
+    // libre ou le sien, le libérer s'il est à lui ; jamais un créneau
+    // verrouillé (lockedBy), jamais lockedBy, jamais un autre champ.
+    // Responsables / administrateurs : gestion libre.
+    function claimSlotOk(s, me, isCreate) {
+      let df = request.resource.data.diff(isCreate ? {} : resource.data).affectedKeys();
+      let old = isCreate ? {} : resource.data.get(s, {});
+      let nw = request.resource.data.get(s, {});
+      return !df.hasAny([s])
+          || (nw is map
+              && nw.keys().hasOnly(['name', 'lockedBy'])
+              && nw.get('name', '') in [me, '']
+              && nw.get('lockedBy', '') == ''
+              && old.get('name', '') in [me, '']
+              && old.get('lockedBy', '') == '');
+    }
+    function claimsTechOk(isCreate) {
+      let me = sessName();
+      let df = request.resource.data.diff(isCreate ? {} : resource.data).affectedKeys();
+      return me != ''
+          && df.hasOnly(['matin', 'journee', 'soir'])
+          && claimSlotOk('matin', me, isCreate)
+          && claimSlotOk('journee', me, isCreate)
+          && claimSlotOk('soir', me, isCreate);
+    }
     match /daily_claims/{docId} {
-      allow read, create, update: if true;
+      allow read: if true;
+      allow create: if isLiveResponsableOrAdmin() || (pinSessionValid() && claimsTechOk(true));
+      allow update: if isLiveResponsableOrAdmin() || (pinSessionValid() && claimsTechOk(false));
     }
 
     // ── PMP — MAINTENANCE PRÉVENTIVE ─────────────────────────────────────────

@@ -161,6 +161,22 @@
     return `<span class="int-badge" style="background:${s.bg};color:${s.col};border:1px solid ${s.col}40">${s.l}</span>`;
   }
 
+  // Sécurisation phase C (C1) — intervention créée par un technicien
+  // (techReport) : en attente de validation d'un responsable, validée ou
+  // refusée. Tant qu'elle n'est pas validée, elle ne compte pas dans le RVI
+  // (db.js:getRviMonthSources). Le refus n'est ni une annulation ni une
+  // clôture : le statut de l'intervention reste inchangé.
+  function _validationBadge(iv) {
+    if (!iv || iv.techReport !== true) return '';
+    if (iv.validationStatus === 'validee') {
+      return `<span class="int-badge int-badge--validated" style="background:rgba(34,197,94,.12);color:#16a34a;border:1px solid rgba(34,197,94,.4)" title="Signalement validé par ${esc(iv.validatedBy || '')}"><i class="fas fa-user-check"></i> Signalement validé</span>`;
+    }
+    if (iv.validationStatus === 'refusee') {
+      return `<span class="int-badge int-badge--refused" style="background:rgba(239,68,68,.12);color:#dc2626;border:1px solid rgba(239,68,68,.4)" title="Signalement refusé par ${esc(iv.validatedBy || '')}${iv.validationNote ? ' : ' + esc(iv.validationNote) : ''}"><i class="fas fa-user-xmark"></i> Signalement refusé</span>`;
+    }
+    return `<span class="int-badge int-badge--pending" style="background:rgba(234,179,8,.14);color:#a16207;border:1px solid rgba(234,179,8,.45)" title="Créée par un technicien : à valider par un responsable avant d'être prise en compte dans le RVI"><i class="fas fa-hourglass-half"></i> À valider</span>`;
+  }
+
   function _prioBadge(prio) {
     const p = PRIO[prio] || PRIO.normale;
     return `<span class="int-prio" style="color:${p.col}"><i class="fas ${p.icon}"></i> ${p.l}</span>`;
@@ -647,6 +663,7 @@
       </div>
       <div class="int-card-badges">
         ${_statusBadge(iv)}
+        ${_validationBadge(iv)}
         ${late ? `<span class="int-badge int-badge--late"><i class="fas fa-clock"></i> En retard</span>` : ''}
         ${_isLegacyRetardAmbiguous(iv) ? `<span class="int-badge int-badge--legacy" title="Ancien retard automatique (fonctionnalité supprimée) : sa progression d'origine ne peut pas être reconstituée."><i class="fas fa-circle-question"></i> Progression d'origine inconnue</span>` : ''}
         ${doneInfo.hidden ? `<span class="int-badge int-badge--hidden"><i class="fas fa-eye-slash"></i> Masquée</span>` : ''}
@@ -1232,6 +1249,13 @@
             createdAt:   FV.serverTimestamp(),
             updatedAt:   FV.serverTimestamp(),
           };
+          // Créée par un technicien : à valider par un responsable (règles
+          // Firestore : techReport / validationStatus imposés, non modifiables
+          // par le technicien) avant d'être prise en compte dans le RVI.
+          if (!_canAll()) {
+            data.techReport = true;
+            data.validationStatus = 'en_attente';
+          }
           try {
             await DB.int().add(data);
             assigned.forEach(n => _notifyTech(n, data.title, data.startDate, data.startTime, data.location, data.priority));
@@ -1353,6 +1377,10 @@
     const createdD = _tsDate(iv.createdAt);
 
     const acts = [];
+    if (canAll && iv.techReport === true && iv.validationStatus === 'en_attente') {
+      acts.push({ label: '✓ Valider le signalement', cls: 'confirm', fn: () => _validateReport(id) });
+      acts.push({ label: '✗ Refuser le signalement', cls: 'danger', fn: () => _rejectReport(id) });
+    }
     if (canAll) acts.push({ label: '✏️ Modifier', cls: 'confirm', fn: () => _editInt(id) });
     if ((canAll || isMine) && st === 'a_prendre_en_charge') {
       acts.push({ label: '▶ Prendre en charge', cls: 'confirm', fn: () => _startInt(id) });
@@ -1369,7 +1397,7 @@
 
     MX.showModal({
       title: `${esc(iv.title)}`,
-      sub: `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${_statusBadge(iv)} ${_isLate(iv) ? `<span class="int-badge int-badge--late"><i class="fas fa-clock"></i> En retard</span>` : ''} ${_isLegacyRetardAmbiguous(iv) ? `<span class="int-badge int-badge--legacy" title="Ancien retard automatique (fonctionnalité supprimée) : sa progression d'origine ne peut pas être reconstituée."><i class="fas fa-circle-question"></i> Progression d'origine inconnue</span>` : ''} ${_prioBadge(iv.priority)}</div>`,
+      sub: `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${_statusBadge(iv)} ${_validationBadge(iv)} ${_isLate(iv) ? `<span class="int-badge int-badge--late"><i class="fas fa-clock"></i> En retard</span>` : ''} ${_isLegacyRetardAmbiguous(iv) ? `<span class="int-badge int-badge--legacy" title="Ancien retard automatique (fonctionnalité supprimée) : sa progression d'origine ne peut pas être reconstituée."><i class="fas fa-circle-question"></i> Progression d'origine inconnue</span>` : ''} ${_prioBadge(iv.priority)}</div>`,
       body: `<div class="int-view-body">
         ${iv.description ? `<div class="int-view-desc">${esc(iv.description)}</div>` : ''}
         ${iv.location ? `<div class="int-view-row"><i class="fas fa-location-dot"></i> ${esc(iv.location)}</div>` : ''}
@@ -1399,9 +1427,56 @@
           <div class="int-form-label"><i class="fas fa-camera"></i> Photo</div>
           <img src="${esc(iv.photo)}" alt="Photo intervention" class="mob-photo-preview">
         </div>` : ''}
+        ${iv.techReport === true && iv.validationStatus && iv.validationStatus !== 'en_attente' ? `<div class="int-view-row"><i class="fas ${iv.validationStatus === 'validee' ? 'fa-user-check' : 'fa-user-xmark'}"></i> Signalement ${iv.validationStatus === 'validee' ? 'validé' : 'refusé'} par ${esc(iv.validatedBy || '')}${_tsDate(iv.validatedAt) ? ' le ' + _tsDate(iv.validatedAt).toLocaleDateString('fr-FR') : ''}${iv.validationNote ? ' — ' + esc(iv.validationNote) : ''}</div>` : ''}
         <div class="int-view-meta">Créée par ${esc(iv.createdBy || '')}${createdD ? ' · ' + createdD.toLocaleDateString('fr-FR') : ''}</div>
       </div>`,
       actions: acts
+    });
+  }
+
+  // ── VALIDATION D'UN SIGNALEMENT TECHNICIEN (responsables) ──
+  // Décision tracée : responsable (nom + identifiant), heure serveur, motif
+  // facultatif. Règles Firestore : seuls les responsables / administrateurs
+  // écrivent validationStatus, et uniquement sur une intervention techReport.
+  function _decider() {
+    const cu = MX.state.currentUser;
+    if (cu && cu.id) return { name: cu.name || '', id: cu.id };
+    const ad = MX.state.adminUser;
+    return { name: ad ? (ad.email || 'Administrateur') : '', id: (typeof auth !== 'undefined' && auth.currentUser) ? auth.currentUser.uid : '' };
+  }
+  async function _decideReport(id, status, note) {
+    const who = _decider();
+    try {
+      await DB.int().doc(id).update({
+        validationStatus: status,
+        validatedBy: who.name,
+        validatedByUserId: who.id,
+        validatedAt: FV.serverTimestamp(),
+        validationNote: note || '',
+        updatedAt: FV.serverTimestamp(),
+      });
+      MX.toast(status === 'validee' ? 'Signalement validé ✓' : 'Signalement refusé');
+    } catch (e) {
+      console.error(e);
+      MX.toast(e && e.code === 'permission-denied' ? 'Action refusée : réservée aux responsables.' : 'Erreur lors de l\'enregistrement de la décision.', true);
+    }
+  }
+  function _validateReport(id) {
+    if (!_canAll()) return;
+    _decideReport(id, 'validee', '');
+  }
+  function _rejectReport(id) {
+    if (!_canAll()) return;
+    const iv = _interventions.find(x => x.id === id);
+    MX.showModal({
+      title: '✗ Refuser le signalement',
+      sub: esc(iv?.title || ''),
+      body: `<div class="int-form"><div style="font-size:13px;color:var(--text2);margin-bottom:8px">Le signalement restera visible, marqué « refusé », et ne comptera pas dans le RVI. Son statut n'est pas modifié.</div>
+        <textarea id="int-rej-note" class="fi" rows="3" maxlength="500" placeholder="Motif du refus (facultatif)" style="resize:vertical"></textarea></div>`,
+      actions: [
+        { label: 'Refuser', cls: 'danger', fn: () => _decideReport(id, 'refusee', (document.getElementById('int-rej-note')?.value || '').trim().slice(0, 500)) },
+        { label: 'Annuler', cls: 'cancel' }
+      ]
     });
   }
 
@@ -1605,7 +1680,9 @@
     const newAssigned = [...new Set([...(iv.assignedTo || []).filter(t => t !== xfr.fromTech), xfr.toTech])];
     try {
       const batch = db.batch();
-      batch.update(DB.int().doc(intId), { assignedTo: newAssigned, updatedAt: FV.serverTimestamp() });
+      // transferId : permet aux règles Firestore de vérifier, dans ce même
+      // lot, que le transfert accepté est bien destiné à l'appelant.
+      batch.update(DB.int().doc(intId), { assignedTo: newAssigned, transferId: xfrId, updatedAt: FV.serverTimestamp() });
       batch.update(DB.xfr().doc(xfrId), { status: 'accepted' });
       await batch.commit();
       MX.toast('Prise en charge acceptée');
@@ -1660,7 +1737,7 @@
   window.MX.Pages.Int = {
     render, _tab, _getSummary, _setGestionFilter,
     _newInt, _editInt, _viewInt, _startInt, _pauseInt, _closeInt, _cancelInt, _delInt,
-    _transferInt, _acceptXfr, _refuseXfr, _cardMenu,
+    _transferInt, _acceptXfr, _refuseXfr, _cardMenu, _validateReport, _rejectReport,
     _setFilter, _toggleTech, _toggleSched, _setPrio, _filterTechPicker, _onIntPhoto, _removeIntPhoto,
     _calPrev, _calNext, _calToday, _calSetView, _calDayClick,
     // Masquage automatique : délai effectif (heures) et vérification

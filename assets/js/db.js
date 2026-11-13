@@ -3692,6 +3692,16 @@
   // décisions de vérification des missions (rvi_verifications/{semaine}/decisions,
   // vides tant que la phase 4 n'existe pas) et décisions sur les interventions
   // (rvi_decisions du mois). AUCUNE écriture.
+  // Sécurisation phase C (C1) — couche de CHARGEMENT uniquement (le moteur
+  // rvi-engine.js n'est pas modifié) : une intervention créée par un
+  // technicien (techReport === true) n'est transmise au moteur qu'une fois
+  // VALIDÉE par un responsable (validationStatus === 'validee'). En attente
+  // ou refusée : absente des données du RVI. Toute autre intervention
+  // (créée par un responsable, ou antérieure à ce marquage) est transmise
+  // telle quelle — calcul inchangé.
+  function rviEligibleInterventions(list) {
+    return (list || []).filter(iv => !(iv && iv.techReport === true && iv.validationStatus !== 'validee'));
+  }
   async function getRviMonthSources(month, weekKeys, opts) {
     const o = opts || {};
     const weeks = await Promise.all((weekKeys || []).map(async wk => {
@@ -3708,7 +3718,7 @@
     let interventions = null;
     if (o.withInterventions) {
       const is = await db.collection('interventions').get();
-      interventions = is.docs.map(d => Object.assign({ id: d.id }, d.data()));
+      interventions = rviEligibleInterventions(is.docs.map(d => Object.assign({ id: d.id }, d.data())));
     }
     return { month, weeks, missionDecisions, interventionDecisions, interventions };
   }
@@ -3785,7 +3795,7 @@
     frHolidayOf,
     isWeekTemplateV2, buildWeekTemplateV2, blankWeekTemplateV2From, activateWeekTemplateExclusive, applyWeekTemplateMissionOp, updateWeekTemplateMission,
     weekTemplateOverlaps, weekTemplateColumnUsage, weekTemplateMaxColumns: () => WT_LIMITS.columns,
-    listenRviBeneficiaries, listenRviConfigs, listenRviAudit, getRviConfig, saveRviBeneficiary, saveRviConfig, getRviMonthSources,
+    listenRviBeneficiaries, listenRviConfigs, listenRviAudit, getRviConfig, saveRviBeneficiary, saveRviConfig, getRviMonthSources, rviEligibleInterventions,
     initDefaults, unsubAll,
     listenWeek, listenTeams, listenAlerts, listenAssignments,
     listenChecks, listenTasks, listenAllTasks, listenProducts, listenMessages,

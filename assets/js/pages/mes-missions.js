@@ -3363,6 +3363,10 @@
       sourceEqName: eqName,
       createdBy:    cu ? cu.name : '?',
       createdAt:    FV.serverTimestamp(),
+      // Sécurisation phase C (C1) : signalement d'un technicien — à valider
+      // par un responsable avant d'être pris en compte dans le RVI.
+      techReport:       true,
+      validationStatus: 'en_attente',
     }).then(function () {
       MX.toast('Anomalie signalée — intervention créée ✓');
       var logEntry = { text: 'Anomalie signalée : ' + titre, by: cu ? cu.name : '?', ts: Date.now(), isSystemLog: true };

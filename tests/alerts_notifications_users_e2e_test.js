@@ -339,8 +339,10 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const NOTIFS = adb.collection('notifications');
   const old = await NOTIFS.get();
   await Promise.all(old.docs.map(d => d.ref.delete()));
-  const ADMIN_EMAIL = 'admin@maintix.local', ADMIN_PASS = 'motdepasse-e2e-123';
-  const au = await admin.auth().createUser({ email: ADMIN_EMAIL, password: ADMIN_PASS });
+  // Même compte que pin_claims_e2e_test (adresse et mot de passe) : les suites peuvent
+  // s'enchaîner dans une même session d'émulateurs sans conflit de compte.
+  const ADMIN_EMAIL = 'admin@maintix.local', ADMIN_PASS = 'secret-admin-123';
+  const au = await admin.auth().createUser({ email: ADMIN_EMAIL, password: ADMIN_PASS }).catch(() => admin.auth().getUserByEmail(ADMIN_EMAIL));
   await admin.auth().setCustomUserClaims(au.uid, { mxAdmin: true });
   const A = await newDevice();
   await boot(A.page);

@@ -82,9 +82,15 @@ const val = (h, over) => Object.assign({ hideCompletedAfterHours: h, updatedAt: 
   await check('3.3 Administrateur non super-admin : config/navigation_visibility toujours refusé', () => assertFails(admin.firestore().collection('config').doc('navigation_visibility').set({ x: { tech: true } })));
   await check('3.4 Administrateur non super-admin : config/adminSession toujours refusé', () => assertFails(admin.firestore().collection('config').doc('adminSession').set({ v: 2 })));
   await check('3.5 Responsable PIN : config/interventions_display n\'ouvre pas les autres config (week)', () => assertFails(kevin.firestore().collection('config').doc('week').set({ label: 'x' })));
-  await check('3.6 Session authentifiée : config/checks toujours modifiable', () => assertSucceeds(anon.firestore().collection('config').doc('checks').set({})));
-  await check('3.7 Interventions : règle inchangée (écriture ouverte comme avant)', () => assertSucceeds(unauth.firestore().collection('interventions').doc('i1').set({ title: 't', status: 'terminee' })));
-  await check('3.8 Interventions : suppression toujours réservée à l\'administrateur', () => assertFails(kevin.firestore().collection('interventions').doc('i1').delete()));
+  // Phase C (C1 + C2) : config/checks et interventions ne sont plus ouverts
+  // (détail : firestore_rules_rvi_sources_test.js) ; purge des interventions
+  // désormais permise aux responsables (décision phase C).
+  await check('3.6 Session anonyme : remise à zéro de config/checks refusée (phase C)', () => assertFails(anon.firestore().collection('config').doc('checks').set({})));
+  await check('3.7 Interventions : écriture sans session refusée (phase C)', () => assertFails(unauth.firestore().collection('interventions').doc('i1').set({ title: 't', status: 'terminee' })));
+  await check('3.8 Interventions : purge définitive permise au responsable (phase C)', async () => {
+    await assertSucceeds(kevin.firestore().collection('interventions').doc('i1').set({ title: 't', status: 'a_prendre_en_charge', assignedTo: [] }));
+    await assertSucceeds(kevin.firestore().collection('interventions').doc('i1').delete());
+  });
 
   await testEnv.cleanup();
   console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');

@@ -61,8 +61,16 @@
       });
     },
 
+    // Sécurisation phase C (C1) : la suppression définitive d'une
+    // INTERVENTION est aussi ouverte aux responsables (règles Firestore :
+    // isLiveResponsableOrAdmin) ; les autres collections restent réservées
+    // à l'administrateur.
+    canPurge: function (collection) {
+      return MX.Auth.isAdmin() || (collection === 'interventions' && !!(MX.Auth.canSeeAll && MX.Auth.canSeeAll()));
+    },
+
     purge: async function (collection, docId) {
-      if (!MX.Auth.isAdmin()) {
+      if (!window.MX.Trash.canPurge(collection)) {
         MX.toast('Suppression définitive réservée à l\'administrateur', true);
         return false;
       }

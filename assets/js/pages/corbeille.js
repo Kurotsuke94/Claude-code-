@@ -177,7 +177,9 @@
           ? '<button class="corb-btn corb-btn--archive" onclick="MX._corbArchive(\'' + item._col + '\',\'' + item.id + '\')">' +
             '<i class="fas fa-box-archive"></i> Archiver</button>'
           : '';
-        var actPurge = isAdmin
+        // Purge unitaire : administrateur (tout), responsable (interventions
+        // uniquement — phase C). La purge groupée reste réservée à l'admin.
+        var actPurge = (isAdmin || MX.Trash.canPurge(item._col))
           ? '<button class="corb-btn corb-btn--purge" onclick="MX._corbPurge(\'' + item._col + '\',\'' + item.id + '\',\'' + name.replace(/'/g, "\\'") + '\')">' +
             '<i class="fas fa-trash-can"></i></button>'
           : '';
