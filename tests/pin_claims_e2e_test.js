@@ -152,7 +152,10 @@ const srv = http.createServer((req, res) => {
   // Sonde des règles de session PIN : users/{id}.update (champ neutre, hors pin/role/rank/roleId).
   // Règle : isResponsableOrAdmin() || (pinSessionValid() && SA propre fiche). Chaque refus a un témoin
   // positif sur la MÊME opération (refus dû à la session/au rôle, pas à un refus général).
-  const UPD = (id, v) => `await db.collection('users').doc('${id}').update({ secProbe: ${v} });`;
+  // Sonde d'écriture sur une fiche : « pseudo », seul champ (avec avatarUrl)
+  // qu'un technicien peut modifier sur SA fiche depuis la phase A — le témoin
+  // « SA fiche autorisée » reste ainsi une preuve de session et d'identité.
+  const UPD = (id, v) => `await db.collection('users').doc('${id}').update({ pseudo: 'sonde-${v}' });`;
   const TPL = `const cols = MX.DB.buildWeekTemplateColumns([{ id: 's1', name: 'Matin', start: '08:00', end: '16:30', color: '#FDE047', active: true }]);
     const days = MX.DB.emptyWeekTemplateDays(cols); days.lundi[cols[0].key] = { active: true, missions: [{ text: 'Ronde' }] };`;
 

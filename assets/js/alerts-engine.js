@@ -225,6 +225,11 @@
   }
 
   function _check() {
+    // Sécurisation phase A (firestore.rules, triggered_alerts) : seules les
+    // sessions applicatives (PIN ou Administrateur) écrivent les alertes.
+    // Session anonyme (avant le PIN) : rien n'est évalué ni écrit — un autre
+    // navigateur connecté (ou celui-ci après connexion) prend le relais.
+    if (!MX.state.currentUser && !MX.state.adminUser) return;
     const rules = MX.state.alertRules || [];
     rules.filter(r => r.active !== false).forEach(rule => {
       if (_evalRule(rule)) {

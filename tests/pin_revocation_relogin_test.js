@@ -55,9 +55,10 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL'); process.exit(1); }, 240000);
     const c = decode(j.idToken);
     return { idToken: j.idToken, uid: c.user_id || c.sub, authTime: c.auth_time, role: c.role, userId: c.userId, verifyMs };
   };
-  // Écriture users/{id} (champ neutre, hors pin/role/rank/roleId) avec le jeton : vraies règles.
+  // Écriture users/{id} (champ « pseudo » : modifiable sur SA fiche depuis la
+  // phase A, hors pin/role/rank/roleId) avec le jeton : vraies règles.
   const write = async (s, id, v) => {
-    const res = await fetch(FS_BASE + 'users/' + id + '?updateMask.fieldPaths=secProbe&currentDocument.exists=true', { method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + s.idToken }, body: JSON.stringify({ fields: { secProbe: { integerValue: String(v) } } }) });
+    const res = await fetch(FS_BASE + 'users/' + id + '?updateMask.fieldPaths=pseudo&currentDocument.exists=true', { method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + s.idToken }, body: JSON.stringify({ fields: { pseudo: { stringValue: 'sonde-' + v } } }) });
     return res.status === 200 ? 'ok' : (res.status === 403 ? 'denied' : 'HTTP ' + res.status);
   };
   // Même session côté fonctions (même auth_time) : contrôlée par _assertPinSession.

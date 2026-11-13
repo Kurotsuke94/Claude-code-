@@ -261,12 +261,24 @@ service cloud.firestore {
       // Administrateur compris, ne peut les écrire directement.
       // Responsable/Admin : autres champs des fiches de l'équipe. Utilisateur
       // PIN (session valide) : SA fiche uniquement. Session anonyme : refusée.
+      // Sécurisation phase A : sur SA fiche, un utilisateur PIN ne modifie
+      // QUE sa photo (avatarUrl) et son pseudo — liste blanche. Les champs
+      // de gestion (name, active, archived, disabled, color, email,
+      // planningOrder…) restent réservés aux responsables / administrateurs.
+      // Le nom sert d'identité ailleurs (affectations, notifications
+      // personnelles, alertes) : un technicien ne peut donc plus prendre le
+      // nom d'un collègue. Écrivains recensés : settings.js (avatar, pseudo ;
+      // nom réservé aux responsables), admin.js et planning.js (responsables).
       allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId'])
         && (
           isResponsableOrAdmin()
           || (
             pinSessionValid()
             && request.auth.token.userId == userId
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['avatarUrl', 'pseudo'])
+            && request.resource.data.get('pseudo', '') is string
+            && request.resource.data.get('pseudo', '').size() <= 60
+            && request.resource.data.get('avatarUrl', '') is string
           )
         );
       allow delete: if isAdmin();
@@ -679,9 +691,75 @@ service cloud.firestore {
       allow read, create, delete: if true;
     }
 
-    // ── NOTIFICATIONS ────────────────────────────────────────────────────────
+    // ── NOTIFICATIONS (Centre d'informations) — sécurisation phase A ────────
+    // Destinataire : userId = NOM de l'utilisateur (filtrage côté
+    // application, app.js:onUpdate) ou 'all' (« pour tous »).
+    // Écrivains : navigateurs (db.js:createNotification — annonces, stock
+    // faible, badges, versions, interventions, ancien moteur d'alertes) et
+    // serveur (alerts-v2.js, surconsommation — Admin SDK, hors règles).
+    // LECTURE INCHANGÉE (écouteur global de l'application ; createNotification
+    // relit la clé avant de l'écrire).
+    //   • Création : session applicative valide (PIN ou Administrateur),
+    //     schéma contrôlé, toujours non lue / non archivée, date serveur.
+    //   • Notification PERSONNELLE : seul son destinataire (nom de SA fiche,
+    //     relu en direct — non modifiable par lui, voir users) la marque lue,
+    //     l'archive ou la supprime ; Administrateur : idem.
+    //   • Notification « pour tous » : l'état lu / archivé est PERSONNEL
+    //     (readBy / archivedBy : chacun n'y ajoute QUE son identifiant) ;
+    //     personne ne change l'état des autres ; suppression réservée aux
+    //     responsables et administrateurs.
+    //   • Responsable (rôle relu en direct) / Administrateur : suppression
+    //     (gestion).
+    function notifCreateOk(d) {
+      return d.keys().hasOnly(['type', 'level', 'title', 'description', 'icon', 'author', 'userId', 'data', 'read', 'archived', 'createdAt'])
+          && d.userId is string && d.userId.size() > 0 && d.userId.size() <= 120
+          && d.get('type', '') is string && d.get('type', '').size() <= 40
+          && (d.get('level', null) == null || (d.level is string && d.level.size() <= 20))
+          && d.get('title', '') is string && d.get('title', '').size() <= 300
+          && d.get('description', '') is string && d.get('description', '').size() <= 2000
+          && (d.get('icon', null) == null || (d.icon is string && d.icon.size() <= 40))
+          && d.get('author', '') is string && d.get('author', '').size() <= 200
+          && (!('data' in d) || (d.data is map && d.data.size() <= 20))
+          && d.read == false
+          && d.archived == false
+          && d.createdAt == request.time;
+    }
+    // Identifiant personnel dans readBy / archivedBy : identifiant de fiche
+    // (jeton PIN) ou uid de l'Administrateur — jamais fourni par le client.
+    function notifReaderKey() {
+      return isAdmin() ? request.auth.uid : request.auth.token.userId;
+    }
+    function notifIsRecipient(n) {
+      return n.userId != 'all'
+          && (isAdmin()
+              || (pinSessionValid()
+                  && n.userId == get(/databases/$(database)/documents/users/$(request.auth.token.userId)).data.get('name', '')));
+    }
+    function notifAddsOnlyMe(field) {
+      let before = resource.data.get(field, []);
+      let after = request.resource.data.get(field, []);
+      return after is list
+          && after.size() <= before.size() + 1
+          && after.toSet().size() == after.size()
+          && after.hasAll(before)
+          && after.toSet().difference(before.toSet()).hasOnly([notifReaderKey()]);
+    }
     match /notifications/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if true;
+      allow create: if isAppUser() && notifCreateOk(request.resource.data);
+      allow update: if (
+          notifIsRecipient(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'archived'])
+          && request.resource.data.read is bool
+          && request.resource.data.archived is bool
+        ) || (
+          resource.data.userId == 'all'
+          && isAppUser()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy', 'archivedBy'])
+          && notifAddsOnlyMe('readBy')
+          && notifAddsOnlyMe('archivedBy')
+        );
+      allow delete: if isLiveResponsableOrAdmin() || notifIsRecipient(resource.data);
     }
 
     // ── BADGES ───────────────────────────────────────────────────────────────
@@ -771,10 +849,67 @@ service cloud.firestore {
       allow create, update, delete: if isAuthenticated();
     }
 
-    // ── ALERTES DÉCLENCHÉES ──────────────────────────────────────────────────
-    // batch.delete pour purger les anciennes alertes
+    // ── ALERTES DÉCLENCHÉES — ANCIEN MOTEUR (alerts-engine.js) ──────────────
+    // Sécurisation phase A. batch.delete (clearTodayAlerts) : responsables et
+    // administrateurs uniquement.
+    // Le moteur tourne dans le navigateur de chaque utilisateur connecté :
+    // une alerte = un document {ruleId}_{dateKey} (db.js:createTriggeredAlert,
+    // set fusionné), résolue (resolveTriggeredAlert) ou acquittée
+    // (acknowledgeAlert). LECTURE INCHANGÉE.
+    //   • Création / redéclenchement : session applicative valide ; la règle
+    //     alert_rules/{ruleId} doit EXISTER, être active, et l'alerte en
+    //     reprendre le nom et le niveau ; schéma contrôlé ; date du jour
+    //     (± 1 jour : fuseau horaire) ; horodatage serveur.
+    //   • Résolution : uniquement status → 'resolved' + resolvedAt serveur.
+    //   • Acquittement : uniquement acknowledged → true.
+    //   • Suppression : responsables (rôle relu en direct) et administrateurs.
+    function alertDayKey(t) {
+      return string(t.year()) + '-' + (t.month() < 10 ? '0' : '') + string(t.month()) + '-' + (t.day() < 10 ? '0' : '') + string(t.day());
+    }
+    function legacyAlertDateOk(k) {
+      return k == alertDayKey(request.time)
+          || k == alertDayKey(request.time + duration.value(1, 'd'))
+          || k == alertDayKey(request.time - duration.value(1, 'd'));
+    }
+    function legacyAlertLevel(r) {
+      return r.get('level', null) in ['info', 'warning', 'important', 'critical'] ? r.level : 'warning';
+    }
+    function legacyAlertOk(docId, d) {
+      let rulePath = /databases/$(database)/documents/alert_rules/$(d.ruleId);
+      return d.keys().hasOnly(['ruleId', 'ruleName', 'level', 'message', 'kind', 'location', 'dateKey', 'acknowledged', 'status', 'ts', 'resolvedAt'])
+          && d.ruleId is string && d.ruleId.size() > 0 && d.ruleId.size() <= 128
+          && d.dateKey is string && d.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+          && docId == d.ruleId + '_' + d.dateKey
+          && legacyAlertDateOk(d.dateKey)
+          && d.message is string && d.message.size() <= 1000
+          && d.kind in ['checklist', 'planning', 'missions', 'tech', 'generic']
+          && d.location is string && d.location.size() <= 40
+          && d.acknowledged == false
+          && d.status == 'active'
+          && d.ts == request.time
+          && exists(rulePath)
+          && get(rulePath).data.get('active', true) != false
+          && d.ruleName == get(rulePath).data.get('name', null)
+          && d.level == legacyAlertLevel(get(rulePath).data);
+    }
     match /triggered_alerts/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if true;
+      allow create: if isAppUser()
+        && legacyAlertOk(docId, request.resource.data)
+        && !('resolvedAt' in request.resource.data);
+      allow update: if isAppUser() && (
+          // redéclenchement (même document, set fusionné du moteur)
+          (legacyAlertOk(docId, request.resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ruleName', 'level', 'message', 'kind', 'location', 'acknowledged', 'status', 'ts']))
+          // résolution automatique
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedAt'])
+            && request.resource.data.status == 'resolved'
+            && request.resource.data.resolvedAt == request.time)
+          // acquittement
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acknowledged'])
+            && request.resource.data.acknowledged == true)
+        );
+      allow delete: if isLiveResponsableOrAdmin();
     }
 
     // ══ CONFIGURATION DES ALERTES — moteur v2 (functions/alerts-v2.js) ══════

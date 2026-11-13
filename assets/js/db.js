@@ -2750,7 +2750,41 @@
     return _unsub.notifications;
   }
 
+  // Sécurisation phase A (firestore.rules, notifications) :
+  //   • création réservée à une session applicative (PIN ou Administrateur) —
+  //     sans elle (session anonyme avant le PIN), rien n'est tenté ;
+  //   • notification « pour tous » (userId 'all') : l'état lu / archivé est
+  //     PERSONNEL — chacun ajoute son identifiant à readBy / archivedBy, sans
+  //     jamais modifier l'état des autres ; « supprimer » la masque pour soi ;
+  //   • notification personnelle : lue / archivée / supprimée par son
+  //     destinataire (règles : nom de SA fiche).
+  // Identifiant personnel = celui que vérifient les règles : identifiant de
+  // fiche (session PIN) ou uid de l'Administrateur.
+  function notifReaderKey() {
+    const st = (window.MX && window.MX.state) || {};
+    if (st.currentUser && st.currentUser.id) return st.currentUser.id;
+    if (st.adminUser && typeof auth !== 'undefined' && auth.currentUser) return auth.currentUser.uid;
+    return null;
+  }
+  function _isBroadcast(n) { return !!n && n.userId === 'all'; }
+  // État vu par l'utilisateur courant (lu / archivé) d'une notification brute.
+  function notifStateFor(n, key) {
+    if (!_isBroadcast(n)) return { read: n.read === true, archived: n.archived === true };
+    const rb = Array.isArray(n.readBy) ? n.readBy : [];
+    const ab = Array.isArray(n.archivedBy) ? n.archivedBy : [];
+    return {
+      read: n.read === true || (!!key && rb.indexOf(key) >= 0),
+      archived: n.archived === true || (!!key && ab.indexOf(key) >= 0),
+    };
+  }
+  async function _notifDoc(id, n) {
+    if (n && n.userId) return n;
+    const snap = await R_NOTIFS().doc(id).get();
+    return snap.exists ? snap.data() : null;
+  }
+
   async function createNotification(data) {
+    if (!notifReaderKey()) return; // aucune session applicative : refusé par les règles
     const { key, ...rest } = data;
     if (key) {
       const ref = R_NOTIFS().doc(key);
@@ -2762,28 +2796,68 @@
     }
   }
 
-  async function markNotificationRead(id) {
-    await R_NOTIFS().doc(id).update({ read: true });
+  // n (facultatif) : la notification déjà en mémoire, pour éviter une relecture.
+  async function markNotificationRead(id, n) {
+    const d = await _notifDoc(id, n);
+    if (!d) return;
+    if (_isBroadcast(d)) {
+      const k = notifReaderKey();
+      if (!k) return;
+      await R_NOTIFS().doc(id).update({ readBy: FV.arrayUnion(k) });
+    } else {
+      await R_NOTIFS().doc(id).update({ read: true });
+    }
   }
 
+  // userId : NOM du destinataire des notifications personnelles (même
+  // identification que le filtre app.js:onUpdate — nom du technicien, ou
+  // préfixe de l'e-mail pour l'Administrateur) ; null : « pour tous » seules.
+  // Échec : erreur de la première écriture refusée, avec failed / total.
   async function markAllNotificationsRead(userId) {
-    const snap = await R_NOTIFS().where('read', '==', false).get();
-    const toMark = snap.docs.filter(d => {
-      const uid = d.data().userId;
-      return uid === userId || uid === 'all';
+    const k = notifReaderKey();
+    // Mêmes notifications que l'écouteur (150 plus récentes) : les « pour
+    // tous » restent read == false (état personnel dans readBy), une requête
+    // sur read == false grossirait sans fin. Écritures INDIVIDUELLES (pas de
+    // lot) : chaque requête reste sous la limite d'accès des règles.
+    const snap = await R_NOTIFS().orderBy('createdAt', 'desc').limit(150).get();
+    const ops = [];
+    snap.docs.forEach(d => {
+      const n = d.data();
+      if (_isBroadcast(n)) {
+        const s = k ? notifStateFor(n, k) : null;
+        if (s && !s.read && !s.archived) ops.push(d.ref.update({ readBy: FV.arrayUnion(k) }));
+      } else if (userId && n.userId === userId && n.read !== true && n.archived !== true) {
+        ops.push(d.ref.update({ read: true }));
+      }
     });
-    if (!toMark.length) return;
-    const batch = db.batch();
-    toMark.forEach(d => batch.update(d.ref, { read: true }));
-    await batch.commit();
+    const res = await Promise.allSettled(ops);
+    const failed = res.filter(r => r.status === 'rejected');
+    if (failed.length) {
+      const e = failed[0].reason || new Error('échec');
+      e.failed = failed.length;
+      e.total = ops.length;
+      throw e;
+    }
+    return { total: ops.length };
   }
 
-  async function deleteNotification(id) {
+  async function deleteNotification(id, n) {
+    const d = await _notifDoc(id, n);
+    if (!d) return;
+    if (_isBroadcast(d)) return archiveNotification(id, d); // masquée pour soi seulement
     await R_NOTIFS().doc(id).delete();
   }
 
-  async function archiveNotification(id) {
-    await R_NOTIFS().doc(id).update({ archived: true });
+  async function archiveNotification(id, n) {
+    const d = await _notifDoc(id, n);
+    if (!d) return;
+    if (_isBroadcast(d)) {
+      const k = notifReaderKey();
+      if (!k) return;
+      await R_NOTIFS().doc(id).update({ archivedBy: FV.arrayUnion(k) });
+    } else {
+      await R_NOTIFS().doc(id).update({ archived: true });
+    }
   }
 
   // ── BIBLE ARTICLES (one-time read for admin stats) ──
@@ -3767,7 +3841,7 @@
     initDefaultBadges,
     listenNotifications, createNotification,
     markNotificationRead, markAllNotificationsRead,
-    deleteNotification, archiveNotification,
+    deleteNotification, archiveNotification, notifReaderKey, notifStateFor,
     listenRoles, addRole, updateRole, deleteRole,
     listenAlertRules, addAlertRule, updateAlertRule, deleteAlertRule,
     listenTriggeredAlerts, createTriggeredAlert, resolveTriggeredAlert, acknowledgeAlert, clearTodayAlerts,

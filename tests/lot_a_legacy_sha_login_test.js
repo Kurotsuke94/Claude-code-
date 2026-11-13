@@ -238,7 +238,9 @@ const WRONG = '0000';
     await chk('8.5 Technicien : s\'attribuer le rôle responsable REFUSÉ', () => assertFails(tech.firestore().collection('users').doc(T3.id).update({ role: 'responsable', rank: 'responsable' })));
     await chk('8.6 Technicien : réécrire un champ pin dans users REFUSÉ', () => assertFails(tech.firestore().collection('users').doc(T3.id).update({ pin: 'abc' })));
     await chk('8.7 Technicien : modifier la fiche d\'un autre REFUSÉ', () => assertFails(tech.firestore().collection('users').doc(T1.id).update({ color: 'red' })));
-    await chk('8.8 Technicien : modifier SA fiche (hors rôle/PIN) autorisé', () => assertSucceeds(tech.firestore().collection('users').doc(T3.id).update({ planningOrder: 3 })));
+    // Phase A : sur SA fiche, un technicien ne modifie que pseudo / avatarUrl
+    // (planningOrder, nom, état : responsables et administrateurs).
+    await chk('8.8 Technicien : modifier SA fiche (pseudo) autorisé', () => assertSucceeds(tech.firestore().collection('users').doc(T3.id).update({ pseudo: 'T3' })));
     await chk('8.9 Semaines types : Kevin crée un modèle', () => assertSucceeds(kev.firestore().collection('week_templates').doc('k1').set(tpl)));
     await chk('8.10 Semaines types : Alban lit et modifie', async () => { await assertSucceeds(alb.firestore().collection('week_templates').doc('wt1').get()); await assertSucceeds(alb.firestore().collection('week_templates').doc('wt1').update({ name: 'Semaine A', version: 2 })); });
     await chk('8.11 Semaines types : technicien REFUSÉ (lecture et écriture)', async () => { await assertFails(tech.firestore().collection('week_templates').doc('wt1').get()); await assertFails(tech.firestore().collection('week_templates').doc('t1').set(tpl)); });

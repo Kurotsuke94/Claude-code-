@@ -187,7 +187,7 @@ async function check(label, fn) {
   console.log('\n--- 9. Non-régression des collections voisines (hors phase B) ---');
   await check('9.1 planning_shifts : inchangé (hors phase B)', () => assertSucceeds(jordan.firestore().collection('planning_shifts').doc('s1').set({ code: '1', name: 'Matin', order: 0 })));
   await check('9.2 daily_claims : inchangé (phase C)', () => assertSucceeds(jordan.firestore().collection('daily_claims').doc('2026-11-12').set({ matin: { name: 'Jordan' } }, { merge: true })));
-  await check('9.3 users : modification de sa fiche inchangée (phase A)', () => assertSucceeds(jordan.firestore().collection('users').doc('jordan').update({ color: '#123456' })));
+  await check('9.3 users : modification de sa fiche (pseudo) toujours autorisée — phase A : liste blanche pseudo / avatarUrl', () => assertSucceeds(jordan.firestore().collection('users').doc('jordan').update({ pseudo: 'Jo' })));
   await check('9.4 rvi_config : toujours fermé aux techniciens', () => assertFails(jordan.firestore().collection('rvi_config').doc('2026-11').set({ x: 1 })));
 
   await testEnv.cleanup();

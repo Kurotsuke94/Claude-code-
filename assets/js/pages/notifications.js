@@ -304,9 +304,19 @@
     render();
   }
 
+  // Notification en mémoire (évite une relecture ; « pour tous » : état personnel).
+  function _find(id) {
+    return (MX.state.notifications || []).find(function (x) { return x.id === id; }) || null;
+  }
+
+  // Refus des règles ou connexion perdue : message visible (app.js:actionError).
+  function _fail(what) {
+    return function (e) { if (MX.Notifs && MX.Notifs.actionError) MX.Notifs.actionError(e, what); };
+  }
+
   function _markRead(id) {
-    MX.DB.markNotificationRead(id).catch(function () {});
-    var n = (MX.state.notifications || []).find(function (x) { return x.id === id; });
+    var n = _find(id);
+    MX.DB.markNotificationRead(id, n).catch(_fail('Lecture'));
     if (n) { n.read = true; MX.Notifs && MX.Notifs.updateBell(MX.state.notifications || []); }
     render();
   }
@@ -317,7 +327,7 @@
   }
 
   function _archive(id) {
-    MX.DB.archiveNotification(id).catch(function () {});
+    MX.DB.archiveNotification(id, _find(id)).catch(_fail('Archivage'));
     MX.state.notifications = (MX.state.notifications || []).filter(function (n) { return n.id !== id; });
     MX.Notifs && MX.Notifs.updateBell(MX.state.notifications || []);
     _favIds.delete(id); _saveFavs();
@@ -325,13 +335,19 @@
   }
 
   function _delete(id) {
+    var n = _find(id);
+    // Notification générale (« pour tous ») : seulement retirée de SA liste
+    // (db.js:deleteNotification → archivedBy) ; les autres la voient toujours.
+    var general = !!n && n.userId === 'all';
     MX.showModal(
-      'Supprimer la notification ?',
-      'Cette action est irréversible.',
+      general ? 'Retirer cette notification de votre liste ?' : 'Supprimer la notification ?',
+      general
+        ? 'Notification générale : elle sera retirée de votre liste uniquement. Les autres utilisateurs la verront toujours.'
+        : 'Cette action est irréversible.',
       [
         {
-          label: 'Supprimer', cls: 'danger', fn: function () {
-            MX.DB.deleteNotification(id).catch(function () {});
+          label: general ? 'Retirer' : 'Supprimer', cls: 'danger', fn: function () {
+            MX.DB.deleteNotification(id, n).catch(_fail(general ? 'Retrait' : 'Suppression'));
             MX.state.notifications = (MX.state.notifications || []).filter(function (n) { return n.id !== id; });
             MX.Notifs && MX.Notifs.updateBell(MX.state.notifications || []);
             _favIds.delete(id); _saveFavs();

@@ -120,7 +120,9 @@ async function check(label, fn) {
   await check('6.3 Anonyme : création refusée', () => assertFails(L(anon, 'old2').set({ name: 'x' })));
   await check('6.4 Lecture inchangée (ancien moteur des navigateurs)', () => assertSucceeds(L(unauth).get()));
   await check('6.5 Suppression toujours interdite', () => assertFails(L(kevin).delete()));
-  await check('6.6 triggered_alerts : inchangé (écrit par l\'ancien moteur depuis tout navigateur)', () => assertSucceeds(unauth.firestore().collection('triggered_alerts').doc('t1').set({ a: 1 })));
+  // Sécurisation phase A : triggered_alerts n'est plus ouvert (session
+  // applicative + schéma) — détail : firestore_rules_alerts_notifications_users_test.js.
+  await check('6.6 triggered_alerts : écriture arbitraire sans session refusée (phase A)', () => assertFails(unauth.firestore().collection('triggered_alerts').doc('t1').set({ a: 1 })));
 
   console.log('\n--- 7. Non-régression config ---');
   await check('7.1 Administrateur : config/hotel_config toujours modifiable', () => assertSucceeds(admin.firestore().collection('config').doc('hotel_config').set({ lat: 1 }, { merge: true })));

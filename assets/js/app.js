@@ -2571,9 +2571,31 @@
       }
     }
 
+    // Destinataire des notifications personnelles de la session : nom du
+    // technicien / responsable, ou préfixe de l'e-mail de l'Administrateur.
+    // UNIQUE source pour le filtre (onUpdate) et « Tout marquer comme lu ».
+    function _notifOwner() {
+      const cu = MX.state.currentUser;
+      const ad = MX.state.adminUser;
+      return cu ? cu.name : (ad ? (ad.email || 'admin').split('@')[0] : null);
+    }
+
+    // Écriture refusée (règles Firestore) ou impossible (connexion) : message
+    // compréhensible ; l'écouteur rétablit ensuite l'état réel à l'écran.
+    function actionError(e, what) {
+      console.warn('[Notifs] ' + (what || 'action') + ' :', e);
+      const code = (e && e.code) || '';
+      const part = (e && e.failed && e.total > 1) ? (e.failed + ' notification(s) sur ' + e.total + ' : ') : '';
+      let msg;
+      if (code === 'permission-denied') msg = 'Action refusée : cette notification ne vous appartient pas ou votre session a expiré.';
+      else if (code === 'unavailable' || code === 'deadline-exceeded' || (typeof navigator !== 'undefined' && navigator.onLine === false)) msg = 'Connexion impossible : l\'action n\'a pas été enregistrée. Réessayez.';
+      else msg = 'L\'action n\'a pas pu être enregistrée. Réessayez.';
+      MX.toast && MX.toast((what ? what + ' — ' : '') + part + msg, true);
+    }
+
     function onItemClick(id) {
-      MX.DB.markNotificationRead(id).catch(function(e) { console.warn('[Notifs] markRead error:', e); });
       const n = (MX.state.notifications || []).find(x => x.id === id);
+      MX.DB.markNotificationRead(id, n).catch(function(e) { actionError(e, 'Lecture'); });
       if (n) n.read = true;
       updateBell(MX.state.notifications || []);
       if (_dropOpen) {
@@ -2585,9 +2607,7 @@
     }
 
     function markAllRead() {
-      const cu = MX.state.currentUser;
-      const userId = cu ? cu.name : 'all';
-      MX.DB.markAllNotificationsRead(userId).catch(() => {});
+      MX.DB.markAllNotificationsRead(_notifOwner()).catch(function(e) { actionError(e, 'Tout marquer comme lu'); });
       (MX.state.notifications || []).forEach(n => { n.read = true; });
       updateBell(MX.state.notifications || []);
       _closeDrop();
@@ -2598,12 +2618,18 @@
 
     function onUpdate(allNotifications) {
       // Filter by current user (or 'all' for broadcasts)
-      const cu  = MX.state.currentUser;
-      const ad  = MX.state.adminUser;
-      const uid = cu ? cu.name : (ad ? (ad.email || 'admin').split('@')[0] : null);
-      const notifications = allNotifications.filter(n =>
-        n.userId === 'all' || (uid && n.userId === uid)
-      );
+      const uid = _notifOwner();
+      // Notification « pour tous » : état lu / archivé PERSONNEL (readBy /
+      // archivedBy — sécurisation phase A, voir db.js:notifStateFor).
+      const rk = MX.DB.notifReaderKey ? MX.DB.notifReaderKey() : null;
+      const notifications = allNotifications
+        .filter(n => n.userId === 'all' || (uid && n.userId === uid))
+        .map(n => {
+          if (n.userId !== 'all' || !MX.DB.notifStateFor) return n;
+          const s = MX.DB.notifStateFor(n, rk);
+          return s.archived ? null : Object.assign({}, n, { read: s.read });
+        })
+        .filter(Boolean);
       MX.state.notifications = notifications;
       updateBell(notifications);
       if (MX.state.currentPage === 'notifs' && MX.Pages.Notifications) {
@@ -2917,7 +2943,7 @@
         setTimeout(function() { el.remove(); }, 400);
       }
       _stopCriticalVibration();
-      if (id) MX.DB && MX.DB.markNotificationRead && MX.DB.markNotificationRead(id).catch(function(e) { console.warn('[Notifs] markRead error:', e); });
+      if (id) MX.DB && MX.DB.markNotificationRead && MX.DB.markNotificationRead(id).catch(function(e) { actionError(e, 'Lecture'); });
     }
 
     // ── DND check ──
@@ -3028,7 +3054,7 @@
       _catColor, _catIcon, _fmtDate,
       push, showFloat, closeFloat, flashBell, playSound,
       getSoundPrefs, saveSoundPrefs, checkNewAlerts,
-      showFullscreenAlert, closeFullscreenAlert,
+      showFullscreenAlert, closeFullscreenAlert, actionError,
     };
   })();
 

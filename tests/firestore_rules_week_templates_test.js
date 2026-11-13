@@ -115,7 +115,9 @@ function tpl(over) {
   const users = (ctx) => ctx.firestore().collection('users');
   await check('6.1 Technicien : se promouvoir responsable (role) REFUSÉ', () => assertFails(users(jordan).doc('jordan').update({ role: 'responsable' })));
   await check('6.2 Technicien : changer son rank REFUSÉ', () => assertFails(users(jordan).doc('jordan').update({ rank: 'responsable' })));
-  await check('6.3 Technicien : modifier sa propre fiche (couleur) autorisé', () => assertSucceeds(users(jordan).doc('jordan').update({ color: '#22C55E' })));
+  // Phase A : sur sa fiche, un technicien ne modifie plus que pseudo / avatarUrl
+  // (couleur, nom, état : responsables et administrateurs).
+  await check('6.3 Technicien : modifier sa propre fiche (pseudo) autorisé', () => assertSucceeds(users(jordan).doc('jordan').update({ pseudo: 'Jo' })));
   await check('6.4 Technicien : modifier la fiche d\'un autre REFUSÉ', () => assertFails(users(jordan).doc('kevin').update({ color: '#000000' })));
   await check('6.5 Session anonyme : modifier une fiche REFUSÉ (autorisé avant)', () => assertFails(users(anon).doc('jordan').update({ role: 'responsable' })));
   await check('6.6 Responsable : modifier une fiche de l\'équipe autorisé', () => assertSucceeds(users(kevin).doc('jordan').update({ color: '#3B82F6' })));
@@ -152,7 +154,7 @@ function tpl(over) {
   await check('9.2 Session PIN de 29 jours : autorisée', () => assertSucceeds(col(ctxPin('pinuser_kevin__29', 'kevin', 'responsable', NOW_S - 29 * 24 * 3600)).doc('t0').get()));
   await seed('users_private', 'alban', { pin: 'hashA', devices: { 'pinuser_alban': 1, 'pinuser_alban__ancien': 1 }, sessionsValidAfter: NOW_S + 5 });
   await check('9.3 Révocation de TOUTES les sessions (setUserRole) : jeton antérieur REFUSÉ immédiatement', () => assertFails(col(alban).doc('t0').get()));
-  await check('9.4 …y compris pour modifier sa propre fiche', () => assertFails(users(alban).doc('alban').update({ color: '#000000' })));
+  await check('9.4 …y compris pour modifier sa propre fiche', () => assertFails(users(alban).doc('alban').update({ pseudo: 'x' })));
   await check('9.5 Nouvelle connexion après la révocation : autorisée', () => assertSucceeds(col(ctxPin('pinuser_alban', 'alban', 'responsable', NOW_S + 6)).doc('t0').get()));
   await seed('users_private', 'kevin', { devices: { 'pinuser_kevin': 1, 'pinuser_kevin__tablette': 1, 'pinuser_kevin__phone': 1, 'pinuser_kevin__vieux': 1 }, devicesValidAfter: { 'pinuser_kevin__tablette': NOW_S + 5 } });
   await check('9.6 Fin de session d\'UN appareil (endSession) : cet appareil REFUSÉ', () => assertFails(col(ctxPin('pinuser_kevin__tablette', 'kevin', 'responsable', NOW_S)).doc('t0').get()));
@@ -163,11 +165,11 @@ function tpl(over) {
   const ghost = ctxPin('pinuser_fantome', 'fantome', 'responsable', NOW_S);
   await check('10.1 users_private ABSENT : lecture semaines types REFUSÉE (pinSessionValid)', () => assertFails(col(ghost).doc('t0').get()));
   await check('10.2 users_private ABSENT : création de semaine type REFUSÉE', () => assertFails(col(ghost).doc('g1').set(tpl())));
-  await check('10.3 users_private ABSENT : modifier sa propre fiche REFUSÉ', () => assertFails(users(ghost).doc('fantome').update({ color: '#111111' })));
+  await check('10.3 users_private ABSENT : modifier sa propre fiche REFUSÉ', () => assertFails(users(ghost).doc('fantome').update({ pseudo: 'x' })));
   await check('10.4 users_private ABSENT : créer sa fiche privée REFUSÉ', () => assertFails(priv(ghost).doc('fantome').set({ pin: 'x' })));
   const unknownDev = ctxPin('pinuser_jordan__inconnu', 'jordan', 'technicien', NOW_S);
-  await check('10.4b Appareil NON enregistré (fiche privée présente) : modifier sa propre fiche REFUSÉ', () => assertFails(users(unknownDev).doc('jordan').update({ color: '#333333' })));
-  await check('10.4c …le même utilisateur depuis son appareil enregistré : autorisé', () => assertSucceeds(users(jordan).doc('jordan').update({ color: '#333334' })));
+  await check('10.4b Appareil NON enregistré (fiche privée présente) : modifier sa propre fiche REFUSÉ', () => assertFails(users(unknownDev).doc('jordan').update({ pseudo: 'x' })));
+  await check('10.4c …le même utilisateur depuis son appareil enregistré : autorisé', () => assertSucceeds(users(jordan).doc('jordan').update({ pseudo: 'Jo2' })));
   const unknownResp = ctxPin('pinuser_kevin__inconnu', 'kevin', 'responsable', NOW_S);
   await check('10.4d Appareil NON enregistré (responsable) : création de semaine type REFUSÉE', () => assertFails(col(unknownResp).doc('u1').set(tpl())));
   const expired = ctxPin('pinuser_kevin__vieux', 'kevin', 'responsable', NOW_S - 31 * 24 * 3600);
@@ -175,7 +177,7 @@ function tpl(over) {
   for (const [lbl, c, id] of [['expirée (31 jours)', expired, 'kevin'], ['révoquée (changement de rôle)', revoked, 'alban']]) {
     await check('10.5 Session ' + lbl + ' : création de semaine type REFUSÉE', () => assertFails(col(c).doc('x-' + id).set(tpl())));
     await check('10.6 Session ' + lbl + ' : modification de semaine type REFUSÉE', () => assertFails(col(c).doc('t0').update({ active: false })));
-    await check('10.7 Session ' + lbl + ' : modifier sa propre fiche REFUSÉ', () => assertFails(users(c).doc(id).update({ color: '#222222' })));
+    await check('10.7 Session ' + lbl + ' : modifier sa propre fiche REFUSÉ', () => assertFails(users(c).doc(id).update({ pseudo: 'x' })));
     await check('10.8 Session ' + lbl + ' : modifier un rôle REFUSÉ', () => assertFails(users(c).doc('jordan').update({ role: 'responsable' })));
     await check('10.9 Session ' + lbl + ' : écrire users_private REFUSÉ', () => assertFails(priv(c).doc(id).set({ pin: 'x' }, { merge: true })));
   }

@@ -272,12 +272,18 @@
     const nameEl  = document.getElementById('stt-name');
     const pseudoEl = document.getElementById('stt-pseudo');
     if (!nameEl) return;
-    const name   = nameEl.value.trim();
+    // Sécurisation phase A (firestore.rules, users) : sur sa propre fiche, un
+    // technicien ne modifie que son pseudo et sa photo ; le nom (identité
+    // utilisée par les affectations et les notifications) est réservé aux
+    // responsables et administrateurs.
+    const canRename = !!(MX.Auth.canSeeAll && MX.Auth.canSeeAll());
+    const name   = canRename ? nameEl.value.trim() : cu.name;
     const pseudo = pseudoEl ? pseudoEl.value.trim() : '';
     if (!name) return MX.toast('Le nom ne peut pas être vide', true);
+    if (pseudo.length > 60) return MX.toast('Le pseudo est limité à 60 caractères', true);
     try {
       MX.syncStart && MX.syncStart();
-      await MX.DB.updateUser(cu.id, { name, pseudo });
+      await MX.DB.updateUser(cu.id, canRename ? { name, pseudo } : { pseudo });
       const u = (MX.state.users || []).find(u => u.id === cu.id);
       if (u) { u.name = name; u.pseudo = pseudo; }
       cu.name = name; cu.pseudo = pseudo;
@@ -445,11 +451,12 @@
         <div class="stt-field-group">
           <div class="form-group">
             <label>Nom complet</label>
-            <input type="text" id="stt-name" class="fi" value="${MX.esc(cu.name)}" placeholder="Nom complet">
+            <input type="text" id="stt-name" class="fi" value="${MX.esc(cu.name)}" placeholder="Nom complet"${(MX.Auth.canSeeAll && MX.Auth.canSeeAll()) ? '' : ' readonly aria-readonly="true" title="Modifiable par un responsable"'}>
+            ${(MX.Auth.canSeeAll && MX.Auth.canSeeAll()) ? '' : '<div style="font-size:11px;color:var(--text3);margin-top:4px">Modifiable par un responsable</div>'}
           </div>
           <div class="form-group">
             <label>Pseudo <span style="color:var(--text3);font-size:10px">(optionnel)</span></label>
-            <input type="text" id="stt-pseudo" class="fi" value="${MX.esc(fullUser.pseudo || '')}" placeholder="Surnom affiché">
+            <input type="text" id="stt-pseudo" class="fi" value="${MX.esc(fullUser.pseudo || '')}" placeholder="Surnom affiché" maxlength="60">
           </div>
           <div class="form-group">
             <label>Couleur personnelle</label>

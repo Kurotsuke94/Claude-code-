@@ -79,8 +79,10 @@ const OWNER = 'keyzeur94460@hotmail.fr';
 
   console.log('\n--- 3. Technicien et Responsable ne peuvent pas s\'attribuer de droits ---');
   await check('3.1 Technicien : s\'attribuer le rôle responsable REFUSÉ', () => assertFails(P.technicien.firestore().collection('users').doc('jordan').update({ role: 'responsable', rank: 'responsable' })));
-  await check('3.2 Technicien : écrire un champ mxAdmin / admin dans sa fiche ne donne aucun droit (refusé pour roles ensuite)', async () => {
-    await assertSucceeds(P.technicien.firestore().collection('users').doc('jordan').update({ mxAdmin: true, admin: true }));
+  // Phase A : sur sa fiche, un technicien n'écrit plus que pseudo / avatarUrl —
+  // l'écriture elle-même est désormais refusée (et ne donnerait aucun droit).
+  await check('3.2 Technicien : écrire un champ mxAdmin / admin dans sa fiche REFUSÉ et ne donne aucun droit (refusé pour roles ensuite)', async () => {
+    await assertFails(P.technicien.firestore().collection('users').doc('jordan').update({ mxAdmin: true, admin: true }));
     await assertFails(P.technicien.firestore().collection('roles').doc('r1').update({ name: 'Y' }));
   });
   await check('3.3 Kevin : modifier le rôle d\'un technicien directement REFUSÉ', () => assertFails(P.responsableKevin.firestore().collection('users').doc('jordan').update({ role: 'responsable' })));
