@@ -164,11 +164,15 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   const rt = await attempt(J.page, 'return await MX.Pages.PMP._deleteEquipmentSafely(a);', 'eqT');
   const sT = await missionsState('eqT', 21);
   const intsT = (await adb.collection('pmp_interventions').where('equipmentId', '==', 'eqT').get()).docs.map(d => d.data());
-  ok('3.1 Technicien : 21 missions refusées (motif enregistré), aucune modifiée, ÉQUIPEMENT CONSERVÉ', rt.ok && rt.r.equipmentDeleted === false && rt.r.missions.failed.length === 21 && rt.r.missions.failed.every(f => f.code === 'permission-denied') && sT.trashed === 0 && (await doc('pmp_equipments', 'eqT')) !== null, { r: rt.r && rt.r.missions, sT });
-  ok('3.1b Arrêt à la première étape refusée : interventions et plan PMP NON mis en corbeille (aucun état incohérent)', intsT.every(i => !i.inTrash) && !(await doc('pmp_plans', 'eqT_plan')).inTrash && rt.r.interventions.done === 0 && rt.r.plans.done === 0, { done: rt.r && rt.r.interventions });
+  // Phase D2-B1 : un technicien ne peut plus LIRE les interventions PMP d'un
+  // équipement (seulement les siennes) : le refus intervient dès la première
+  // lecture, avant toute écriture — même invariant : rien modifié, équipement conservé.
+  const deniedEarly = (x) => !x.ok && /permission-denied/.test(x.code);
+  ok('3.1 Technicien : refusé par le serveur (lecture PMP refusée dès D2-B1, ou 21 missions refusées), aucune modifiée, ÉQUIPEMENT CONSERVÉ', (deniedEarly(rt) || (rt.ok && rt.r.equipmentDeleted === false && rt.r.missions.failed.length === 21 && rt.r.missions.failed.every(f => f.code === 'permission-denied'))) && sT.trashed === 0 && (await doc('pmp_equipments', 'eqT')) !== null, { rt: rt.ok ? rt.r.missions : rt.code, sT });
+  ok('3.1b Arrêt à la première étape refusée : interventions et plan PMP NON mis en corbeille (aucun état incohérent)', intsT.every(i => !i.inTrash) && !(await doc('pmp_plans', 'eqT_plan')).inTrash && (deniedEarly(rt) || (rt.r.interventions.done === 0 && rt.r.plans.done === 0)), { done: rt.r && rt.r.interventions });
   await adb.collection('users').doc('kevin').set({ role: 'technicien', rank: 'utilisateur' }, { merge: true });
   const rd = await attempt(R.page, 'return await MX.Pages.PMP._deleteEquipmentSafely(a);', 'eqT');
-  ok('3.2 Responsable rétrogradé (interface encore « responsable ») : refusé par le serveur, rien modifié, équipement conservé', rd.ok && rd.r.equipmentDeleted === false && rd.r.missions.failed.length === 21 && (await missionsState('eqT', 21)).trashed === 0 && (await doc('pmp_equipments', 'eqT')) !== null, rd.r && rd.r.missions);
+  ok('3.2 Responsable rétrogradé (interface encore « responsable ») : refusé par le serveur, rien modifié, équipement conservé', (deniedEarly(rd) || (rd.ok && rd.r.equipmentDeleted === false && rd.r.missions.failed.length === 21)) && (await missionsState('eqT', 21)).trashed === 0 && (await doc('pmp_equipments', 'eqT')) !== null, rd.r && rd.r.missions);
   await adb.collection('users').doc('kevin').set({ role: 'responsable', rank: 'responsable' }, { merge: true });
   const rk = await attempt(R.page, 'return await MX.Pages.PMP._deleteEquipmentSafely(a);', 'eqT');
   ok('3.3 Après rétablissement du rôle : reprise complète (21 missions), équipement supprimé', rk.ok && rk.r.equipmentDeleted === true && rk.r.missions.done === 21 && (await missionsState('eqT', 21)).trashed === 21, rk.r && rk.r.missions);

@@ -839,3 +839,49 @@ exports.simulateAlertRule = onCall(pinAuth.shared.APP_OPTS, async (request) => {
   if (!rule || typeof rule !== "object") throw new HttpsError("invalid-argument", "Règle manquante.");
   return alertsV2.simulate(db, rule, new Date());
 });
+
+// ── PMP — GÉNÉRATION AUTOMATIQUE CÔTÉ SERVEUR — Phase D2-B1 ────────────────
+// Remplace pmp.js:_checkAndGenerate / _migrateLegacyEquipments (exécutés
+// auparavant par le navigateur de n'importe quel utilisateur). Algorithme,
+// idempotence et correctif d'échéance : functions/pmp-autogen.js.
+// Admin SDK, hors règles : ne dépend d'aucune connexion, d'aucune session PIN
+// ni de l'ouverture de l'application. Exécutions répétées sans doublon
+// (identifiants déterministes créés en transaction) ; un plan en erreur est
+// retenté à l'exécution suivante (et par la reprise du planificateur).
+const pmpAutogen = require("./pmp-autogen");
+const { FieldValue: PmpFieldValue } = require("firebase-admin/firestore");
+exports.pmpAutoGenerate = onSchedule(
+  { schedule: "every 60 minutes", timeZone: "Europe/Paris", region: REGION, retryCount: 2 },
+  async () => {
+    const r = await pmpAutogen.runAutoGeneration(admin.firestore(), PmpFieldValue, new Date());
+    if (r.created.length || r.advanced.length || r.errors.length) {
+      console.log(JSON.stringify({ pmpAutoGenerate: { today: r.today, examined: r.examined, created: r.created, advanced: r.advanced, errors: r.errors } }));
+    }
+    if (r.errors.length) throw new Error("pmpAutoGenerate : " + r.errors.length + " plan(s) en erreur");
+    return null;
+  }
+);
+// Équipement de l'intervention qui vient d'être terminée (lastDone / nextDue) :
+// seul chemin d'écriture pour un technicien, désormais sans droit sur
+// pmp_equipments (firestore.rules). Nouvelle tentative automatique en cas
+// d'erreur (retry) : le traitement est idempotent. Créations et suppressions :
+// aucun effet (seule la transition d'un document existant vers 'terminee' compte).
+exports.pmpOnInterventionCompleted = onDocumentWritten(
+  { document: "pmp_interventions/{intId}", region: REGION, retry: true },
+  async event => {
+    const before = event.data.before && event.data.before.exists ? event.data.before.data() : null;
+    const after  = event.data.after  && event.data.after.exists  ? event.data.after.data()  : null;
+    const r = await pmpAutogen.onInterventionCompleted(admin.firestore(), PmpFieldValue, before, after, new Date());
+    if (r.action === "updated") console.log(JSON.stringify({ pmpOnInterventionCompleted: Object.assign({ intId: event.params.intId }, r) }));
+    return null;
+  }
+);
+exports.pmpMigrateLegacy = onSchedule(
+  { schedule: "20 3 * * *", timeZone: "Europe/Paris", region: REGION, retryCount: 2 },
+  async () => {
+    const r = await pmpAutogen.migrateLegacyEquipments(admin.firestore(), PmpFieldValue);
+    if (r.created.length || r.errors.length) console.log(JSON.stringify({ pmpMigrateLegacy: r }));
+    if (r.errors.length) throw new Error("pmpMigrateLegacy : " + r.errors.length + " équipement(s) en erreur");
+    return null;
+  }
+);

@@ -2839,9 +2839,10 @@
           if (eqData) {
             var freq = eqData.frequency || 30;
             nextDue  = _addDaysMM(today, freq);
-            await db.collection('pmp_equipments').doc(intData.equipmentId).update({
-              lastDone: today, nextDue: nextDue, updatedAt: FV.serverTimestamp(),
-            });
+            // Phase D2-B1 : plus d'écriture de l'équipement par le navigateur
+            // (refusée par les règles) — lastDone / nextDue sont posés par la
+            // Cloud Function pmpOnInterventionCompleted à partir de
+            // l'intervention terminée. Lecture conservée pour l'affichage.
           }
         }
       }
@@ -3300,9 +3301,10 @@
         if (eqData) {
           var freq = eqData.frequency || 30;
           nextDue  = _addDaysMM(today, freq);
-          await db.collection('pmp_equipments').doc(raw.equipmentId).update({
-            lastDone: today, nextDue: nextDue, updatedAt: FV.serverTimestamp(),
-          });
+          // Phase D2-B1 : plus d'écriture de l'équipement par le navigateur
+          // (refusée par les règles) — lastDone / nextDue sont posés par la
+          // Cloud Function pmpOnInterventionCompleted à partir de
+          // l'intervention terminée. Lecture conservée pour l'affichage.
         }
       }
       raw.status   = 'terminee';

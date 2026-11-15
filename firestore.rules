@@ -800,27 +800,152 @@ service cloud.firestore {
       allow update: if isLiveResponsableOrAdmin() || (pinSessionValid() && claimsTechOk(false));
     }
 
-    // ── PMP — MAINTENANCE PRÉVENTIVE ─────────────────────────────────────────
-    // pmp_equipments : batch.delete sur suppression équipement — autorisé
-    // (les équipements sont des entrées de configuration, pas des historiques)
+    // ── PMP — MAINTENANCE PRÉVENTIVE — Sécurisation phase D2-B1 ──────────────
+    // Écrivains recensés :
+    //   • responsables / administrateurs : pmp.js (équipements, plans,
+    //     modèles, interventions manuelles, affectation, validation, import,
+    //     suppression d'équipement), org-resp.js (glisser-déposer),
+    //     trash.js / corbeille.js (corbeille, restauration, archivage) ;
+    //   • technicien, sur SES interventions uniquement (mes-missions.js) :
+    //     prise / libération, validation, observations, liste de contrôle,
+    //     photos, commentaires, créneau (jamais l'équipement, voir plus bas) ;
+    //   • génération automatique et migration des anciens équipements : Cloud
+    //     Functions planifiées (functions/pmp-autogen.js, Admin SDK, hors
+    //     règles) — plus aucun navigateur ne les exécute.
+    // Aucun accès sans session PIN valide (révocation et appareil vérifiés) ou
+    // administrateur. Aucun bloc joker ne s'applique à ces chemins.
+    function pmpDateOk(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+    function pmpDayTs(s) {
+      let p = s.split('-');
+      return timestamp.date(int(p[0]), int(p[1]), int(p[2]));
+    }
+    function pmpDoneDateOk(v) {
+      return pmpDateOk(v)
+          && pmpDayTs(v) <= request.time + duration.value(2, 'd')
+          && pmpDayTs(v) >= request.time - duration.value(35, 'd');
+    }
+    // Intervention liée à une mission (pmp.js:_assignModal) : la mission
+    // désigne CETTE intervention et est à son nom (ou prise par lui) — cas
+    // d'une mission PMP libre prise par un autre technicien.
+    function pmpLinkedMissionMine(me, intId) {
+      let mid = resource.data.get('missionId', '');
+      let m = (mid is string && mid != '') ? get(/databases/$(database)/documents/missions/$(mid)) : null;
+      return m != null
+          && m.data.get('pmpIntId', '') == intId
+          && (namesOf(m.data.get('assignedTo', '')).hasAny([me]) || m.data.get('takenBy', null) == me);
+    }
+    // Titulaire : technicien désigné (champ technician = nom de SA fiche, relu
+    // en direct, jamais le nom envoyé par le navigateur), technicien qui l'a
+    // prise, ou mission liée à son nom.
+    function pmpIntMine(me, intId) {
+      return me != ''
+          && (resource.data.get('technician', '') == me
+              || resource.data.get('takenBy', null) == me
+              || pmpLinkedMissionMine(me, intId));
+    }
+    // Ajout d'UNE entrée en fin de liste (arrayUnion), entrées existantes
+    // intactes, auteur = sa fiche.
+    function pmpAppendOk(k, me) {
+      let n = request.resource.data.get(k, []);
+      let p = resource.data.get(k, []);
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([k])
+          || (n is list && p is list && n.size() == p.size() + 1
+              && (p.size() == 0 || n[0:p.size()] == p) && n[p.size()] is map && n[p.size()].get('by', '') == me);
+    }
+    // Photos (pmpPhotos.<avant|pendant|apres>, arrayUnion d'une image) : ajout
+    // seul, une image par écriture, taille bornée.
+    function pmpPhotoCatOk(n, p, c) {
+      let a = n.get(c, []);
+      let b = p.get(c, []);
+      return a == b
+          || (a is list && b is list && a.size() == b.size() + 1 && (b.size() == 0 || a[0:b.size()] == b)
+              && a[b.size()] is string && a[b.size()].size() <= 700000);
+    }
+    function pmpPhotosOk() {
+      let n = request.resource.data.get('pmpPhotos', {});
+      let p = resource.data.get('pmpPhotos', {});
+      return n is map && p is map
+          && n.diff(p).affectedKeys().hasOnly(['avant', 'pendant', 'apres'])
+          && pmpPhotoCatOk(n, p, 'avant') && pmpPhotoCatOk(n, p, 'pendant') && pmpPhotoCatOk(n, p, 'apres');
+    }
+    function pmpTechUpdateOk(intId) {
+      let me = sessName();
+      let d = request.resource.data;
+      let o = resource.data;
+      let df = d.diff(o).affectedKeys();
+      let st0 = o.get('status', '');
+      let closed = st0 == 'terminee' || st0 == 'annulee';
+      let taker0 = o.get('takenBy', null);
+      let taking = df.hasAny(['takenBy']) && d.get('takenBy', null) == me;
+      let releasing = df.hasAny(['takenBy']) && d.get('takenBy', null) == null;
+      return pmpIntMine(me, intId)
+          // Champs du technicien uniquement ; intervention terminée ou
+          // annulée : commentaires, photos et créneau seulement (jamais rouverte).
+          && df.hasOnly(closed ? ['pmpComments', 'pmpPhotos', 'cpSlot']
+                               : ['status', 'doneDate', 'doneBy', 'observations', 'completedChecklist',
+                                  'interventionHistory', 'updatedAt', 'pmpComments', 'pmpPhotos', 'cpSlot',
+                                  'takenBy', 'takenAt'])
+          // Prise : intervention à son nom, libre, à son nom, heure serveur.
+          // Libération : prise par lui, remise à 'planifiee'.
+          && (!df.hasAny(['takenBy', 'takenAt'])
+              || (taking && (taker0 == null || taker0 == '') && o.get('technician', '') == me
+                  && d.get('takenAt', null) == request.time && d.get('status', '') == 'en_cours')
+              || (releasing && taker0 == me && d.get('takenAt', null) == null && d.get('status', '') == 'planifiee'))
+          && (!df.hasAny(['status'])
+              || d.status == 'terminee'
+              || (d.status == 'en_cours' && taking)
+              || (d.status == 'planifiee' && releasing))
+          // Validation : réalisée par lui, date AAAA-MM-JJ récente (35 jours
+          // au plus : validation hors ligne synchronisée plus tard ; jamais
+          // dans le futur au-delà du décalage horaire) — c'est cette date que
+          // la Cloud Function reporte sur l'équipement et le plan.
+          && (!df.hasAny(['status']) || d.status != 'terminee'
+              || (d.get('doneBy', '') == me && pmpDoneDateOk(d.get('doneDate', null))))
+          && (!df.hasAny(['doneBy']) || d.doneBy == me)
+          && (!df.hasAny(['doneDate']) || pmpDoneDateOk(d.doneDate))
+          && (!df.hasAny(['updatedAt']) || d.updatedAt == request.time)
+          && (!df.hasAny(['observations']) || d.observations is string)
+          && (!df.hasAny(['completedChecklist']) || d.completedChecklist is map)
+          && (!df.hasAny(['cpSlot']) || d.cpSlot is string)
+          && pmpAppendOk('pmpComments', me)
+          && pmpAppendOk('interventionHistory', me)
+          && (!df.hasAny(['pmpPhotos']) || pmpPhotosOk());
+    }
+    // pmp_equipments : configuration. Suppression (pmp.js:_deleteEquipmentSafely,
+    // après mise en corbeille des éléments liés) : responsables / admin.
+    // AUCUNE écriture technicien : lastDone / nextDue de l'équipement d'une
+    // intervention terminée sont posés par la Cloud Function
+    // pmpOnInterventionCompleted (functions/pmp-autogen.js), à partir de
+    // l'intervention elle-même (équipement, titulaire et validation vérifiés
+    // par les règles ci-dessous) — jamais à partir de valeurs du navigateur.
     match /pmp_equipments/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if isAppUser();
+      allow create, update, delete: if isLiveResponsableOrAdmin();
     }
     // pmp_interventions : PHILOSOPHIE GMAO — historique d'interventions
     // Le JS utilise MX.Trash.sendToTrash() au lieu de .delete().
     // Suppression physique uniquement depuis Corbeille (Admin).
+    // Lecture : responsables / admin ; technicien : SES interventions
+    // (mes-missions.js : where('technician', '==', son nom)).
     match /pmp_interventions/{docId} {
-      allow read, create, update: if true;
+      allow read: if isLiveResponsableOrAdmin()
+                  || (pinSessionValid() && pmpIntMine(sessName(), docId));
+      allow create: if isLiveResponsableOrAdmin();
+      allow update: if isLiveResponsableOrAdmin() || (pinSessionValid() && pmpTechUpdateOk(docId));
       allow delete: if isAdmin();
     }
     // pmp_plans : PHILOSOPHIE GMAO — plans de maintenance = données critiques
     // Suppression physique uniquement depuis Corbeille (Admin).
     match /pmp_plans/{docId} {
-      allow read, create, update: if true;
+      allow read: if isAppUser();
+      allow create, update: if isLiveResponsableOrAdmin();
       allow delete: if isAdmin();
     }
     match /pmp_templates/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if isAppUser();
+      allow create, update, delete: if isLiveResponsableOrAdmin();
     }
 
     // ── STOCK (refonte Stock v2 — droits appliqués CÔTÉ SERVEUR) ─────────────

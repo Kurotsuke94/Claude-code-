@@ -260,92 +260,11 @@
       _rerender();
     }, _fsErr('pmp_plans'));
 
-    setTimeout(_checkAndGenerate, 2500);
-    setTimeout(_migrateLegacyEquipments, 5000);
-  }
-
-  // ── AUTO-GENERATION ───────────────────────────────────────────────────────
-
-  async function _checkAndGenerate() {
-    if (window._pmpGenDone) return;
-    window._pmpGenDone = true;
-    var today       = _today();
-    var activePlans = _pmpPlans.filter(function (p) { return p.status !== 'inactif'; });
-    for (var i = 0; i < activePlans.length; i++) {
-      var plan = activePlans[i];
-      if (!plan.nextDue || plan.nextDue > today) continue;
-      var eq = _pmpEq.find(function (e) { return e.id === plan.equipmentId; });
-      if (eq && eq.status === 'inactif') continue;
-      var existing = _pmpInt.find(function (x) {
-        return x.planId === plan.id && x.dueDate === plan.nextDue &&
-               (x.status === 'planifiee' || x.status === 'en_cours' || x.status === 'en_retard');
-      });
-      if (existing) continue;
-      try {
-        var checklistItems = [];
-        if (plan.templateId) {
-          var tpl = _pmpTpl.find(function (t) { return t.id === plan.templateId; });
-          if (tpl && tpl.items) {
-            checklistItems = tpl.items.map(function (it) { return { text: it.text || it, done: false }; });
-          }
-        }
-        await PMP_DB.int().add({
-          equipmentId:       plan.equipmentId,
-          equipmentName:     plan.equipmentName || (eq && eq.name) || '',
-          planId:            plan.id,
-          planName:          plan.name,
-          type:              (eq && eq.type)    || 'divers',
-          zone:              (eq && eq.zone)    || '',
-          subZone:           (eq && eq.subZone) || '',
-          ref:               (eq && eq.ref)     || '',
-          dueDate:           plan.nextDue,
-          frequency:         plan.frequency || 30,
-          technician:        plan.technician || '',
-          criticite:         (eq && eq.criticite) || 'normale',
-          status:            plan.nextDue < today ? 'en_retard' : 'planifiee',
-          source:            'auto',
-          checklistItems:    checklistItems,
-          estimatedDuration: plan.duration || '',
-          technicalNotes:    plan.technicalNotes || '',
-          templateId:        plan.templateId || '',
-          createdAt:         FV.serverTimestamp(),
-        });
-      } catch (e) {
-        console.warn('[PMP] auto-gen:', e.message);
-      }
-    }
-  }
-
-  // ── MIGRATION LEGACY (v1.0.36 → v1.0.37) ───────────────────────────────
-
-  async function _migrateLegacyEquipments() {
-    if (window._pmpMigrated) return;
-    window._pmpMigrated = true;
-    for (var i = 0; i < _pmpEq.length; i++) {
-      var eq = _pmpEq[i];
-      if (!eq.frequency) continue;
-      var hasPlan = _pmpPlans.some(function (p) { return p.equipmentId === eq.id; });
-      if (hasPlan) continue;
-      try {
-        await PMP_DB.plans().add({
-          equipmentId:    eq.id,
-          equipmentName:  eq.name || '',
-          name:           'Plan de maintenance — ' + (eq.name || ''),
-          frequency:      eq.frequency || 30,
-          duration:       eq.duration || '',
-          technician:     eq.technician || '',
-          templateId:     eq.templateId || '',
-          technicalNotes: eq.technicalNotes || '',
-          lastDone:       eq.lastDone || '',
-          nextDue:        eq.nextDue || '',
-          status:         'actif',
-          createdAt:      FV.serverTimestamp(),
-          createdBy:      'Migration automatique v1.0.37',
-        });
-      } catch (e) {
-        console.warn('[PMP] migrate eq ' + eq.id + ':', e.message);
-      }
-    }
+    // Phase D2-B1 : la génération automatique des interventions et la
+    // migration des anciens équipements ne sont PLUS exécutées par le
+    // navigateur (elles l'étaient par n'importe quel utilisateur, technicien
+    // ou session anonyme compris) : Cloud Functions planifiées
+    // pmpAutoGenerate / pmpMigrateLegacy (functions/pmp-autogen.js).
   }
 
   // ── KPI ──────────────────────────────────────────────────────────────────
@@ -1071,7 +990,6 @@
             await PMP_DB.int().doc(intId).update({ missionId: mRef.id });
           }
           MX.toast('Affecté à ' + tech + ' ✓');
-          window._pmpGenDone = false;
         } catch (e) { MX.toast('Erreur : ' + e.message, true); }
       }},
       { label: 'Annuler', cls: 'cancel' },
@@ -2385,7 +2303,6 @@
         data.createdBy = _author();
         await PMP_DB.plans().add(data);
         MX.toast('Plan créé ✓');
-        window._pmpGenDone = false;
       }
       _planFormMode  = null;
       _planFormDraft = {};
@@ -2913,7 +2830,6 @@
 
       _importResult = { created: created, updated: updated, intCreated: intCreated, absent: absent.length, suggestions: suggestions };
       _importStep = 5;
-      window._pmpGenDone = false;
       _rerender();
       MX.toast('Import terminé : ' + created + ' créé' + (created > 1 ? 's' : '') + ', ' + updated + ' mis à jour ✓');
     } catch (e) {
@@ -3260,7 +3176,7 @@
     _activateNow,
     _assignModal,
     _tplForm, _tplAddItem, _delTpl,
-    _onImportFile, _onImportDrop, _runImport, _resetImport, _setImportUserMap, _downloadTemplate, _createDefaultTpls, _checkAndGenerate,
+    _onImportFile, _onImportDrop, _runImport, _resetImport, _setImportUserMap, _downloadTemplate, _createDefaultTpls,
     getStats: function () {
       var k = _kpiData();
       return { totalEq: k.totalEq, thisMonthCount: k.thisMonthCount, realisees: k.realisees, enRetard: k.enRetard, conformite: k.conformite, nextDue: k.nextDue };
@@ -3275,6 +3191,23 @@
       if (cb) _readyCbs.push(cb);
     },
     isReady: function () { return _ready; },
+    // Phase D2-B1 : changement de session (app.js:_resetPagesForSession).
+    // Les lectures PMP exigent désormais une session valide : des écouteurs
+    // ouverts avant la connexion PIN (Accueil, session anonyme) ont été
+    // refusés et ne reprendraient jamais. Fermeture, remise à zéro, puis
+    // rechargement immédiat avec la nouvelle session si le module était déjà
+    // utilisé, et nouvel affichage de l'Accueil s'il est ouvert.
+    _destroy: function () {
+      var wasLoaded = _loaded;
+      Object.keys(_unsubPmp).forEach(function (k) { try { if (typeof _unsubPmp[k] === 'function') _unsubPmp[k](); } catch (e) {} });
+      _unsubPmp = {};
+      _loaded = false; _ready = false; _gotEq = false; _gotInt = false;
+      _pmpEq = []; _pmpInt = []; _pmpTpl = []; _pmpPlans = [];
+      if (wasLoaded) {
+        _readyCbs.push(function () { try { if (MX.state.currentPage === 'home' && MX.Pages.Home && MX.Pages.Home.render) MX.Pages.Home.render(); } catch (e) {} });
+        _load();
+      }
+    },
     // Détail des interventions PMP en retard — même condition exacte que
     // getStats().enRetard (_kpiData ci-dessus), pour un affichage "Priorités
     // du jour" cliquable sans dupliquer la règle métier.

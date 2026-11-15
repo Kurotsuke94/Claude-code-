@@ -1817,7 +1817,7 @@
   // redessinée pour la nouvelle session (contrôles d'accès de la page compris :
   // une page réservée renvoie vers l'accueil ou affiche « Accès réservé »).
   // Phase D2-A : 'Conso' ajoutée (cso_* exige désormais une session PIN valide).
-  const _SESSION_PAGES = ['OrgResp', 'MesMissions', 'Bible', 'Planning', 'Equipe', 'MxDoc', 'CtaVc', 'HeatingConfig', 'GestSemaine', 'Conso'];
+  const _SESSION_PAGES = ['OrgResp', 'MesMissions', 'Bible', 'Planning', 'Equipe', 'MxDoc', 'CtaVc', 'HeatingConfig', 'GestSemaine', 'Conso', 'PMP'];
   function _resetPagesForSession() {
     const P = MX.Pages || {};
     _SESSION_PAGES.forEach(k => {
