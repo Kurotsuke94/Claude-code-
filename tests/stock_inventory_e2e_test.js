@@ -46,6 +46,8 @@ http.createServer((req, res) => {
   process.env.GCLOUD_PROJECT = PROJECT;
   const admin = require(path.join(FUNCTIONS_DIR, 'node_modules', 'firebase-admin'));
   if (admin.apps.length === 0) admin.initializeApp({ projectId: PROJECT });
+  // A8 : émulateurs locaux (projet demo-*) remis à zéro — suite indépendante de l'ordre d'exécution.
+  await require("./emulator-reset").resetEmulators(PROJECT);
   const adb = admin.firestore();
   const SC = require(path.join(FUNCTIONS_DIR, 'stock-check.js'));
   await adb.collection('config').doc('week').set({ label: 'S', num: 1 });
@@ -112,7 +114,14 @@ http.createServer((req, res) => {
   const boot = async (page) => {
     await page.goto(BASE + '/index.html', { waitUntil: 'load' });
     await page.waitForFunction(() => typeof auth !== 'undefined' && auth.currentUser && window.MX && MX.state && (MX.state.users || []).length >= 4, null, { timeout: 30000 });
-    await page.waitForTimeout(1000);
+    // Fin RÉELLE du démarrage (cause démontrée de l'échec 2.1 / 2.3 en
+    // exécution enchaînée) : la fenêtre « nouvelle version » (showWelcome)
+    // s'affiche 2,5 s après MX.Updates.init(), lui-même appelé à la fin de
+    // init() (app.js). L'ancien délai fixe d'1 s la fermait AVANT son
+    // apparition sur une machine chargée : elle recouvrait ensuite le bouton
+    // « Valider » (appui tactile reçu par la fenêtre, aucun appel réseau).
+    // Signal strict au lieu d'un délai : on attend la fenêtre, puis on la ferme.
+    await page.waitForFunction(() => !!document.getElementById('ver-modal-overlay'), null, { timeout: 30000 });
     await ev(page, () => { const o = document.getElementById('ver-modal-overlay'); if (o) o.remove(); });
   };
   const pinLogin = (page, id, pin) => ev(page, async (a) => {

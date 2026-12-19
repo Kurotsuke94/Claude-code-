@@ -52,5 +52,56 @@ ok('E.5 Valeurs texte ("1" / "5") : faible', SC.isLow({ qty: '1', minQty: '5' })
 ok('E.6 Anciens champs quantity/minStock ignorés (jamais utilisés par le stock)', !SC.isLow({ quantity: 0, minStock: 5 }));
 ok('E.7 maxQty : max, sinon recommandé, sinon 2 × min', SC.maxQty({ maxQty: 20 }) === 20 && SC.maxQty({ recQty: 12 }) === 12 && SC.maxQty({ minQty: 4 }) === 8);
 
+console.log('--- F. Quantité à commander unifiée (Maximum → Recommandé → 2 × Minimum) ---');
+ok('F.1 Maximum seul : 12 − 5 = 7', SC.needQty({ qty: 5, maxQty: 12 }) === 7);
+ok('F.2 Recommandé seul : 10 − 4 = 6', SC.needQty({ qty: 4, recQty: 10 }) === 6);
+ok('F.3 Maximum ET Recommandé : le Maximum l\'emporte (20 − 5 = 15, pas 10 − 5)', SC.needQty({ qty: 5, maxQty: 20, recQty: 10 }) === 15);
+ok('F.4 Ni l\'un ni l\'autre : 2 × Minimum (2 × 3 − 1 = 5)', SC.needQty({ qty: 1, minQty: 3 }) === 5);
+ok('F.5 Stock au-dessus du Maximum : 0, jamais négatif', SC.needQty({ qty: 30, maxQty: 12 }) === 0 && SC.needQty({ qty: 9, minQty: 2 }) === 0);
+ok('F.6 Valeurs texte ("3", "10") et quantité absente', SC.needQty({ qty: '3', maxQty: '10' }) === 7 && SC.needQty({ maxQty: 4 }) === 4);
+ok('F.7 Maximum explicitement 0 : rien à commander', SC.needQty({ qty: 0, maxQty: 0, minQty: 5 }) === 0);
+ok('F.8 Quantité comptée fournie (inventaire) : max − compté', SC.needQty({ qty: 9, maxQty: 10 }, 2) === 8);
+ok('F.9 Article vide / invalide : 0', SC.needQty({}) === 0 && SC.needQty(null) === 0);
+// Même règle que la fonction serveur des inventaires (functions/stock-check.js,
+// maxQtyOf) : fonction extraite du fichier source et comparée sur des cas.
+{
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../functions/stock-check.js'), 'utf8');
+  const fToQty = src.match(/function toQty\(v\)[^\n]*\n/)[0];
+  const fMax = src.match(/function maxQtyOf\(p\) \{[\s\S]*?\n\}\n/)[0];
+  const serverMax = new Function(fToQty + fMax + 'return maxQtyOf;')();
+  const cases = [{ maxQty: 20, recQty: 10, minQty: 3 }, { recQty: 7, minQty: 3 }, { minQty: 4 }, { maxQty: '', recQty: 5 }, { maxQty: null, minQty: 2 }, { maxQty: 0, minQty: 9 }, { maxQty: '15' }, {}];
+  ok('F.10 Même repli que le serveur (functions/stock-check.js maxQtyOf) sur 8 cas', cases.every(p => serverMax(p) === SC.maxQty(p)), cases.map(p => [serverMax(p), SC.maxQty(p)]));
+}
+
+console.log('--- G. Motifs (D6) ---');
+ok('G.1 Liste des motifs', JSON.stringify(SC.REASONS) === JSON.stringify(['Intervention', 'Réception', 'Retour', 'Casse ou perte', 'Autre']));
+ok('G.2 Motif + commentaire', SC.reasonText('Intervention', ' chambre  12 ') === 'Intervention — chambre 12');
+ok('G.3 Motif seul / commentaire seul / rien', SC.reasonText('Retour', '') === 'Retour' && SC.reasonText('', 'Chambre 12') === 'Chambre 12' && SC.reasonText('', '') === '');
+ok('G.4 Motif inconnu ignoré (commentaire seul conservé)', SC.reasonText('<b>x</b>', 'ok') === 'ok');
+ok('G.5 Limité à 200 caractères', SC.reasonText('Autre', 'y'.repeat(500)).length === 200);
+
+console.log('--- H. Numéro de bon de commande ---');
+const num = SC.orderNumber(new Date(2026, 10, 20), 'aB3xZZ9qq');
+ok('H.1 Format CMD-AAMMJJ-XXXX (4 derniers caractères de l\'identifiant)', num === 'CMD-261120-Z9QQ', num);
+ok('H.2 Deux identifiants différents → deux numéros différents le même jour', SC.orderNumber(new Date(2026, 0, 2), 'auto_k9a1') !== SC.orderNumber(new Date(2026, 0, 2), 'auto_k9a2'));
+ok('H.3 Identifiant trop court : aucun numéro (refus explicite)', SC.orderNumber(new Date(), 'ab') === null);
+
+console.log('--- I. Réception de bon de commande ---');
+ok('I.1 Identifiant de mouvement stable', SC.receiptMovementId('o1', 2, 'p9') === 'rcv-o1-2-p9' && SC.receiptMovementId('o1', 2, 'p9') === SC.receiptMovementId('o1', '2', 'p9'));
+ok('I.2 Distinct par réception et par article', new Set([SC.receiptMovementId('o1', 1, 'p1'), SC.receiptMovementId('o1', 2, 'p1'), SC.receiptMovementId('o1', 1, 'p2'), SC.receiptMovementId('o2', 1, 'p1')]).size === 4);
+ok('I.3 Conforme à docIdOk (^[A-Za-z0-9_.:-]{1,200}$)', /^[A-Za-z0-9_.:-]{1,200}$/.test(SC.receiptMovementId('AbC123xyz', 1, 'Zz09')));
+ok('I.4 Identifiants invalides refusés (null)', [SC.receiptMovementId('o/1', 1, 'p'), SC.receiptMovementId('o1', 0, 'p'), SC.receiptMovementId('', 1, 'p'), SC.receiptMovementId('o1', 1, 'p 1'), SC.receiptMovementId('o1', 1, 'x'.repeat(200))].every(v => v === null));
+const oldOrder = { number: 'CMD-001', items: [{ id: 'p1', name: 'A', qty: 1, minQty: 2, recQty: 8, need: 7 }, { id: 'p2', name: 'B', need: '3' }, { id: 'p1', name: 'A', need: 1 }, { name: 'sans id', need: 4 }] };
+const ol = SC.orderLines(oldOrder);
+ok('I.5 Ancien format de bon lu sans modification (doublon fusionné, ligne sans id ignorée)', ol.length === 2 && ol[0].id === 'p1' && ol[0].need === 8 && ol[1].need === 3, ol);
+ok('I.6 Aucun reçu : reste = commandé', JSON.stringify(SC.remainingByProduct(oldOrder)) === '{"p1":8,"p2":3}');
+const partial = Object.assign({}, oldOrder, { receipts: [{ n: 1, kind: 'physical', lines: { p1: 5 } }] });
+ok('I.7 Après une réception partielle (5/8) : reste 3 et 3', JSON.stringify(SC.remainingByProduct(partial)) === '{"p1":3,"p2":3}');
+const over = Object.assign({}, oldOrder, { receipts: [{ n: 1, lines: { p1: 6 } }, { n: 2, lines: { p1: 5, p2: 1 } }] });
+ok('I.8 Reçu au-delà du commandé : reste 0, jamais négatif', SC.remainingByProduct(over).p1 === 0 && SC.remainingByProduct(over).p2 === 2);
+ok('I.9 Clôture administrative : n\'ajoute aucune quantité reçue', JSON.stringify(SC.receivedByProduct({ receipts: [{ n: 1, kind: 'administrative', lines: { p1: 9 } }] })) === '{}');
+ok('I.10 Numéro de réception : 1, puis suivant, et réception en cours conservée', SC.nextReceiptNo({}) === 1 && SC.nextReceiptNo(over) === 3 && SC.nextReceiptNo(Object.assign({}, over, { receiving: { n: 2 } })) === 2);
+ok('I.11 L\'objet bon n\'est jamais modifié par ces calculs', JSON.stringify(oldOrder.items[0]) === '{"id":"p1","name":"A","qty":1,"minQty":2,"recQty":8,"need":7}');
+
 console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');
 process.exit(failures ? 1 : 0);

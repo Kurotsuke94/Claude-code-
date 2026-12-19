@@ -1,17 +1,36 @@
 (function () {
-  // ── Onglet courant (piloté par MX.showOrdersTab depuis la sidebar) ──
+  // ══════════════════════════════════════════════════════════════════════
+  // STOCK — refonte UX (orders.js). Une seule entrée « Stock » dans le menu
+  // latéral ; 3 onglets (+ « Historique » pour les responsables) :
+  //   • Stock      : liste, grands boutons ＋ Entrée / − Sortie, filtres ;
+  //   • Inventaire : états des lieux (zones, scan QR, reprise) ;
+  //   • Commandes  : bon de commande (lignes cochées = le bon), réception ;
+  //   • Historique : mouvements de stock (responsables / administrateurs).
+  // Les types de mouvement enregistrés (ajout / retrait / correction /
+  // inventaire), les collections et les règles Firestore sont INCHANGÉS.
+  // ══════════════════════════════════════════════════════════════════════
+
+  // ── Onglet courant (piloté par MX.showOrdersTab et les onglets de page) ──
   let _tab = 'articles';
 
-  // ── Filtres / recherche (onglets Produits / À commander) ──
-  let _filter  = 'all';
-  let _search  = '';
-  let _sel     = new Set();
-  let _pdfInc  = { rupture: true, seuil: true, sous_rec: false, manual: false };
+  // ── Bon de commande (onglet Commandes) ──
+  // Lignes proposées = articles à commander (quantité unifiée needQty),
+  // cochées par défaut ; _ordExcl = décochées ; _ordExtra = ajoutées à la
+  // main ; _ordQty = quantités modifiées.
+  let _ordExcl  = new Set();
+  let _ordExtra = new Set();
+  let _ordQty   = {};
+  let _ordSupp  = '';        // filtre fournisseur ('' = tous)
+  let _ordAddQ  = '';        // recherche « ajouter un article au bon »
+  let _ordAddOpen = false;
   let _pdfSupp = '';
   let _pdfNote = '';
+  let _pdfBusy = false;
+  // Enregistrement d'un bon en échec / en attente : { id, data, state, msg }
+  let _pendingSave = null;
 
   // ── État des lieux en cours (local) ──
-  // { id, location, mode:'all'|'category'|'location', counts:{productId:string} }
+  // { id, location, mode:'all'|'location', counts:{productId:string} }
   let _check = null;
   // Verrou local de validation (correctif P1) : un seul appel serveur par
   // validation, quels que soient les appuis répétés.
@@ -27,38 +46,16 @@
   const _CATEGORIES = ['Éclairage', 'Électrique', 'Mécanique', 'Filtration', 'Lubrifiants', 'Plomberie', 'Consommables', 'Autre'];
 
   // ══════════════════════════════════════════════════════════════════════
-  // HELPERS — logique produit existante (conservée pour la commande fournisseur)
+  // HELPERS
   // ══════════════════════════════════════════════════════════════════════
-  function _qty(p)  { return parseInt(p.qty    || 0, 10); }
-  function _min(p)  { return parseInt(p.minQty || 0, 10); }
-  function _rec(p)  { return p.recQty ? parseInt(p.recQty, 10) : _min(p) * 2; }
-  function _need(p) { return Math.max(0, _rec(p) - _qty(p)); }
-  function _status(p) {
-    var q = _qty(p), m = _min(p), r = _rec(p);
-    if (q <= 0)  return 'rupture';
-    if (q <= m)  return 'seuil';
-    if (q < r)   return 'sous_rec';
-    return 'ok';
-  }
-  var SC = {
-    rupture:  { label: 'Rupture',           col: 'var(--red)',    dim: 'var(--red-dim)',    brd: 'var(--red-border)' },
-    seuil:    { label: 'Sous le seuil',     col: 'var(--red)',    dim: 'var(--red-dim)',    brd: 'var(--red-border)' },
-    sous_rec: { label: 'Sous recommandé',   col: 'var(--orange)', dim: 'var(--orange-dim)', brd: 'var(--orange-border)' },
-    ok:       { label: 'Stock optimal',     col: 'var(--green)',  dim: 'var(--green-dim)',  brd: 'var(--green-border)' },
-  };
-
-  // ── NOUVEAU : stock maximum + calcul "à commander" (mockup Stock v2) ──
-  // maxQty est un champ additif optionnel. Repli sur l'existant pour les
-  // anciens produits qui ne l'ont jamais renseigné — aucune migration requise.
-  function _maxQty(p) {
-    if (p.maxQty !== undefined && p.maxQty !== null && p.maxQty !== '') return parseInt(p.maxQty, 10);
-    if (p.recQty) return parseInt(p.recQty, 10);
-    return _min(p) * 2;
-  }
-  function _needMax(p, counted) {
-    var c = (counted === undefined || counted === null) ? _qty(p) : counted;
-    return Math.max(0, _maxQty(p) - c);
-  }
+  function _SC() { return MX.StockCore; }
+  function _qty(p)  { return _SC().toQty(p.qty); }
+  function _min(p)  { return _SC().toQty(p.minQty); }
+  // Maximum effectif — repli Maximum → Recommandé → 2 × Minimum (StockCore,
+  // même règle que la fonction serveur des inventaires).
+  function _maxQty(p) { return _SC().maxQty(p); }
+  // Quantité à commander UNIFIÉE (liste, compteurs, bon PDF) : jamais négative.
+  function _needMax(p, counted) { return _SC().needQty(p, counted); }
   function _controlled(p) { return p.lastCheckAt !== undefined && p.lastCheckAt !== null; }
   function _statusMax(p) {
     if (!_controlled(p)) return 'uncontrolled';
@@ -74,40 +71,6 @@
     uncontrolled: { label: 'Non contrôlé',    col: 'var(--text3)',  dim: 'var(--bg4)',         brd: 'var(--border2)' },
   };
 
-  function _filtered() {
-    var prods = (MX.state.products || []);
-    var s = _search.trim().toLowerCase();
-    return prods.filter(function (p) {
-      if (s) {
-        var hay = [p.name, p.ref, p.location, p.category, p.supplier].map(function (x) { return (x || '').toLowerCase(); }).join(' ');
-        if (hay.indexOf(s) === -1) return false;
-      }
-      if (_filter === 'all')           return true;
-      if (_filter === 'toorder')       return _needMax(p) > 0;
-      if (_filter === 'low')           return _controlled(p) && _qty(p) <= _min(p);
-      if (_filter === 'uncontrolled')  return !_controlled(p);
-      return true;
-    });
-  }
-
-  function _pdfItems() {
-    var prods = (MX.state.products || []);
-    var out = [];
-    prods.forEach(function (p) {
-      var st = _status(p);
-      if (_pdfInc.rupture  && st === 'rupture')   { out.push(p); return; }
-      if (_pdfInc.seuil    && st === 'seuil')     { out.push(p); return; }
-      if (_pdfInc.sous_rec && st === 'sous_rec')  { out.push(p); return; }
-      if (_pdfInc.manual   && _sel.has(p.id))     { out.push(p); return; }
-    });
-    var seen = new Set();
-    return out.filter(function (p) { if (seen.has(p.id)) return false; seen.add(p.id); return true; });
-  }
-
-  function _countByStatus(st) { return (MX.state.products || []).filter(function (p) { return _status(p) === st; }).length; }
-  function _countOrdered()  { return (MX.state.products || []).filter(function (p) { return p.orderStatus === 'ordered' || p.orderStatus === 'delivering'; }).length; }
-  function _countReceived() { return (MX.state.products || []).filter(function (p) { return p.orderStatus === 'received'; }).length; }
-
   function _getSuppliers() {
     var seen = new Set(), out = [];
     (MX.state.products || []).forEach(function (p) { if (p.supplier && !seen.has(p.supplier)) { seen.add(p.supplier); out.push(p.supplier); } });
@@ -120,7 +83,7 @@
     return out.sort(function (a, b) { return a.localeCompare(b); });
   }
   function _productsAt(loc) { return (MX.state.products || []).filter(function (p) { return p.location === loc; }); }
-  function _productsByCategory(cat) { return (MX.state.products || []).filter(function (p) { return p.category === cat; }); }
+  function _prodById(id) { return (MX.state.products || []).find(function (x) { return x.id === id; }) || null; }
 
   // Attribution utilisateur — même logique que _author() dans consommations.js.
   // MX.state.adminUser est déjà garanti non-anonyme (voir auth.js), donc une
@@ -151,15 +114,7 @@
     return d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' }) + ' à ' + d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
   }
 
-  // ══════════════════════════════════════════════════════════════════════
-  // ÉTAT DES LIEUX — semaine en cours, zones, progression (Vue d'ensemble)
-  // ══════════════════════════════════════════════════════════════════════
   function _weekLabel() { return (window.MX && MX.mkWeekLabel) ? MX.mkWeekLabel() : ''; }
-
-  function _weekChecks() {
-    var w = _weekLabel();
-    return (MX.state.stockChecks || []).filter(function (c) { return c.semaine === w; });
-  }
   function _myInProgressCheck() {
     var list = MX.state.stockChecks || [];
     var found = null;
@@ -168,54 +123,52 @@
     });
     return found;
   }
-  function _lastDoneCheck() {
-    var list = (MX.state.stockChecks || []).filter(function (c) { return c.status === 'done'; });
-    if (!list.length) return null;
-    return list[0]; // déjà trié desc par createdAt (listenStockChecks)
-  }
-  function _weekStats() {
-    var locations = _getLocations();
-    var totalZones = locations.length;
-    var wChecks = _weekChecks().filter(function (c) { return c.status === 'done'; });
-    var doneLocs = new Set(wChecks.map(function (c) { return c.location; }));
-    var checkedProducts = wChecks.reduce(function (s, c) { return s + (c.checkedProducts || 0); }, 0);
-    var productsToOrder = (MX.state.products || []).filter(function (p) { return _needMax(p) > 0; }).length;
-    return {
-      totalZones: totalZones,
-      checkedZones: doneLocs.size,
-      pendingZones: Math.max(0, totalZones - doneLocs.size),
-      checkedProducts: checkedProducts,
-      productsToOrder: productsToOrder,
-      totalProducts: (MX.state.products || []).length,
-      pct: totalZones ? Math.round((doneLocs.size / totalZones) * 100) : 0
-    };
+
+  // ── Bons de commande ouverts (non reçus) contenant un article : remplace
+  // l'ancien statut individuel par article (menu ⋮, D5). Limite : seuls les
+  // 50 derniers bons sont écoutés (db.js:listenOrders).
+  function _openOrderFor(pid) {
+    var list = MX.state.orders || [];
+    for (var i = 0; i < list.length; i++) {
+      var o = list[i];
+      if (!o || o.status === 'received') continue;
+      if ((o.items || []).some(function (it) { return it && it.id === pid; })) return o;
+    }
+    return null;
   }
 
   // ══════════════════════════════════════════════════════════════════════
   // RENDER — routeur principal
   // ══════════════════════════════════════════════════════════════════════
-  // ── Vues (refonte Stock v2) : 3 vues + « Gérer » (responsables) ──
-  // Les anciens identifiants d'onglet (sidebar, liens existants, tests)
-  // restent acceptés et sont ramenés à la vue correspondante.
+  // Les anciens identifiants d'onglet (menu, Accueil, menu mobile, liens
+  // existants, tests) restent acceptés et sont ramenés à la vue
+  // correspondante. L'ancienne vue « Gérer » est supprimée : ses écrans
+  // (fiches, emplacements, fournisseurs, paramètres) ramènent à « Stock »
+  // (fiche article, filtres) ; « Mouvements » → « Historique ».
   var _VIEW_OF = {
     overview: 'articles', articles: 'articles',
+    products: 'articles', locations: 'articles', suppliers: 'articles', settings: 'articles', gerer: 'articles',
     check: 'inventaire', scan: 'inventaire', manual: 'inventaire', history: 'inventaire', inventaire: 'inventaire',
     toorder: 'commandes', commandes: 'commandes',
-    products: 'gerer', locations: 'gerer', suppliers: 'gerer', settings: 'gerer', movements: 'gerer', gerer: 'gerer',
+    movements: 'historique', historique: 'historique',
   };
-  var _GER_OF = { products: 'products', locations: 'locations', suppliers: 'suppliers', settings: 'settings', movements: 'movements' };
-  var _gerSub   = 'products';
   var _artFilter = 'all';   // all | low | toorder | unctrl
   var _artLoc    = '';      // emplacement sélectionné ('' = tous)
   var _artSearch = '';
   var _movs = null, _movsErr = '';
-  var _mv = null;           // mouvement en cours de saisie { id, type, val, before }
+  var _mv = null;           // mouvement en cours de saisie
+  var _pickType = 'ajout', _pickQ = '';
+  var _recent = [];         // articles utilisés pendant la session (sélecteur)
+  var _rcv = null;          // réception en cours de saisie (fenêtre)
 
-  function _SC() { return MX.StockCore; }
   function _isResp() { return !!(MX.Auth && MX.Auth.canSeeAll && MX.Auth.canSeeAll()); }
   function _view() {
     var v = _VIEW_OF[_tab] || 'articles';
-    if (v === 'gerer' && !_isResp()) v = 'articles';
+    // D4 : historique des mouvements affiché aux seuls responsables /
+    // administrateurs. Restriction d'INTERFACE : les règles Firestore
+    // (stock_movements : allow read: if isAppUser()) autorisent toujours la
+    // lecture aux autres utilisateurs de l'application.
+    if (v === 'historique' && !_isResp()) v = 'articles';
     return v;
   }
 
@@ -235,7 +188,7 @@
     switch (v) {
       case 'inventaire': h += _renderInventaire(); break;
       case 'commandes':  h += _renderCommandes(); break;
-      case 'gerer':      h += _renderGerer(); break;
+      case 'historique': h += _renderMovementsTab(); break;
       default:           h += _renderArticles();
     }
     h += '</div>';
@@ -257,15 +210,15 @@
     h += '<div class="stk2-sub">' + prods.length + ' article' + (prods.length > 1 ? 's' : '') + ' · <span class="stk2-sub-low">' + nLow + ' en stock faible</span> · ' + nOrd + ' à commander</div></div>';
     h += '</div>';
     var tabs = [
-      { id: 'articles',   l: 'Articles',   i: 'fa-boxes-stacked' },
+      { id: 'articles',   l: 'Stock',      i: 'fa-boxes-stacked' },
       { id: 'inventaire', l: 'Inventaire', i: 'fa-clipboard-check' },
       { id: 'commandes',  l: 'Commandes',  i: 'fa-cart-shopping', n: nOrd },
     ];
-    if (_isResp()) tabs.push({ id: 'gerer', l: 'Gérer', i: 'fa-gear' });
+    if (_isResp()) tabs.push({ id: 'historique', l: 'Historique', i: 'fa-clock-rotate-left' });
     h += '<nav class="stk2-nav" role="tablist">';
     tabs.forEach(function (t) {
       var on = v === t.id;
-      h += '<button class="stk2-nav-btn' + (on ? ' on' : '') + '" role="tab" aria-selected="' + on + '" data-view="' + t.id + '" onclick="MX.Pages.Orders._goTab(\'' + t.id + '\')">';
+      h += '<button class="stk2-nav-btn' + (on ? ' on' : '') + '" role="tab" aria-selected="' + on + '" data-view="' + MX.esc(t.id) + '" onclick="MX.Pages.Orders._goTab(\'' + t.id + '\')">';
       h += '<i class="fas ' + t.i + '"></i><span>' + t.l + '</span>' + (t.n ? '<b class="stk2-nav-cnt">' + t.n + '</b>' : '') + '</button>';
     });
     h += '</nav>';
@@ -273,7 +226,7 @@
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // VUE : Articles — recherche, filtres en puces, lignes compactes + / −
+  // VUE : Stock — Entrée / Sortie, recherche, filtres, lignes compactes + / −
   // ══════════════════════════════════════════════════════════════════════
   function _artList() {
     var q = (_artSearch || '').trim().toLowerCase();
@@ -301,32 +254,36 @@
   function _renderArticles() {
     var esc = MX.esc, SC = _SC();
     var prods = MX.state.products || [];
-    var h = '<div class="stk2-search"><i class="fas fa-magnifying-glass"></i>';
+    // Actions principales immédiatement visibles, couleurs distinctes.
+    var h = '<div class="stk2-io">';
+    h += '<button class="stk2-io-btn stk2-io-btn--in" data-io="ajout" onclick="MX.Pages.Orders._openPicker(\'ajout\')"><i class="fas fa-plus"></i><span>Entrée</span></button>';
+    h += '<button class="stk2-io-btn stk2-io-btn--out" data-io="retrait" onclick="MX.Pages.Orders._openPicker(\'retrait\')"><i class="fas fa-minus"></i><span>Sortie</span></button>';
+    h += '</div>';
+    h += '<div class="stk2-search"><i class="fas fa-magnifying-glass"></i>';
     h += '<input id="stk2-q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Rechercher un article, une référence, un emplacement…" value="' + esc(_artSearch) + '" oninput="MX.Pages.Orders._onArtSearch(this.value)" aria-label="Rechercher un article">';
     if (_artSearch) h += '<button class="stk2-search-x" aria-label="Effacer la recherche" onclick="MX.Pages.Orders._onArtSearch(\'\');MX.Pages.Orders._rerender()"><i class="fas fa-xmark"></i></button>';
     h += '</div>';
 
     function chip(key, label, n, tone) {
       var on = _artFilter === key;
-      return '<button class="stk2-chip' + (on ? ' on' : '') + (tone ? ' stk2-chip--' + tone : '') + '" data-filter="' + key + '" onclick="MX.Pages.Orders._setArtFilter(\'' + key + '\')">' + label + ' <b>' + n + '</b></button>';
+      return '<button class="stk2-chip' + (on ? ' on' : '') + (tone ? ' stk2-chip--' + tone : '') + '" data-filter="' + key + '" onclick="MX.Pages.Orders._setArtFilter(' + MX.jsArg(key) + ')">' + label + ' <b>' + n + '</b></button>';
     }
+    // Une seule rangée : états + emplacement (liste ouverte à la demande,
+    // au lieu d'une puce par emplacement).
     h += '<div class="stk2-chips">';
     h += chip('all', 'Tous', prods.length);
     h += chip('low', 'Stock faible', prods.filter(function (p) { return SC.isLow(p); }).length, 'low');
     h += chip('toorder', 'À commander', prods.filter(function (p) { return _needMax(p) > 0; }).length, 'warn');
     var nU = prods.filter(function (p) { return !_controlled(p); }).length;
     if (nU) h += chip('unctrl', 'Non contrôlés', nU);
-    h += '</div>';
-
-    var locs = _getLocations();
-    if (locs.length) {
-      h += '<div class="stk2-chips stk2-chips--loc" aria-label="Emplacements">';
-      h += '<button class="stk2-chip stk2-chip--loc' + (!_artLoc ? ' on' : '') + '" onclick="MX.Pages.Orders._setArtLoc(\'\')"><i class="fas fa-location-dot"></i> Tous les emplacements</button>';
-      locs.forEach(function (l) {
-        h += '<button class="stk2-chip stk2-chip--loc' + (_artLoc === l ? ' on' : '') + '" onclick="MX.Pages.Orders._setArtLoc(' + esc(JSON.stringify(l)) + ')">' + esc(l) + '</button>';
-      });
-      h += '</div>';
+    if (_getLocations().length) {
+      if (_artLoc) {
+        h += '<button class="stk2-chip stk2-chip--loc on" onclick="MX.Pages.Orders._setArtLoc(\'\')" aria-label="Retirer le filtre d\'emplacement ' + esc(_artLoc) + '"><i class="fas fa-location-dot"></i> ' + esc(_artLoc) + ' <i class="fas fa-xmark"></i></button>';
+      } else {
+        h += '<button class="stk2-chip stk2-chip--locpick" onclick="MX.Pages.Orders._openLocPicker()"><i class="fas fa-location-dot"></i> Emplacement <i class="fas fa-chevron-down"></i></button>';
+      }
     }
+    h += '</div>';
     h += '<div id="stk2-list" class="stk2-list">' + _renderArtRows() + '</div>';
     if (_isResp()) h += '<button class="stk2-fab" onclick="MX.Pages.Orders._openProdModal(null)" aria-label="Ajouter un article"><i class="fas fa-plus"></i></button>';
     return h;
@@ -344,14 +301,15 @@
       var meta = [];
       if (p.location) meta.push('<i class="fas fa-location-dot"></i> ' + esc(p.location));
       if (p.ref) meta.push(esc(p.ref));
+      var oo = _openOrderFor(p.id);
       h += '<div class="stk2-row stk2-row--' + tone + '" data-pid="' + id + '">';
-      h += '<button class="stk2-row-main" onclick="MX.Pages.Orders._openArticle(\'' + id + '\')" aria-label="Détail de ' + esc(p.name || 'l\'article') + '">';
+      h += '<button class="stk2-row-main" onclick="MX.Pages.Orders._openArticle(' + MX.jsArg(p.id) + ')" aria-label="Détail de ' + esc(p.name || 'l\'article') + '">';
       h += '<span class="stk2-row-name">' + esc(p.name || '—') + (_controlled(p) ? '' : ' <span class="stk2-tag">non contrôlé</span>') + '</span>';
-      h += '<span class="stk2-row-meta">' + (meta.join(' · ') || '&nbsp;') + '</span></button>';
+      h += '<span class="stk2-row-meta">' + (meta.join(' · ') || '&nbsp;') + (oo ? ' <span class="stk2-tag stk2-tag--ord">en commande</span>' : '') + '</span></button>';
       h += '<div class="stk2-ctrl">';
-      h += '<button class="stk2-step" data-act="retrait" aria-label="Retirer" onclick="MX.Pages.Orders._openMove(\'' + id + '\',\'retrait\')"' + (q <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i></button>';
+      h += '<button class="stk2-step stk2-step--minus" data-act="retrait" aria-label="Sortie" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'retrait\')"' + (q <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i></button>';
       h += '<span class="stk2-qty" data-qty="' + q + '"><b>' + q + '</b><small>min ' + _min(p) + '</small></span>';
-      h += '<button class="stk2-step stk2-step--plus" data-act="ajout" aria-label="Ajouter" onclick="MX.Pages.Orders._openMove(\'' + id + '\',\'ajout\')"><i class="fas fa-plus"></i></button>';
+      h += '<button class="stk2-step stk2-step--plus" data-act="ajout" aria-label="Entrée" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'ajout\')"><i class="fas fa-plus"></i></button>';
       h += '</div></div>';
     });
     return h;
@@ -366,12 +324,75 @@
   function _setArtLoc(l) { _artLoc = l || ''; render(); }
   function _showLoc(l) { _artLoc = l || ''; _artFilter = 'all'; _artSearch = ''; _tab = 'articles'; render(); }
 
+  // ── Choix d'un emplacement (fenêtre, une ligne par emplacement) ──
+  function _openLocPicker() {
+    var esc = MX.esc;
+    var body = '<div class="stk2-pick-list">';
+    body += '<button class="stk2-pick-row" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(\'\')"><span><b>Tous les emplacements</b></span></button>';
+    _getLocations().forEach(function (l) {
+      body += '<button class="stk2-pick-row" data-loc="' + esc(l) + '" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(' + MX.jsArg(l) + ')"><span><b>' + esc(l) + '</b></span><span class="stk2-pick-n">' + _productsAt(l).length + ' art.</span></button>';
+    });
+    body += '</div>';
+    MX.showModal({ title: 'Emplacement', sub: '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+  }
+
+  // ── Sélecteur d'article pour ＋ Entrée / − Sortie ──
+  function _pickList() {
+    var SC = _SC(), q = (_pickQ || '').trim().toLowerCase();
+    var prods = (MX.state.products || []).slice();
+    if (q) {
+      prods = prods.filter(function (p) {
+        var hay = [p.name, p.ref, p.location, p.category, p.supplier].map(function (x) { return String(x || '').toLowerCase(); }).join(' ');
+        return hay.indexOf(q) >= 0;
+      });
+    }
+    // Récents de la session d'abord, puis stock faible, puis ordre alphabétique.
+    prods.sort(function (a, b) {
+      var ra = _recent.indexOf(a.id), rb = _recent.indexOf(b.id);
+      if (ra !== rb) { if (ra < 0) return 1; if (rb < 0) return -1; return ra - rb; }
+      var la = SC.isLow(a) ? 0 : 1, lb = SC.isLow(b) ? 0 : 1;
+      if (la !== lb) return la - lb;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'fr');
+    });
+    return prods.slice(0, 60);
+  }
+  function _pickRowsHtml() {
+    var esc = MX.esc, SC = _SC();
+    var list = _pickList();
+    if (!list.length) return '<div class="stk2-muted">Aucun article ne correspond.</div>';
+    var h = '';
+    list.forEach(function (p) {
+      var q = SC.toQty(p.qty);
+      var dis = _pickType === 'retrait' && q <= 0;
+      h += '<button class="stk2-pick-row" data-pid="' + esc(p.id) + '" onclick="MX.Pages.Orders._pickChoose(' + MX.jsArg(p.id) + ')"' + (dis ? ' disabled' : '') + '>';
+      h += '<span><b>' + esc(p.name || '—') + '</b><small>' + (p.location ? esc(p.location) : '') + (p.ref ? (p.location ? ' · ' : '') + esc(p.ref) : '') + (_recent.indexOf(p.id) >= 0 ? ' · récent' : '') + '</small></span>';
+      h += '<span class="stk2-pick-n' + (SC.isLow(p) ? ' stk2-pick-n--low' : '') + '">' + q + '</span></button>';
+    });
+    return h;
+  }
+  function _openPicker(type) {
+    _pickType = type === 'retrait' ? 'retrait' : 'ajout';
+    _pickQ = '';
+    var body = '<div class="stk2-pick stk2-pick--' + _pickType + '">';
+    body += '<div class="stk2-search"><i class="fas fa-magnifying-glass"></i><input id="stk2-pick-q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Nom, référence, emplacement…" oninput="MX.Pages.Orders._pickSearch(this.value)" aria-label="Rechercher l\'article"></div>';
+    body += '<div id="stk2-pick-list" class="stk2-pick-list">' + _pickRowsHtml() + '</div></div>';
+    MX.showModal({ title: _pickType === 'ajout' ? 'Entrée de stock — choisir l\'article' : 'Sortie de stock — choisir l\'article', sub: '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Annuler</button>' });
+    setTimeout(function () { var i = document.getElementById('stk2-pick-q'); if (i) { try { i.focus(); } catch (e) {} } }, 50);
+  }
+  function _pickSearch(v) {
+    _pickQ = String(v || '');
+    var box = document.getElementById('stk2-pick-list');
+    if (box) box.innerHTML = _pickRowsHtml();
+  }
+  function _pickChoose(id) { _openMove(id, _pickType); }
+
   // ── Fiche article (consultation + actions + derniers mouvements) ──
   function _openArticle(id) {
     var esc = MX.esc, SC = _SC();
-    var p = (MX.state.products || []).find(function (x) { return x.id === id; });
+    var p = _prodById(id);
     if (!p) return;
     var resp = _isResp();
+    var oo = _openOrderFor(p.id);
     var rows = [
       ['Stock actuel', '<b class="stk2-big">' + SC.toQty(p.qty) + '</b>'],
       ['Minimum', _min(p)], ['Maximum', _maxQty(p)],
@@ -379,17 +400,21 @@
       ['Emplacement', p.location ? esc(p.location) : '—'], ['Référence', p.ref ? esc(p.ref) : '—'],
       ['Fournisseur', p.supplier ? esc(p.supplier) : '—'], ['Dernier inventaire', _controlled(p) ? _fmtDateTime(p.lastCheckAt) : 'jamais'],
     ];
+    if (oo) rows.push(['Commande', '<span class="stk2-tag stk2-tag--ord">en commande · ' + esc(oo.number || '—') + '</span>']);
     var body = '<div class="stk2-info">';
     rows.forEach(function (r) { body += '<div class="stk2-info-row"><span>' + r[0] + '</span><span>' + r[1] + '</span></div>'; });
     body += '</div><div class="stk2-info-acts">';
-    body += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._openMove(\'' + esc(id) + '\',\'retrait\')"' + (SC.toQty(p.qty) <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i> Retirer</button>';
-    body += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._openMove(\'' + esc(id) + '\',\'ajout\')"><i class="fas fa-plus"></i> Ajouter</button>';
+    body += '<button class="stk-btn stk2-btn-out" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(id) + ',\'retrait\')"' + (SC.toQty(p.qty) <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i> Sortie</button>';
+    body += '<button class="stk-btn stk2-btn-in" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(id) + ',\'ajout\')"><i class="fas fa-plus"></i> Entrée</button>';
     if (resp) {
-      body += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._openMove(\'' + esc(id) + '\',\'correction\')"><i class="fas fa-equals"></i> Corriger</button>';
-      body += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._openProdModal(\'' + esc(id) + '\')"><i class="fas fa-pen"></i> Modifier la fiche</button>';
+      body += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(id) + ',\'correction\')"><i class="fas fa-equals"></i> Corriger</button>';
+      body += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._openProdModal(' + MX.jsArg(id) + ')"><i class="fas fa-pen"></i> Modifier la fiche</button>';
     }
-    body += '</div><div class="stk2-sec-ttl">Derniers mouvements</div><div id="stk2-art-movs" class="stk2-movs"><div class="stk2-muted"><i class="fas fa-spinner fa-spin"></i> Chargement…</div></div>';
+    body += '</div>';
+    // D4 : derniers mouvements réservés aux responsables (interface seulement).
+    if (resp) body += '<div class="stk2-sec-ttl">Derniers mouvements</div><div id="stk2-art-movs" class="stk2-movs"><div class="stk2-muted"><i class="fas fa-spinner fa-spin"></i> Chargement…</div></div>';
     MX.showModal({ title: esc(p.name || 'Article'), sub: p.category ? esc(p.category) : '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+    if (!resp) return;
     MX.DB.getStockMovements(id, 15).then(function (list) {
       var box = document.getElementById('stk2-art-movs');
       if (box) box.innerHTML = _movsHtml(list, false);
@@ -402,6 +427,7 @@
   function _movsHtml(list, withProduct) {
     var esc = MX.esc, SC = _SC();
     if (!list || !list.length) return '<div class="stk2-muted">Aucun mouvement enregistré.</div>';
+    var LBL = { ajout: 'Entrée', retrait: 'Sortie', correction: 'Correction', inventaire: 'Inventaire' };
     var h = '';
     list.forEach(function (m) {
       var t = SC.TYPES[m.type] || { label: m.type, sign: '' };
@@ -409,51 +435,58 @@
       var cls = d > 0 ? 'plus' : (d < 0 ? 'minus' : 'eq');
       h += '<div class="stk2-mov stk2-mov--' + cls + '">';
       h += '<span class="stk2-mov-delta">' + (d > 0 ? '+' : '') + d + '</span>';
-      h += '<span class="stk2-mov-body"><b>' + esc(t.label) + '</b>' + (withProduct ? ' · ' + esc(m.productName || '') : '') + ' · ' + m.qtyBefore + ' → ' + m.qtyAfter;
+      h += '<span class="stk2-mov-body"><b>' + esc(LBL[m.type] || t.label) + '</b>' + (withProduct ? ' · ' + esc(m.productName || '') : '') + ' · ' + esc(String(m.qtyBefore)) + ' → ' + esc(String(m.qtyAfter));
       h += '<small>' + _fmtDateTime(m.at) + ' · ' + esc(m.byName || '—') + (m.reason ? ' · « ' + esc(m.reason) + ' »' : '') + '</small></span></div>';
     });
     return h;
   }
 
   // ── Saisie d'un mouvement : article, quantité actuelle → nouvelle ──
+  var _MV_LBL   = { ajout: 'Entrée', retrait: 'Sortie', correction: 'Corriger' };
+  var _MV_TITLE = { ajout: 'Entrée de stock', retrait: 'Sortie de stock', correction: 'Correction du stock' };
   function _openMove(id, type) {
     var SC = _SC();
-    var p = (MX.state.products || []).find(function (x) { return x.id === id; });
+    var p = _prodById(id);
     if (!p) return;
     if (!SC.canUse(type, _isResp())) { if (MX.toast) MX.toast('Action réservée aux responsables', true); return; }
     var before = SC.toQty(p.qty);
-    _mv = { id: id, type: type, before: before, val: type === 'correction' ? String(before) : '1', reason: '', busy: false };
+    _mv = { id: id, type: type, before: before, val: type === 'correction' ? String(before) : '1', reason: '', motif: '', busy: false };
     _renderMove();
   }
 
   function _renderMove(errMsg) {
     var esc = MX.esc, SC = _SC();
-    var p = (MX.state.products || []).find(function (x) { return x.id === _mv.id; });
+    var p = _prodById(_mv.id);
     if (!p) { MX.closeModal(); return; }
     var types = ['ajout', 'retrait'];
     if (_isResp()) types.push('correction');
-    var LBL = { ajout: 'Ajouter', retrait: 'Retirer', correction: 'Corriger' };
-    var body = '<div class="stk2-mv">';
+    var body = '<div class="stk2-mv stk2-mv--' + _mv.type + '">';
     body += '<div class="stk2-mv-prod"><b>' + esc(p.name || '—') + '</b>' + (p.location ? '<span><i class="fas fa-location-dot"></i> ' + esc(p.location) + '</span>' : '') + '</div>';
     body += '<div class="stk2-seg" role="tablist">';
     types.forEach(function (t) {
-      body += '<button class="stk2-seg-btn' + (_mv.type === t ? ' on' : '') + '" data-type="' + t + '" onclick="MX.Pages.Orders._mvType(\'' + t + '\')">' + LBL[t] + '</button>';
+      body += '<button class="stk2-seg-btn stk2-seg-btn--' + t + (_mv.type === t ? ' on' : '') + '" data-type="' + t + '" onclick="MX.Pages.Orders._mvType(' + MX.jsArg(t) + ')">' + _MV_LBL[t] + '</button>';
     });
     body += '</div>';
-    body += '<div class="stk2-mv-lbl">' + (_mv.type === 'ajout' ? 'Quantité à ajouter' : _mv.type === 'retrait' ? 'Quantité à retirer' : 'Nouvelle quantité constatée') + '</div>';
+    body += '<div class="stk2-mv-lbl">' + (_mv.type === 'ajout' ? 'Quantité entrée' : _mv.type === 'retrait' ? 'Quantité sortie' : 'Nouvelle quantité constatée') + '</div>';
     body += '<div class="stk2-stepper">';
     body += '<button class="stk2-step" aria-label="Moins" onclick="MX.Pages.Orders._mvStep(-1)"><i class="fas fa-minus"></i></button>';
     body += '<input id="stk2-mv-val" class="stk2-mv-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" value="' + esc(_mv.val) + '" oninput="MX.Pages.Orders._mvInput(this.value)" aria-label="Quantité">';
     body += '<button class="stk2-step stk2-step--plus" aria-label="Plus" onclick="MX.Pages.Orders._mvStep(1)"><i class="fas fa-plus"></i></button>';
     body += '</div>';
+    body += '<div class="stk2-quick"><button class="stk2-quick-btn" data-step="5" onclick="MX.Pages.Orders._mvStep(5)">+5</button><button class="stk2-quick-btn" data-step="10" onclick="MX.Pages.Orders._mvStep(10)">+10</button></div>';
     body += '<div id="stk2-mv-prev" class="stk2-mv-prev">' + _mvPreviewHtml() + '</div>';
-    body += '<input id="stk2-mv-reason" class="fi stk2-mv-reason" type="text" maxlength="200" placeholder="Motif (facultatif)" value="' + esc(_mv.reason) + '" oninput="MX.Pages.Orders._mvReason(this.value)">';
+    body += '<div class="stk2-mv-lbl">Motif <small>(facultatif)</small></div><div class="stk2-reasons">';
+    SC.REASONS.forEach(function (r) {
+      body += '<button class="stk2-reason' + (_mv.motif === r ? ' on' : '') + '" data-reason="' + esc(r) + '" aria-pressed="' + (_mv.motif === r) + '" onclick="MX.Pages.Orders._mvMotif(' + MX.jsArg(r) + ')">' + esc(r) + '</button>';
+    });
+    body += '</div>';
+    body += '<input id="stk2-mv-reason" class="fi stk2-mv-reason" type="text" maxlength="200" placeholder="Commentaire (facultatif)" value="' + esc(_mv.reason) + '" oninput="MX.Pages.Orders._mvReason(this.value)">';
     body += '<div id="stk2-mv-err" class="stk2-err" role="alert">' + (errMsg ? esc(errMsg) : '') + '</div>';
     body += '</div>';
     var m = SC.compute(_mv.type, _mv.before, _mv.val);
     var actions = '<button class="modal-btn cancel" onclick="MX.Pages.Orders._mvCancel()">Annuler</button>'
-      + '<button id="stk2-mv-ok" class="modal-btn confirm" onclick="MX.Pages.Orders._mvConfirm()"' + (m.ok ? '' : ' disabled') + '>Confirmer</button>';
-    MX.showModal({ title: 'Mouvement de stock', sub: '', body: body, actions: actions });
+      + '<button id="stk2-mv-ok" class="modal-btn confirm" onclick="MX.Pages.Orders._mvConfirm()"' + (m.ok ? '' : ' disabled') + '>Valider</button>';
+    MX.showModal({ title: _MV_TITLE[_mv.type] || 'Mouvement de stock', sub: '', body: body, actions: actions });
   }
 
   function _mvPreviewHtml() {
@@ -488,6 +521,15 @@
     _renderMove();
   }
   function _mvReason(v) { if (_mv) _mv.reason = String(v || '').slice(0, 200); }
+  // Motif : un appui le choisit, un second appui le retire.
+  function _mvMotif(r) {
+    if (!_mv) return;
+    _mv.motif = _mv.motif === r ? '' : (_SC().REASONS.indexOf(r) >= 0 ? r : '');
+    document.querySelectorAll('.stk2-reason').forEach(function (b) {
+      var on = b.getAttribute('data-reason') === _mv.motif;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
+    });
+  }
   function _mvCancel() { _mv = null; MX.closeModal(); }
   function _mvConfirm() {
     if (!_mv || _mv.busy) return;
@@ -497,11 +539,12 @@
     var mv = _mv;
     mv.busy = true;
     var ok = document.getElementById('stk2-mv-ok'); if (ok) { ok.disabled = true; ok.innerHTML = '<i class="fas fa-spinner fa-spin"></i>'; }
-    var p = (MX.state.products || []).find(function (x) { return x.id === mv.id; }) || {};
+    var p = _prodById(mv.id) || {};
     MX.syncStart && MX.syncStart();
-    MX.DB.applyStockMovement(mv.id, mv.type, SC.parseInput(mv.val), mv.reason, mv.before).then(function (res) {
+    MX.DB.applyStockMovement(mv.id, mv.type, SC.parseInput(mv.val), SC.reasonText(mv.motif, mv.reason), mv.before).then(function (res) {
       MX.syncEnd && MX.syncEnd();
       _mv = null;
+      _recent = [mv.id].concat(_recent.filter(function (x) { return x !== mv.id; })).slice(0, 8);
       MX.closeModal();
       if (MX.toast) MX.toast('✓ ' + (p.name || 'Article') + ' : ' + res.qtyBefore + ' → ' + res.qtyAfter);
       render();
@@ -517,8 +560,12 @@
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // VUE : Inventaire — états des lieux existants (scanner, saisie, reprise)
+  // VUE : Inventaire — zones en cartes, scanner, reprise, derniers inventaires
   // ══════════════════════════════════════════════════════════════════════
+  function _lastCheckOf(loc) {
+    var list = (MX.state.stockChecks || []).filter(function (c) { return c.status === 'done' && c.location === loc; });
+    return list.length ? list[0] : null; // déjà trié desc (listenStockChecks)
+  }
   function _renderInventaire() {
     if (_check) return _renderCheckForm();
     var esc = MX.esc;
@@ -528,8 +575,8 @@
       h += '<div class="stk-resume-banner">';
       h += '<div class="stk-resume-txt">Un état des lieux est <b>en cours</b> — zone « ' + esc(resume.location || '') + ' », commencé par ' + esc(resume.userName || '—') + ' le ' + _fmtDateTime(resume.createdAt) + '.</div>';
       h += '<div style="display:flex;gap:8px;flex-shrink:0">';
-      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._cancelCheck(\'' + esc(resume.id) + '\')">Abandonner</button>';
-      h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._resumeCheck(\'' + esc(resume.id) + '\')">Reprendre</button>';
+      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._cancelCheck(' + MX.jsArg(resume.id) + ')">Abandonner</button>';
+      h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._resumeCheck(' + MX.jsArg(resume.id) + ')">Reprendre</button>';
       h += '</div></div>';
     }
     if (_tab === 'scan') {
@@ -537,15 +584,16 @@
     } else {
       var locs = _getLocations();
       h += '<div class="stk2-card">';
-      h += '<div class="stk2-card-ttl">Nouvel inventaire</div>';
-      h += '<div class="stk2-muted" style="margin-bottom:10px">Comptez les articles d\'une zone : les quantités saisies remplacent le stock à la validation.</div>';
-      h += '<label class="stk-check-label" for="stk-manual-loc">Zone / emplacement</label>';
-      h += '<select id="stk-manual-loc" class="fi"><option value="__all__">— Tous les articles —</option>';
-      locs.forEach(function (l) { h += '<option value="' + esc(l) + '">' + esc(l) + '</option>'; });
-      h += '</select>';
-      h += '<div class="stk2-card-acts">';
-      h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._startCheckFromSelect()"><i class="fas fa-play"></i> Commencer</button>';
-      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._goTab(\'scan\')"><i class="fas fa-qrcode"></i> Scanner le QR d\'une zone</button>';
+      h += '<div class="stk2-card-ttl">Nouvel inventaire';
+      h += '<button class="stk-btn stk-btn-ghost stk2-card-ttl-btn" onclick="MX.Pages.Orders._goTab(\'scan\')"><i class="fas fa-qrcode"></i> Scanner</button></div>';
+      h += '<div class="stk2-muted" style="margin-bottom:10px">Touchez une zone et comptez ses articles : les quantités saisies remplacent le stock à la validation.</div>';
+      h += '<div class="stk2-zones">';
+      locs.forEach(function (l) {
+        var last = _lastCheckOf(l);
+        h += '<button class="stk2-zone" data-zone="' + esc(l) + '" onclick="MX.Pages.Orders._startCheck(' + MX.jsArg(l) + ',\'location\')">';
+        h += '<b>' + esc(l) + '</b><small>' + _productsAt(l).length + ' art. · ' + (last ? 'dernier : ' + _fmtDate(last.updatedAt || last.createdAt) : 'jamais inventorié') + '</small></button>';
+      });
+      h += '<button class="stk2-zone stk2-zone--all" data-zone="__all__" onclick="MX.Pages.Orders._startCheck(\'__all__\',\'all\')"><b>Tous les articles</b><small>' + (MX.state.products || []).length + ' art.</small></button>';
       h += '</div></div>';
     }
     var checks = (MX.state.stockChecks || []).filter(function (c) { return c.status === 'done'; });
@@ -554,7 +602,7 @@
       h += '<div class="stk2-muted">Aucun état des lieux validé pour le moment.</div>';
     } else {
       checks.slice(0, 15).forEach(function (c) {
-        h += '<button class="stk2-hist" onclick="MX.Pages.Orders._viewCheckDetail(\'' + esc(c.id) + '\')">';
+        h += '<button class="stk2-hist" onclick="MX.Pages.Orders._viewCheckDetail(' + MX.jsArg(c.id) + ')">';
         h += '<span><b>' + esc(c.location || '—') + '</b><small>' + _fmtDateTime(c.updatedAt || c.createdAt) + ' · ' + esc(c.userName || '—') + '</small></span>';
         h += '<span class="stk2-hist-n">' + (c.checkedProducts || 0) + ' art.' + (c.productsToOrder > 0 ? ' · <b style="color:var(--red)">' + c.productsToOrder + ' à cmd</b>' : '') + '</span></button>';
       });
@@ -564,55 +612,10 @@
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // VUE : Commandes — articles à commander, bon de commande PDF, historique
+  // VUE : Historique (responsables / administrateurs) — mouvements récents
   // ══════════════════════════════════════════════════════════════════════
-  function _renderCommandes() {
-    var esc = MX.esc, SC = _SC();
-    var list = (MX.state.products || []).filter(function (p) { return _needMax(p) > 0; })
-      .sort(function (a, b) { return _needMax(b) - _needMax(a); });
-    var h = '<div class="stk2-card"><div class="stk2-card-ttl">À commander <b class="stk2-nav-cnt">' + list.length + '</b></div>';
-    if (!list.length) {
-      h += '<div class="stk2-muted"><i class="fas fa-circle-check" style="color:var(--green)"></i> Aucun article à commander.</div>';
-    } else {
-      list.forEach(function (p) {
-        var sel = _sel.has(p.id);
-        h += '<label class="stk2-ord">';
-        h += '<input type="checkbox"' + (sel ? ' checked' : '') + ' onchange="MX.Pages.Orders._toggleSel(\'' + esc(p.id) + '\',this.checked)" aria-label="Sélectionner pour le bon de commande">';
-        h += '<span class="stk2-ord-main"><b>' + esc(p.name || '—') + '</b><small>' + (p.location ? esc(p.location) + ' · ' : '') + 'stock ' + SC.toQty(p.qty) + ' / max ' + _maxQty(p) + (p.supplier ? ' · ' + esc(p.supplier) : '') + '</small></span>';
-        h += '<span class="stk2-ord-need">+' + _needMax(p) + '</span></label>';
-      });
-    }
-    h += '<div class="stk2-card-acts"><button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._export()"><i class="fas fa-download"></i> Exporter en CSV</button></div>';
-    h += '</div>';
-    h += _renderPanel(_pdfItems());
-    h += _renderHistory(MX.state.orders || []);
-    return h;
-  }
-
-  // ══════════════════════════════════════════════════════════════════════
-  // VUE : Gérer (responsables) — fiches, emplacements, fournisseurs,
-  // mouvements, paramètres. Réutilise les écrans existants.
-  // ══════════════════════════════════════════════════════════════════════
-  function _renderGerer() {
-    var subs = [
-      { id: 'products', l: 'Fiches articles' }, { id: 'movements', l: 'Mouvements' },
-      { id: 'locations', l: 'Emplacements' }, { id: 'suppliers', l: 'Fournisseurs' }, { id: 'settings', l: 'Paramètres' },
-    ];
-    var h = '<div class="stk2-chips">';
-    subs.forEach(function (s) {
-      h += '<button class="stk2-chip' + (_gerSub === s.id ? ' on' : '') + '" onclick="MX.Pages.Orders._goTab(\'' + s.id + '\')">' + s.l + '</button>';
-    });
-    h += '</div>';
-    if (_gerSub === 'locations') h += _renderLocationsTab();
-    else if (_gerSub === 'suppliers') h += _renderSuppliersTab();
-    else if (_gerSub === 'settings') h += _renderSettingsTab();
-    else if (_gerSub === 'movements') h += _renderMovementsTab();
-    else h += _renderProductsTab('all');
-    return h;
-  }
-
   function _renderMovementsTab() {
-    var h = '<div class="stk2-card"><div class="stk2-card-ttl">Mouvements récents';
+    var h = '<div class="stk2-card"><div class="stk2-card-ttl">Historique des mouvements';
     h += '<button class="stk-btn stk-btn-ghost stk2-card-ttl-btn" onclick="MX.Pages.Orders._loadMovs(true)"><i class="fas fa-rotate"></i> Actualiser</button></div>';
     if (_movsErr) h += '<div class="stk2-err">' + MX.esc(_movsErr) + '</div>';
     if (_movs === null) { h += '<div class="stk2-muted"><i class="fas fa-spinner fa-spin"></i> Chargement…</div>'; _loadMovs(false); }
@@ -634,198 +637,7 @@
 
   function _goTabNoRender(tab) {
     _tab = tab || 'articles';
-    if (_GER_OF[_tab]) _gerSub = _GER_OF[_tab];
-    if (_tab === 'movements') _movs = null;
-  }
-
-  // ══════════════════════════════════════════════════════════════════════
-  // ONGLETS : Produits / À commander (table + filtres + CRUD conservé)
-  // ══════════════════════════════════════════════════════════════════════
-  function _renderProductsTab(mode, embedded) {
-    var esc = MX.esc;
-    var canEdit = MX.Auth && MX.Auth.canSeeAll ? MX.Auth.canSeeAll() : true;
-    var prods = MX.state.products || [];
-    if (mode === 'toorder' && _filter === 'all') _filter = 'toorder';
-    var vis = _filtered();
-
-    var nToOrder = prods.filter(function (p) { return _needMax(p) > 0; }).length;
-    var nLow     = prods.filter(function (p) { return _controlled(p) && _qty(p) <= _min(p); }).length;
-    var nUnctrl  = prods.filter(function (p) { return !_controlled(p); }).length;
-
-    var h = '<div class="stk-list-card">';
-    h += '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">';
-    h += '<div style="font-size:14px;font-weight:700;color:var(--text1)">' + (mode === 'toorder' ? 'Produits à commander' : 'Produits') + '</div>';
-    h += '<div style="display:flex;gap:8px;align-items:center">';
-    h += '<input id="stk-prod-q" class="fi" type="text" placeholder="Rechercher…" value="' + esc(_search) + '" oninput="MX.Pages.Orders._onSearch(this.value)" style="width:180px">';
-    if (canEdit) h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._openProdModal(null)">+ Produit</button>';
-    h += '</div></div>';
-
-    if (!embedded) {
-      h += '<div class="stk-list-tabs">';
-      function fb(key, label, cnt) {
-        var on = _filter === key ? ' stk-list-tab-on' : '';
-        return '<button class="stk-list-tab' + on + '" onclick="MX.Pages.Orders._setFilter(\'' + key + '\')">' + label + '<span class="stk-list-tab-cnt">' + cnt + '</span></button>';
-      }
-      h += fb('toorder', 'Produits à commander', nToOrder);
-      h += fb('low', 'Stocks faibles', nLow);
-      h += fb('all', 'Toutes les zones', prods.length);
-      h += fb('uncontrolled', 'Produits non contrôlés', nUnctrl);
-      h += '</div>';
-    }
-
-    h += _renderTable(vis, canEdit);
-
-    if (!embedded) {
-      h += '<div class="stk-actbar">';
-      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._export()"><i class="fas fa-download"></i> Exporter en CSV</button>';
-      h += '</div>';
-      if (mode === 'toorder') h += _renderPanel(_pdfItems());
-    }
-    h += '</div>';
-    return h;
-  }
-
-  function _renderTable(vis, canEdit) {
-    var esc = MX.esc;
-    var h = '<div class="stk-table-wrap"><table class="stk-table"><thead><tr>';
-    h += '<th style="width:26px"><input type="checkbox" onchange="MX.Pages.Orders._selAllVis(this.checked)"></th>';
-    h += '<th>Produit</th><th>Référence</th><th>Emplacement</th><th>Stock constaté</th><th>Min.</th><th>Max.</th><th>À commander</th><th>Fournisseur</th><th>Statut</th>';
-    if (canEdit) h += '<th style="text-align:right">Action</th>';
-    h += '</tr></thead><tbody>';
-
-    if (!vis.length) {
-      h += '<tr><td colspan="' + (canEdit ? 11 : 10) + '"><div class="stk-empty"><i class="fas fa-box-open" style="font-size:26px"></i><span>Aucun produit trouvé</span></div></td></tr>';
-    } else {
-      vis.forEach(function (p) {
-        var sm = SM[_statusMax(p)];
-        var need = _needMax(p);
-        var sel = _sel.has(p.id);
-        h += '<tr>';
-        h += '<td><input type="checkbox"' + (sel ? ' checked' : '') + ' onchange="MX.Pages.Orders._toggleSel(\'' + esc(p.id) + '\',this.checked)"></td>';
-        h += '<td><div style="font-weight:600">' + esc(p.name || '—') + '</div>' + (p.category ? '<div style="font-size:10px;color:var(--text3)">' + esc(p.category) + '</div>' : '') + '</td>';
-        h += '<td>' + (p.ref ? esc(p.ref) : '—') + '</td>';
-        h += '<td>' + (p.location ? esc(p.location) : '—') + '</td>';
-        h += '<td class="stk-num">' + _qty(p) + '</td>';
-        h += '<td class="stk-num">' + _min(p) + '</td>';
-        h += '<td class="stk-num">' + _maxQty(p) + '</td>';
-        h += '<td class="stk-num">' + (need > 0 ? '<b style="color:var(--red)">' + need + '</b>' : '<span style="color:var(--green)">&#10003;</span>') + '</td>';
-        h += '<td>' + (p.supplier ? esc(p.supplier) : '—') + '</td>';
-        h += '<td><span class="stk-badge" style="color:' + sm.col + ';background:' + sm.dim + ';border-color:' + sm.brd + '">' + sm.label + '</span></td>';
-        if (canEdit) {
-          h += '<td style="text-align:right;white-space:nowrap">';
-          h += '<button class="stk-btn-ghost" style="padding:5px 9px;border-radius:8px" title="Modifier" onclick="MX.Pages.Orders._openProdModal(\'' + esc(p.id) + '\')"><i class="fas fa-pen"></i></button> ';
-          h += '<button class="stk-btn-ghost" style="padding:5px 9px;border-radius:8px" title="Actions commande" onclick="MX.Pages.Orders._prodMenu(event,\'' + esc(p.id) + '\')"><i class="fas fa-ellipsis-v"></i></button>';
-          h += '</td>';
-        }
-        h += '</tr>';
-      });
-    }
-    h += '</tbody></table></div>';
-
-    h += '<div class="stk-mobile-cards">';
-    if (!vis.length) {
-      h += '<div class="stk-empty"><i class="fas fa-box-open" style="font-size:26px"></i><span>Aucun produit trouvé</span></div>';
-    } else {
-      vis.forEach(function (p) {
-        var sm = SM[_statusMax(p)];
-        var need = _needMax(p);
-        h += '<div class="stk-mcard">';
-        h += '<div class="stk-mcard-r1"><span class="stk-mcard-name">' + esc(p.name || '—') + '</span>';
-        h += '<span class="stk-badge" style="color:' + sm.col + ';background:' + sm.dim + ';border-color:' + sm.brd + '">' + sm.label + '</span></div>';
-        var metas = [];
-        if (p.ref) metas.push(esc(p.ref));
-        if (p.location) metas.push('📍 ' + esc(p.location));
-        if (metas.length) h += '<div class="stk-mcard-r2">' + metas.join(' • ') + '</div>';
-        h += '<div class="stk-mcard-r3"><span>Stock <b>' + _qty(p) + '</b></span><span>Min <b>' + _min(p) + '</b></span><span>Max <b>' + _maxQty(p) + '</b></span>';
-        if (need > 0) h += '<span>À cmd <b style="color:var(--red)">' + need + '</b></span>';
-        h += '</div>';
-        if (canEdit) h += '<div style="margin-top:8px"><button class="stk-btn stk-btn-ghost" style="width:100%" onclick="MX.Pages.Orders._openProdModal(\'' + esc(p.id) + '\')"><i class="fas fa-pen"></i> Modifier</button></div>';
-        h += '</div>';
-      });
-    }
-    h += '</div>';
-    return h;
-  }
-
-  // ══════════════════════════════════════════════════════════════════════
-  // ONGLET : Emplacements / Fournisseurs (vues dérivées, sans nouvelle
-  // collection Firestore — limite assumée, voir rapport final)
-  // ══════════════════════════════════════════════════════════════════════
-  function _renderLocationsTab() {
-    var esc = MX.esc;
-    var locs = _getLocations();
-    var h = '<div class="stk-list-card"><div style="font-size:14px;font-weight:700;margin-bottom:12px">Emplacements</div>';
-    if (!locs.length) {
-      h += '<div class="stk-empty"><i class="fas fa-location-dot" style="font-size:26px"></i><span>Aucun emplacement renseigné sur les produits</span></div>';
-    } else {
-      h += '<div class="stk-table-wrap"><table class="stk-table"><thead><tr><th>Emplacement</th><th>Produits</th><th></th></tr></thead><tbody>';
-      locs.forEach(function (loc) {
-        var n = _productsAt(loc).length;
-        h += '<tr><td><b>' + esc(loc) + '</b></td><td class="stk-num">' + n + '</td>';
-        h += '<td style="text-align:right"><button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._showLoc(' + esc(JSON.stringify(loc)) + ')">Voir les articles</button> ';
-        h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._startCheck(' + esc(JSON.stringify(loc)) + ',\'location\')">Démarrer un état des lieux</button></td></tr>';
-      });
-      h += '</tbody></table></div>';
-    }
-    h += '</div>';
-    return h;
-  }
-
-  function _renderSuppliersTab() {
-    var esc = MX.esc;
-    var supps = _getSuppliers();
-    var h = '<div class="stk-list-card"><div style="font-size:14px;font-weight:700;margin-bottom:12px">Fournisseurs</div>';
-    if (!supps.length) {
-      h += '<div class="stk-empty"><i class="fas fa-truck" style="font-size:26px"></i><span>Aucun fournisseur renseigné sur les produits</span></div>';
-    } else {
-      h += '<div class="stk-table-wrap"><table class="stk-table"><thead><tr><th>Fournisseur</th><th>Produits</th><th></th></tr></thead><tbody>';
-      supps.forEach(function (s) {
-        var n = (MX.state.products || []).filter(function (p) { return p.supplier === s; }).length;
-        h += '<tr><td><b>' + esc(s) + '</b></td><td class="stk-num">' + n + '</td>';
-        h += '<td style="text-align:right"><button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._onArtSearch(' + esc(JSON.stringify(s)) + ');MX.Pages.Orders._goTab(\'articles\')">Voir les articles</button></td></tr>';
-      });
-      h += '</tbody></table></div>';
-    }
-    h += '</div>';
-    return h;
-  }
-
-  function _renderSettingsTab() {
-    var h = '<div class="stk-list-card">';
-    h += '<div style="font-size:14px;font-weight:700;margin-bottom:10px">Paramètres du module Stock</div>';
-    h += '<div style="font-size:12.5px;color:var(--text2);line-height:1.6;margin-bottom:14px">Catégories de produits disponibles à la création :</div>';
-    h += '<div style="display:flex;flex-wrap:wrap;gap:8px">';
-    _CATEGORIES.forEach(function (c) { h += '<span class="stk-badge" style="color:var(--text2);background:var(--bg4);border-color:var(--border)">' + MX.esc(c) + '</span>'; });
-    h += '</div>';
-    h += '<div style="margin-top:18px;font-size:12px;color:var(--text3)">Les seuils de stock minimum et maximum se règlent directement sur chaque produit (onglet Produits).</div>';
-    h += '</div>';
-    return h;
-  }
-
-  // ══════════════════════════════════════════════════════════════════════
-  // ONGLET : Historique (commandes fournisseur conservées + états des lieux)
-  // ══════════════════════════════════════════════════════════════════════
-  function _renderHistoryTab() {
-    var esc = MX.esc;
-    var checks = (MX.state.stockChecks || []).filter(function (c) { return c.status === 'done'; });
-    var h = '<div class="stk-list-card"><div style="font-size:14px;font-weight:700;margin-bottom:12px">Historique des états des lieux</div>';
-    if (!checks.length) {
-      h += '<div class="stk-empty"><i class="fas fa-clipboard-list" style="font-size:26px"></i><span>Aucun état des lieux validé pour le moment</span></div>';
-    } else {
-      h += '<div class="stk-table-wrap"><table class="stk-table"><thead><tr><th>Zone</th><th>Semaine</th><th>Date</th><th>Utilisateur</th><th>Produits contrôlés</th><th>À commander</th><th></th></tr></thead><tbody>';
-      checks.slice(0, 30).forEach(function (c) {
-        h += '<tr><td><b>' + esc(c.location || '—') + '</b></td><td>' + esc(c.semaine || '—') + '</td><td>' + _fmtDateTime(c.updatedAt || c.createdAt) + '</td>';
-        h += '<td>' + esc(c.userName || '—') + '</td><td class="stk-num">' + (c.checkedProducts || 0) + '</td>';
-        h += '<td class="stk-num">' + (c.productsToOrder > 0 ? '<b style="color:var(--red)">' + c.productsToOrder + '</b>' : '0') + '</td>';
-        h += '<td style="text-align:right"><button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._viewCheckDetail(\'' + esc(c.id) + '\')">Voir le détail</button></td></tr>';
-      });
-      h += '</tbody></table></div>';
-    }
-    h += '</div>';
-
-    var orders = MX.state.orders || [];
-    h += _renderHistory(orders);
-    return h;
+    if (_tab === 'movements' || _tab === 'historique') _movs = null;
   }
 
   function _viewCheckDetail(id) {
@@ -852,28 +664,6 @@
     });
   }
 
-  // ══════════════════════════════════════════════════════════════════════
-  // ONGLET : État des lieux — démarrage / reprise / formulaire de saisie
-  // ══════════════════════════════════════════════════════════════════════
-  function _renderCheckTab() {
-    if (_check) return _renderCheckForm();
-    var resume = _myInProgressCheck();
-    var h = '';
-    if (resume) {
-      h += '<div class="stk-resume-banner">';
-      h += '<div class="stk-resume-txt">Un état des lieux est <b>en cours</b> — zone « ' + MX.esc(resume.location || '') + ' », commencé par ' + MX.esc(resume.userName || '—') + ' le ' + _fmtDateTime(resume.createdAt) + '.</div>';
-      h += '<div style="display:flex;gap:8px;flex-shrink:0">';
-      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._cancelCheck(\'' + MX.esc(resume.id) + '\')">Abandonner</button>';
-      h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._resumeCheck(\'' + MX.esc(resume.id) + '\')">Reprendre</button>';
-      h += '</div></div>';
-    }
-    h += '<div class="stk-check-start">';
-    h += '<div class="stk-action stk-action--violet" onclick="MX.Pages.Orders._goTab(\'scan\')"><div class="stk-action-ico"><i class="fas fa-qrcode"></i></div><div class="stk-action-ttl">Scanner un QR code</div><div class="stk-action-sub">Identifiez une zone ou une armoire en un instant</div></div>';
-    h += '<div class="stk-action stk-action--blue" onclick="MX.Pages.Orders._goTab(\'manual\')"><div class="stk-action-ico"><i class="fas fa-keyboard"></i></div><div class="stk-action-ttl">Saisie directe</div><div class="stk-action-sub">Choisissez une zone manuellement, sans scanner</div></div>';
-    h += '</div>';
-    return h;
-  }
-
   function _renderScanTab() {
     if (_check) return _renderCheckForm();
     var h = '<div class="stk-list-card"><div class="stk-scan-wrap">';
@@ -897,28 +687,6 @@
     }
     h += '</div></div>';
     return h;
-  }
-
-  function _renderManualTab() {
-    if (_check) return _renderCheckForm();
-    var esc = MX.esc;
-    var locs = _getLocations();
-    var h = '<div class="stk-list-card">';
-    h += '<div style="font-size:14px;font-weight:700;margin-bottom:14px">Saisie directe</div>';
-    h += '<div class="stk-check-field"><label class="stk-check-label">Zone / emplacement</label>';
-    h += '<select id="stk-manual-loc" class="fi">';
-    h += '<option value="__all__">— Tous les produits —</option>';
-    locs.forEach(function (l) { h += '<option value="' + esc(l) + '">' + esc(l) + '</option>'; });
-    h += '</select></div>';
-    h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._startCheckFromSelect()">Commencer l\'état des lieux</button>';
-    h += '</div>';
-    return h;
-  }
-
-  function _startCheckFromSelect() {
-    var sel = document.getElementById('stk-manual-loc');
-    var val = sel ? sel.value : '__all__';
-    _startCheck(val, val === '__all__' ? 'all' : 'location');
   }
 
   function _productsForCheck() {
@@ -1001,7 +769,7 @@
     var h = '<div class="stk-list-card">';
     h += '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px">';
     h += '<div style="font-size:14px;font-weight:700">État des lieux — ' + esc(_check.location) + '</div>';
-    h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._cancelCheck(\'' + esc(_check.id) + '\')">Abandonner</button>';
+    h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._cancelCheck(' + MX.jsArg(_check.id) + ')">Abandonner</button>';
     h += '</div>';
     h += '<div class="stk-check-progress" id="stk-check-progress">' + counted + ' / ' + scope.length + ' produits saisis</div>';
 
@@ -1014,13 +782,17 @@
         h += '<div class="stk-check-row" data-pid="' + esc(p.id) + '">';
         h += '<div class="stk-check-row-info"><div class="stk-check-row-name">' + esc(p.name || '—') + '</div>';
         h += '<div class="stk-check-row-meta">Min ' + _min(p) + ' · Max ' + _maxQty(p) + (p.ref ? ' · ' + esc(p.ref) : '') + '</div></div>';
-        h += '<div class="stk-check-row-input"><input type="number" min="0" inputmode="numeric" class="stk-check-input" data-pid="' + esc(p.id) + '" value="' + esc(String(val)) + '" placeholder="0"></div>';
-        h += '</div>';
+        // Même saisie que les mouvements : − / champ numérique / +.
+        h += '<div class="stk-check-row-input stk2-cstepper">';
+        h += '<button class="stk2-step stk2-cstep" aria-label="Moins" onclick="MX.Pages.Orders._ckStep(' + MX.jsArg(p.id) + ',-1)"><i class="fas fa-minus"></i></button>';
+        h += '<input type="number" min="0" inputmode="numeric" class="stk-check-input" data-pid="' + esc(p.id) + '" value="' + esc(String(val)) + '" placeholder="0" aria-label="Quantité comptée — ' + esc(p.name || '') + '">';
+        h += '<button class="stk2-step stk2-step--plus stk2-cstep" aria-label="Plus" onclick="MX.Pages.Orders._ckStep(' + MX.jsArg(p.id) + ',1)"><i class="fas fa-plus"></i></button>';
+        h += '</div></div>';
       });
     }
 
     h += '<div class="stk-check-footer">';
-    h += '<button id="stk-check-later" class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._goTab(\'overview\')"' + (_validating ? ' disabled' : '') + '>Terminer plus tard</button>';
+    h += '<button id="stk-check-later" class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._checkLater()"' + (_validating ? ' disabled' : '') + '>Terminer plus tard</button>';
     h += '<button id="stk-check-validate" class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._validateCheck()"' + (_validating ? ' disabled aria-busy="true"' : '') + '>'
       + (_validating ? '<i class="fas fa-spinner fa-spin"></i> Validation en cours…' : 'Valider l\'état des lieux') + '</button>';
     h += '</div></div>';
@@ -1051,6 +823,30 @@
         }, 800);
       });
     });
+  }
+  // Boutons − / + d'une ligne d'inventaire : passent par l'événement « input »
+  // du champ (même chemin que la saisie au clavier : brouillon, progression).
+  function _ckStep(pid, d) {
+    var el = document.getElementById('main-content');
+    if (!el) return;
+    var inp = Array.prototype.find.call(el.querySelectorAll('.stk-check-input'), function (x) { return x.getAttribute('data-pid') === pid; });
+    if (!inp) return;
+    var n = parseInt(inp.value, 10); if (isNaN(n)) n = 0;
+    inp.value = String(Math.max(0, n + d));
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  // « Terminer plus tard » : brouillon enregistré tout de suite, retour à la
+  // vue Inventaire (bandeau « Reprendre »).
+  function _checkLater() {
+    if (_validating) return;
+    if (_check) {
+      clearTimeout(_draftTimer);
+      var c = _check;
+      MX.DB.saveStockCheckDraft(c.id, c.counts).catch(function () {});
+    }
+    _check = null;
+    _tab = 'inventaire';
+    render();
   }
 
   function _validateCheck() {
@@ -1153,7 +949,7 @@
       if (c.commitError && c.commitError.message) h += '<br><span class="stk2-err" style="display:inline">' + esc(c.commitError.message) + (c.commitError.kind === 'zone' ? ' Remettez le produit dans sa zone puis reprenez.' : '') + '</span>';
       else if (leaseLeft > 0) h += '<br><span class="stk2-muted">Validation peut-être encore en cours sur un appareil (reprise possible dans ' + Math.ceil(leaseLeft / 1000) + ' s).</span>';
       h += '</div>';
-      h += '<button class="stk-btn stk-btn-primary" data-resume="' + esc(c.id) + '" onclick="MX.Pages.Orders._resumeValidation(\'' + esc(c.id) + '\')"' + (busy ? ' disabled aria-busy="true"' : '') + '>'
+      h += '<button class="stk-btn stk-btn-primary" data-resume="' + esc(c.id) + '" onclick="MX.Pages.Orders._resumeValidation(' + MX.jsArg(c.id) + ')"' + (busy ? ' disabled aria-busy="true"' : '') + '>'
         + (busy ? '<i class="fas fa-spinner fa-spin"></i> Reprise…' : '<i class="fas fa-rotate-right"></i> Reprendre la validation') + '</button>';
       h += '</div>';
     });
@@ -1231,120 +1027,137 @@
   function _scanCancel() { _scanStop(); render(); }
 
   // ══════════════════════════════════════════════════════════════════════
-  // Panneau PDF commande fournisseur — CONSERVÉ à l'identique (logique
-  // recQty/rec inchangée). Génère un bon de commande séparé, jamais lors
-  // de la validation d'un état des lieux (règle #3).
+  // VUE : Commandes — le bon = les lignes cochées ; quantité unifiée et
+  // modifiable ; ajout manuel ; PDF ; historique des bons et réception.
   // ══════════════════════════════════════════════════════════════════════
-  function _renderPanel(items) {
-    var esc = MX.esc;
-    var nR  = (MX.state.products || []).filter(function (p) { return _status(p) === 'rupture'; }).length;
-    var nS  = (MX.state.products || []).filter(function (p) { return _status(p) === 'seuil'; }).length;
-    var nSR = (MX.state.products || []).filter(function (p) { return _status(p) === 'sous_rec'; }).length;
-    var nM  = _sel.size;
-    var suppliers = _getSuppliers();
-    var dlId = 'ord-supp-dl-' + Date.now();
-
-    var h = '<div class="ord-panel" style="margin-top:14px">';
-    h += '<div class="ord-panel-ttl">&#128196; Générer commande fournisseur</div>';
-    h += '<div class="ord-panel-body">';
-    h += '<div class="ord-panel-lbl">Inclure dans le PDF</div>';
-
-    h += '<div class="ord-panel-chk">';
-    h += '<input type="checkbox" id="pdf-inc-rupture"' + (_pdfInc.rupture ? ' checked' : '') + ' onchange="MX.Pages.Orders._setPdfInc(\'rupture\',this.checked)">';
-    h += '<label for="pdf-inc-rupture">Rupture</label>';
-    h += '<span class="ord-panel-cnt" style="background:var(--red-dim);color:var(--red)">' + nR + '</span>';
-    h += '</div>';
-
-    h += '<div class="ord-panel-chk">';
-    h += '<input type="checkbox" id="pdf-inc-seuil"' + (_pdfInc.seuil ? ' checked' : '') + ' onchange="MX.Pages.Orders._setPdfInc(\'seuil\',this.checked)">';
-    h += '<label for="pdf-inc-seuil">Sous le seuil</label>';
-    h += '<span class="ord-panel-cnt" style="background:var(--orange-dim);color:var(--orange)">' + nS + '</span>';
-    h += '</div>';
-
-    h += '<div class="ord-panel-chk">';
-    h += '<input type="checkbox" id="pdf-inc-sous-rec"' + (_pdfInc.sous_rec ? ' checked' : '') + ' onchange="MX.Pages.Orders._setPdfInc(\'sous_rec\',this.checked)">';
-    h += '<label for="pdf-inc-sous-rec">Sous recommandé</label>';
-    h += '<span class="ord-panel-cnt" style="background:var(--orange-dim);color:var(--orange)">' + nSR + '</span>';
-    h += '</div>';
-
-    h += '<div class="ord-panel-chk">';
-    h += '<input type="checkbox" id="pdf-inc-manual"' + (_pdfInc.manual ? ' checked' : '') + ' onchange="MX.Pages.Orders._setPdfInc(\'manual\',this.checked)">';
-    h += '<label for="pdf-inc-manual">Sélection manuelle</label>';
-    h += '<span class="ord-panel-cnt">' + nM + '</span>';
-    h += '</div>';
-
-    h += '<div class="ord-panel-lbl" style="margin-top:12px">Fournisseur</div>';
-    h += '<input list="' + dlId + '" class="fi ord-fi" placeholder="Nom du fournisseur" value="' + esc(_pdfSupp) + '" oninput="MX.Pages.Orders._setPdfSupp(this.value)">';
-    h += '<datalist id="' + dlId + '">';
-    suppliers.forEach(function (s) { h += '<option value="' + esc(s) + '">'; });
-    h += '</datalist>';
-
-    h += '<div class="ord-panel-lbl" style="margin-top:10px">Commentaire</div>';
-    h += '<textarea class="fi ord-fi" rows="3" placeholder="Remarques…" oninput="MX.Pages.Orders._setPdfNote(this.value)" style="resize:vertical">' + esc(_pdfNote) + '</textarea>';
-
-    var disabled = items.length === 0 ? ' disabled' : '';
-    h += '<button class="ord-pdf-btn"' + disabled + ' onclick="MX.Pages.Orders._generatePDF()">';
-    h += '&#128196; Générer le PDF <span class="ord-pdf-cnt">' + items.length + '</span>';
-    h += '</button>';
-    h += '</div></div>';
-    return h;
-  }
-
-  function _histStatusStyle(st) {
-    if (st === 'pending')   return 'background:#EAB30820;color:#EAB308;border:1px solid #EAB30880';
-    if (st === 'ordered')   return 'background:rgba(59,130,246,0.15);color:#3B82F6;border:1px solid rgba(59,130,246,0.4)';
-    if (st === 'delivering') return 'background:var(--orange-dim);color:var(--orange);border:1px solid var(--orange-border)';
-    if (st === 'received')  return 'background:var(--green-dim);color:var(--green);border:1px solid var(--green-border)';
-    return 'background:var(--bg4);color:var(--text2);border:1px solid var(--border)';
-  }
-  function _histStatusLabel(st) {
-    if (st === 'pending')   return 'En attente';
-    if (st === 'ordered')   return 'Commandée';
-    if (st === 'delivering') return 'En livraison';
-    if (st === 'received')  return 'Reçue';
-    return st || '—';
-  }
-
-  function _renderHistory(orders) {
-    var esc = MX.esc;
-    var h = '<div class="ord-panel" style="margin-top:14px">';
-    h += '<div class="ord-panel-ttl">&#128203; Historique des commandes fournisseur</div>';
-    if (!orders || orders.length === 0) {
-      h += '<div style="padding:20px;text-align:center;color:var(--text3);font-size:12px">Aucune commande</div>';
-      h += '</div>';
-      return h;
-    }
-    var shown = orders.slice(0, 5);
-    h += '<div class="ord-hist-list">';
-    shown.forEach(function (o) {
-      h += '<div class="ord-hist-row">';
-      h += '<span class="ord-hist-num">' + esc(o.number || '—') + '</span>';
-      h += '<span class="ord-hist-dt">' + _fmtDate(o.createdAt) + '</span>';
-      h += '<span class="ord-hist-user">' + esc(o.user || '—') + '</span>';
-      h += '<span class="ord-hist-badge" style="' + _histStatusStyle(o.status) + '">' + _histStatusLabel(o.status) + '</span>';
-      // Statut et suppression : responsables uniquement (même contrôle côté
-      // serveur, firestore.rules /orders).
-      if (_isResp()) {
-        h += '<button class="ord-hist-upd" title="Changer le statut" onclick="MX.Pages.Orders._cycleOrderStatus(\'' + esc(o.id) + '\',\'' + esc(o.status) + '\')">&#8635;</button>';
-        h += '<button class="ord-hist-del" title="Supprimer la commande" onclick="MX.Pages.Orders._deleteOrder(\'' + esc(o.id) + '\')">&#10005;</button>';
-      }
-      h += '</div>';
+  function _ordLines() {
+    var prods = MX.state.products || [];
+    var out = [];
+    prods.forEach(function (p) {
+      var need = _needMax(p);
+      var extra = _ordExtra.has(p.id);
+      if (!(need > 0) && !extra) return;
+      if (_ordSupp && (p.supplier || '') !== _ordSupp) return;
+      var raw = _ordQty[p.id];
+      var qty = raw !== undefined ? _SC().toQty(raw) : (need > 0 ? need : 1);
+      out.push({ p: p, need: need, qty: qty, raw: raw, extra: extra && !(need > 0), checked: !_ordExcl.has(p.id) });
     });
-    h += '</div>';
-    if (orders.length > 5) {
-      h += '<div style="padding:0 12px 12px">';
-      h += '<button class="ord-hist-more" onclick="MX.Pages.Orders._showAllHistory()">Voir tout l\'historique (' + orders.length + ')</button>';
-      h += '</div>';
+    out.sort(function (a, b) { return (b.need - a.need) || String(a.p.name || '').localeCompare(String(b.p.name || ''), 'fr'); });
+    return out;
+  }
+  // Articles du bon : lignes COCHÉES et visibles, quantité > 0 (correctif :
+  // la sélection faite dans la liste est exactement ce qui part dans le PDF).
+  function _pdfItems() {
+    return _ordLines().filter(function (l) { return l.checked && l.qty > 0; });
+  }
+
+  function _renderCommandes() {
+    var esc = MX.esc, SC = _SC();
+    var lines = _ordLines();
+    var items = lines.filter(function (l) { return l.checked && l.qty > 0; });
+    var supps = _getSuppliers();
+    var h = '';
+    if (_pendingSave) h += _renderPendingSave();
+    h += '<div class="stk2-card"><div class="stk2-card-ttl">Bon de commande <b class="stk2-nav-cnt">' + items.length + '</b></div>';
+    h += '<div class="stk2-muted" style="margin-bottom:8px">Les articles cochés forment le bon. Quantité proposée = Maximum − stock (modifiable).</div>';
+    if (supps.length) {
+      h += '<select id="stk2-ord-supp" class="fi stk2-ord-supp" onchange="MX.Pages.Orders._setOrdSupp(this.value)" aria-label="Filtrer par fournisseur"><option value="">Tous les fournisseurs</option>';
+      supps.forEach(function (s) { h += '<option value="' + esc(s) + '"' + (_ordSupp === s ? ' selected' : '') + '>' + esc(s) + '</option>'; });
+      h += '</select>';
+    }
+    if (!lines.length) {
+      h += '<div class="stk2-muted"><i class="fas fa-circle-check" style="color:var(--green)"></i> Aucun article à commander' + (_ordSupp ? ' chez ce fournisseur' : '') + '.</div>';
+    } else {
+      lines.forEach(function (l) {
+        var p = l.p, oo = _openOrderFor(p.id);
+        h += '<div class="stk2-ord' + (l.checked ? '' : ' stk2-ord--off') + '" data-pid="' + esc(p.id) + '">';
+        h += '<input type="checkbox" class="stk2-ord-chk"' + (l.checked ? ' checked' : '') + ' onchange="MX.Pages.Orders._toggleSel(' + MX.jsArg(p.id) + ',this.checked)" aria-label="Inclure ' + esc(p.name || '') + ' dans le bon">';
+        h += '<span class="stk2-ord-main"><b>' + esc(p.name || '—') + '</b><small>' + (p.location ? esc(p.location) + ' · ' : '') + 'stock ' + SC.toQty(p.qty) + ' / max ' + _maxQty(p) + (p.supplier ? ' · ' + esc(p.supplier) : '') + (l.extra ? ' · ajouté' : '') + '</small>';
+        if (oo) h += '<span class="stk2-tag stk2-tag--ord">en commande · ' + esc(oo.number || '—') + '</span>';
+        h += '</span>';
+        h += '<span class="stk2-ord-need" title="Quantité proposée">+' + l.need + '</span>';
+        h += '<input class="stk2-ord-qty" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7" value="' + esc(l.raw !== undefined ? String(l.raw) : String(l.qty)) + '" oninput="MX.Pages.Orders._setOrdQty(' + MX.jsArg(p.id) + ',this.value)" aria-label="Quantité à commander — ' + esc(p.name || '') + '">';
+        h += '</div>';
+      });
+    }
+    // Ajout manuel d'un article qui n'est pas « à commander ».
+    h += '<div class="stk2-ord-add">';
+    if (!_ordAddOpen) {
+      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._ordAddToggle(true)"><i class="fas fa-plus"></i> Ajouter un autre article au bon</button>';
+    } else {
+      h += '<div class="stk2-search"><i class="fas fa-magnifying-glass"></i><input id="stk2-ord-addq" type="search" autocomplete="off" placeholder="Article à ajouter…" value="' + esc(_ordAddQ) + '" oninput="MX.Pages.Orders._ordAddSearch(this.value)" aria-label="Rechercher un article à ajouter"></div>';
+      h += '<div id="stk2-ord-addlist" class="stk2-pick-list">' + _ordAddRows() + '</div>';
+      h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._ordAddToggle(false)">Fermer</button>';
     }
     h += '</div>';
+    // Fournisseur / commentaire / génération.
+    var dlId = 'ord-supp-dl';
+    h += '<div class="stk2-ord-form">';
+    h += '<label class="ord-panel-lbl" for="stk2-pdf-supp">Fournisseur du bon</label>';
+    h += '<input id="stk2-pdf-supp" list="' + dlId + '" class="fi ord-fi" placeholder="Nom du fournisseur" value="' + esc(_pdfSupp) + '" oninput="MX.Pages.Orders._setPdfSupp(this.value)">';
+    h += '<datalist id="' + dlId + '">';
+    supps.forEach(function (s) { h += '<option value="' + esc(s) + '">'; });
+    h += '</datalist>';
+    h += '<label class="ord-panel-lbl" for="stk2-pdf-note">Commentaire</label>';
+    h += '<textarea id="stk2-pdf-note" class="fi ord-fi" rows="2" placeholder="Remarques…" oninput="MX.Pages.Orders._setPdfNote(this.value)" style="resize:vertical">' + esc(_pdfNote) + '</textarea>';
+    h += '</div>';
+    h += '<div class="stk2-card-acts">';
+    h += '<button id="stk2-pdf-btn" class="ord-pdf-btn"' + (items.length && !_pdfBusy ? '' : ' disabled') + ' onclick="MX.Pages.Orders._generatePDF()"><i class="fas fa-file-pdf"></i> Générer le bon <span class="ord-pdf-cnt">' + items.length + '</span></button>';
+    h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._export()"><i class="fas fa-download"></i> Exporter le stock (CSV)</button>';
+    h += '</div></div>';
+    h += _renderHistory(MX.state.orders || []);
     return h;
   }
 
+  function _ordAddRows() {
+    var esc = MX.esc, q = (_ordAddQ || '').trim().toLowerCase();
+    var inBon = new Set(_ordLines().map(function (l) { return l.p.id; }));
+    var list = (MX.state.products || []).filter(function (p) {
+      if (inBon.has(p.id)) return false;
+      if (!q) return true;
+      return [p.name, p.ref, p.location, p.supplier].map(function (x) { return String(x || '').toLowerCase(); }).join(' ').indexOf(q) >= 0;
+    }).sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || ''), 'fr'); }).slice(0, 30);
+    if (!list.length) return '<div class="stk2-muted">Aucun autre article.</div>';
+    return list.map(function (p) {
+      return '<button class="stk2-pick-row" data-pid="' + esc(p.id) + '" onclick="MX.Pages.Orders._ordAdd(' + MX.jsArg(p.id) + ')"><span><b>' + esc(p.name || '—') + '</b><small>' + esc(p.location || '') + (p.supplier ? ' · ' + esc(p.supplier) : '') + '</small></span><span class="stk2-pick-n">' + _SC().toQty(p.qty) + '</span></button>';
+    }).join('');
+  }
+  function _ordAddToggle(on) { _ordAddOpen = !!on; _ordAddQ = ''; render(); if (on) setTimeout(function () { var i = document.getElementById('stk2-ord-addq'); if (i) try { i.focus(); } catch (e) {} }, 30); }
+  function _ordAddSearch(v) { _ordAddQ = String(v || ''); var b = document.getElementById('stk2-ord-addlist'); if (b) b.innerHTML = _ordAddRows(); }
+  function _ordAdd(id) { _ordExtra.add(id); _ordExcl.delete(id); render(); }
+  function _setOrdSupp(v) { _ordSupp = String(v || ''); if (_ordSupp && !_pdfSupp) _pdfSupp = _ordSupp; render(); }
+  // Quantité saisie : chiffres seulement ; pas de re-rendu (focus conservé),
+  // seul le compteur et le bouton du bon sont mis à jour.
+  function _setOrdQty(id, v) {
+    var s = String(v || '').replace(/[^\d]/g, '').slice(0, 7);
+    _ordQty[id] = s;
+    var row = document.querySelector('.stk2-ord[data-pid="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"] .stk2-ord-qty');
+    if (row && row.value !== s) row.value = s;
+    _refreshPdfBtn();
+  }
+  function _refreshPdfBtn() {
+    var n = _pdfItems().length;
+    var b = document.getElementById('stk2-pdf-btn');
+    if (b) { b.disabled = !n || _pdfBusy; var c = b.querySelector('.ord-pdf-cnt'); if (c) c.textContent = String(n); }
+  }
+  function _toggleSel(id, on) { if (on) _ordExcl.delete(id); else _ordExcl.add(id); render(); }
+
+  // ── Génération du bon (PDF imprimable) ──
+  // 1. La fenêtre est ouverte PENDANT l'appui (sinon bloquée par le
+  //    navigateur) ; bloquée → message clair, RIEN n'est enregistré.
+  // 2. Le bon est écrit tout de suite dans la fenêtre (fonctionne hors ligne).
+  // 3. Enregistrement avec un identifiant et un numéro calculés à l'avance ;
+  //    échec → message persistant + « Réessayer » (même identifiant : aucun
+  //    doublon) ; pas de réponse en 10 s → « en attente de connexion ».
   function _generatePDF() {
-    var items = _pdfItems();
-    if (!items.length) return;
-    var orders = MX.state.orders || [];
-    var cmdNum = 'CMD-' + String(orders.length + 1).padStart(3, '0');
+    if (_pdfBusy) return;
+    var lines = _pdfItems();
+    if (!lines.length) return;
+    var win = window.open('', '_blank');
+    if (!win) { _pdfBlocked(); return; }
+    var SC = _SC();
+    var id = (MX.DB && MX.DB.newOrderId) ? MX.DB.newOrderId() : ('local' + Date.now());
+    var cmdNum = SC.orderNumber(new Date(), id) || ('CMD-' + Date.now());
     var user = MX.state.currentUser ? MX.state.currentUser.name : (MX.state.adminUser ? (MX.state.adminUser.email || 'Admin').split('@')[0] : 'Utilisateur');
     var now = new Date();
     var dateStr = now.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' });
@@ -1354,17 +1167,18 @@
 
     var rows = '';
     var total = 0;
-    items.forEach(function (p) {
-      var need = _need(p);
-      total += need;
+    lines.forEach(function (l) {
+      var p = l.p;
+      total += l.qty;
       rows += '<tr>';
-      rows += '<td>' + (p.ref || '—') + '</td>';
-      rows += '<td><strong>' + (p.name || '—') + '</strong></td>';
-      rows += '<td>' + (p.location || '—') + '</td>';
+      // D2 V4 (F-17) — document.write (même origine) : chaque champ échappé.
+      rows += '<td>' + MX.esc(p.ref || '—') + '</td>';
+      rows += '<td><strong>' + MX.esc(p.name || '—') + '</strong></td>';
+      rows += '<td>' + MX.esc(p.location || '—') + '</td>';
       rows += '<td style="text-align:center">' + _qty(p) + '</td>';
       rows += '<td style="text-align:center">' + _min(p) + '</td>';
-      rows += '<td style="text-align:center">' + _rec(p) + '</td>';
-      rows += '<td style="text-align:center;color:#DC2626;font-weight:700">' + need + '</td>';
+      rows += '<td style="text-align:center">' + _maxQty(p) + '</td>';
+      rows += '<td style="text-align:center;color:#DC2626;font-weight:700">' + l.qty + '</td>';
       rows += '</tr>';
     });
 
@@ -1396,112 +1210,409 @@
     html += '<div class="meta">';
     html += '<div class="meta-item"><label>Numéro</label><span>' + cmdNum + '</span></div>';
     html += '<div class="meta-item"><label>Date</label><span>' + dateStr + '</span></div>';
-    html += '<div class="meta-item"><label>Créé par</label><span>' + user + '</span></div>';
-    html += '<div class="meta-item"><label>Fournisseur</label><span>' + supplier + '</span></div>';
+    html += '<div class="meta-item"><label>Créé par</label><span>' + MX.esc(user) + '</span></div>';
+    html += '<div class="meta-item"><label>Fournisseur</label><span>' + MX.esc(supplier) + '</span></div>';
     html += '</div>';
     html += '<table>';
-    html += '<thead><tr><th>Référence</th><th>Désignation</th><th>Emplacement</th><th style="text-align:center">Stock actuel</th><th style="text-align:center">Seuil</th><th style="text-align:center">Recommandé</th><th style="text-align:center">Qté à commander</th></tr></thead>';
+    html += '<thead><tr><th>Référence</th><th>Désignation</th><th>Emplacement</th><th style="text-align:center">Stock actuel</th><th style="text-align:center">Seuil</th><th style="text-align:center">Maximum</th><th style="text-align:center">Qté à commander</th></tr></thead>';
     html += '<tbody>' + rows + '</tbody>';
     html += '<tfoot><tr class="total-row"><td colspan="6"><strong>Total à commander</strong></td><td style="text-align:center"><strong>' + total + '</strong></td></tr></tfoot>';
     html += '</table>';
-    if (comment) html += '<div class="comment-box"><strong>Commentaire</strong>' + comment + '</div>';
+    if (comment) html += '<div class="comment-box"><strong>Commentaire</strong>' + MX.esc(comment) + '</div>';
     html += '<div class="footer"><span>Généré par Maintix</span><span>' + dateStr + ' à ' + timeStr + '</span></div>';
     html += '</body></html>';
 
-    var win = window.open('', '_blank');
-    if (win) {
+    try {
       win.document.write(html);
       win.document.close();
-      setTimeout(function () { win.print(); }, 400);
-    }
+      setTimeout(function () { try { win.print(); } catch (e) {} }, 400);
+    } catch (e) { /* fenêtre fermée entre-temps : le bon reste enregistré ci-dessous */ }
 
     var orderData = {
-      number: cmdNum, user: user, supplier: _pdfSupp || '', comment: _pdfNote || '', status: 'pending', createdAt: new Date(),
-      items: items.map(function (p) { return { id: p.id, name: p.name, ref: p.ref || '', location: p.location || '', qty: _qty(p), minQty: _min(p), recQty: _rec(p), need: _need(p) }; })
+      number: cmdNum, user: user, supplier: _pdfSupp || '', comment: _pdfNote || '', status: 'pending',
+      items: lines.map(function (l) { var p = l.p; return { id: p.id, name: p.name || '', ref: p.ref || '', location: p.location || '', qty: _qty(p), minQty: _min(p), maxQty: _maxQty(p), need: l.qty }; })
     };
-    if (MX.DB && MX.DB.addOrder) MX.DB.addOrder(orderData).catch(function (e) { console.error('addOrder error', e); });
-    if (MX.toast) MX.toast(cmdNum + ' généré ✓');
+    _saveOrder({ id: id, data: orderData });
+  }
+  function _pdfBlocked() {
+    MX.showModal({
+      title: 'Fenêtre bloquée',
+      sub: '',
+      body: '<div class="stk2-err" style="display:block">Le navigateur a bloqué la fenêtre du bon de commande. <b>Aucun bon n\'a été enregistré.</b></div>'
+        + '<p class="stk2-muted" style="margin-top:8px">Autorisez les fenêtres (pop-up) pour Maintix dans votre navigateur, puis réessayez.</p>',
+      actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button><button id="stk2-pdf-retry" class="modal-btn confirm" onclick="MX.closeModal();MX.Pages.Orders._generatePDF()">Réessayer</button>'
+    });
+  }
+  function _saveOrder(job) {
+    if (!(MX.DB && MX.DB.addOrder)) return;
+    _pdfBusy = true;
+    _pendingSave = { id: job.id, data: job.data, state: 'saving', msg: '' };
+    _refreshPdfBtn();
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      if (_pendingSave && _pendingSave.id === job.id) { _pendingSave.state = 'waiting'; render(); }
+    }, 10000);
+    MX.DB.addOrder(job.data, job.id).then(function () {
+      settled = true; clearTimeout(timer);
+      _pdfBusy = false;
+      if (_pendingSave && _pendingSave.id === job.id) _pendingSave = null;
+      // Bon enregistré : la sélection repart de zéro (prochain bon).
+      _ordExcl = new Set(); _ordExtra = new Set(); _ordQty = {};
+      if (MX.toast) MX.toast(job.data.number + ' enregistré ✓');
+      render();
+    }).catch(function (e) {
+      settled = true; clearTimeout(timer);
+      _pdfBusy = false;
+      var msg = e && (e.code === 'permission-denied' || /permission/i.test(e.message || ''))
+        ? 'refusé par le serveur (droits insuffisants ou session expirée)'
+        : ((e && e.message) || 'erreur inconnue');
+      _pendingSave = { id: job.id, data: job.data, state: 'error', msg: msg };
+      if (MX.toast) MX.toast('Bon ' + job.data.number + ' NON enregistré : ' + msg, true);
+      render();
+    });
+  }
+  function _renderPendingSave() {
+    var esc = MX.esc, ps = _pendingSave;
+    var h = '<div class="stk-resume-banner stk2-pending-save" data-state="' + esc(ps.state) + '"><div class="stk-resume-txt">';
+    if (ps.state === 'error') h += '<b>Bon ' + esc(ps.data.number) + ' non enregistré</b> : ' + esc(ps.msg) + '. Le bon imprimé n\'est pas encore dans l\'historique.';
+    else if (ps.state === 'waiting') h += '<b>Bon ' + esc(ps.data.number) + '</b> : enregistrement en attente de connexion…';
+    else h += '<b>Bon ' + esc(ps.data.number) + '</b> : enregistrement en cours…';
+    h += '</div>';
+    if (ps.state === 'error') h += '<button class="stk-btn stk-btn-primary" id="stk2-save-retry" onclick="MX.Pages.Orders._retrySave()"><i class="fas fa-rotate-right"></i> Réessayer l\'enregistrement</button>';
+    h += '</div>';
+    return h;
+  }
+  function _retrySave() { if (_pendingSave && _pendingSave.state === 'error' && !_pdfBusy) _saveOrder({ id: _pendingSave.id, data: _pendingSave.data }); }
+
+  // ── Historique des bons : statut explicite, réception, clôture ──
+  function _histStatusStyle(st) {
+    if (st === 'pending')   return 'background:#EAB30820;color:#EAB308;border:1px solid #EAB30880';
+    if (st === 'ordered')   return 'background:rgba(59,130,246,0.15);color:#3B82F6;border:1px solid rgba(59,130,246,0.4)';
+    if (st === 'delivering') return 'background:var(--orange-dim);color:var(--orange);border:1px solid var(--orange-border)';
+    if (st === 'received')  return 'background:var(--green-dim);color:var(--green);border:1px solid var(--green-border)';
+    return 'background:var(--bg4);color:var(--text2);border:1px solid var(--border)';
+  }
+  function _histStatusLabel(st, o) {
+    if (o && o.receiving) return 'Réception interrompue';
+    if (st === 'pending')   return 'En attente';
+    if (st === 'ordered')   return 'Commandée';
+    if (st === 'delivering') return 'En livraison';
+    if (st === 'received')  return (o && o.closedWithoutStock) ? 'Clôturé sans entrée de stock' : 'Reçue';
+    return st || '—';
+  }
+  function _orderRowHtml(o, inModal) {
+    var esc = MX.esc, SC = _SC();
+    var resp = _isResp();
+    var h = '<div class="ord-hist-row" data-order="' + esc(o.id) + '">';
+    h += '<div class="ord-hist-line">';
+    h += '<span class="ord-hist-num">' + esc(o.number || '—') + '</span>';
+    h += '<span class="ord-hist-dt">' + _fmtDate(o.createdAt) + '</span>';
+    h += '<span class="ord-hist-user">' + esc(o.user || '—') + '</span>';
+    h += '<span class="ord-hist-badge" style="' + esc(_histStatusStyle(o.receiving ? 'delivering' : o.status)) + '">' + esc(_histStatusLabel(o.status, o)) + '</span>';
+    h += '</div>';
+    var nRc = (o.receipts || []).filter(function (r) { return r && r.kind !== 'administrative'; }).length;
+    if (nRc) {
+      var rem = SC.remainingByProduct(o), left = Object.keys(rem).reduce(function (s, k) { return s + rem[k]; }, 0);
+      h += '<div class="ord-hist-info">' + nRc + ' réception' + (nRc > 1 ? 's' : '') + (left > 0 && o.status !== 'received' ? ' · reste ' + left + ' à recevoir' : '') + '</div>';
+    }
+    // Statut, réception, suppression : responsables uniquement (même
+    // contrôle côté serveur, firestore.rules /orders).
+    if (resp) {
+      var a = '';
+      var hasLines = SC.orderLines(o).length > 0;
+      if (o.receiving) {
+        a += '<button class="stk-btn stk-btn-primary ord-hist-rcv" onclick="' + (inModal ? 'MX.closeModal();' : '') + 'MX.Pages.Orders._openReceive(' + MX.jsArg(o.id) + ')"><i class="fas fa-rotate-right"></i> Reprendre la réception</button>';
+      } else if (o.status !== 'received') {
+        if (o.status === 'pending') a += '<button class="stk-btn stk-btn-ghost ord-hist-upd" data-status="ordered" onclick="MX.Pages.Orders._updOrderStatus(' + MX.jsArg(o.id) + ',\'ordered\')">Commandée</button>';
+        if (o.status === 'pending' || o.status === 'ordered') a += '<button class="stk-btn stk-btn-ghost ord-hist-upd" data-status="delivering" onclick="MX.Pages.Orders._updOrderStatus(' + MX.jsArg(o.id) + ',\'delivering\')">En livraison</button>';
+        if (hasLines) a += '<button class="stk-btn stk-btn-primary ord-hist-rcv" onclick="' + (inModal ? 'MX.closeModal();' : '') + 'MX.Pages.Orders._openReceive(' + MX.jsArg(o.id) + ')"><i class="fas fa-box-open"></i> Réceptionner</button>';
+        a += '<button class="stk-btn stk-btn-ghost ord-hist-close" onclick="' + (inModal ? 'MX.closeModal();' : '') + 'MX.Pages.Orders._closeWithoutStock(' + MX.jsArg(o.id) + ')">Clôturer sans entrée de stock</button>';
+      }
+      a += '<button class="ord-hist-del" title="Supprimer le bon" aria-label="Supprimer le bon ' + esc(o.number || '') + '" onclick="' + (inModal ? 'MX.closeModal();' : '') + 'MX.Pages.Orders._deleteOrder(' + MX.jsArg(o.id) + ')"><i class="fas fa-trash"></i></button>';
+      h += '<div class="ord-hist-acts">' + a + '</div>';
+    }
+    h += '</div>';
+    return h;
+  }
+  function _renderHistory(orders) {
+    var h = '<div class="ord-panel" style="margin-top:14px">';
+    h += '<div class="ord-panel-ttl"><i class="fas fa-clipboard-list"></i> Bons de commande</div>';
+    if (!orders || orders.length === 0) {
+      h += '<div style="padding:20px;text-align:center;color:var(--text3);font-size:12px">Aucune commande</div>';
+      h += '</div>';
+      return h;
+    }
+    // Réceptions interrompues d'abord (reprise visible).
+    var sorted = orders.slice().sort(function (a, b) { return (b.receiving ? 1 : 0) - (a.receiving ? 1 : 0); });
+    h += '<div class="ord-hist-list">';
+    sorted.slice(0, 5).forEach(function (o) { h += _orderRowHtml(o, false); });
+    h += '</div>';
+    if (orders.length > 5) {
+      h += '<div style="padding:0 12px 12px">';
+      h += '<button class="ord-hist-more" onclick="MX.Pages.Orders._showAllHistory()">Voir tous les bons (' + orders.length + ')</button>';
+      h += '</div>';
+    }
+    h += '</div>';
+    return h;
+  }
+  function _showAllHistory() {
+    var orders = MX.state.orders || [];
+    if (!orders.length) {
+      MX.showModal({ title: 'Bons de commande', sub: '', body: '<p style="color:var(--text3);font-size:13px">Aucune commande enregistrée.</p>', actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+      return;
+    }
+    var body = '<div class="ord-hist-list" style="max-height:60vh;overflow-y:auto">';
+    orders.forEach(function (o) { body += _orderRowHtml(o, true); });
+    body += '</div>';
+    MX.showModal({ title: 'Bons de commande', sub: orders.length + ' bon' + (orders.length > 1 ? 's' : ''), body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+  }
+  function _updOrderStatus(id, status) {
+    if (!_isResp()) return;
+    if (status !== 'ordered' && status !== 'delivering') return;
+    if (MX.DB && MX.DB.updateOrderStatus) {
+      MX.DB.updateOrderStatus(id, status).then(function () {
+        if (MX.toast) MX.toast('Statut : ' + _histStatusLabel(status));
+        render();
+      }).catch(function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); });
+    }
+  }
+
+  // ── Réception PHYSIQUE d'un bon (responsables) : quantités réellement
+  // reçues, modifiables ; reprise sans doublon (voir db.js:receiveOrder).
+  function _orderById(id) { return (MX.state.orders || []).find(function (x) { return x.id === id; }) || null; }
+  function _openReceive(orderId) {
+    if (!_isResp()) { if (MX.toast) MX.toast('Réception réservée aux responsables', true); return; }
+    var o = _orderById(orderId);
+    if (!o) return;
+    var SC = _SC();
+    var resumed = !!(o.receiving && parseInt(o.receiving.n, 10) >= 1);
+    var lines = SC.orderLines(o);
+    var rem = SC.remainingByProduct(o), got = SC.receivedByProduct(o);
+    var vals = {};
+    if (resumed) {
+      var rl = o.receiving.lines || {};
+      Object.keys(rl).forEach(function (pid) { vals[pid] = String(SC.toQty(rl[pid])); });
+    } else {
+      lines.forEach(function (l) { vals[l.id] = String(rem[l.id] || 0); });
+    }
+    _rcv = { orderId: orderId, number: o.number || '', resumed: resumed, n: SC.nextReceiptNo(o), lines: lines, vals: vals, got: got, rem: rem, close: true, busy: false, result: null, err: '' };
+    _rcv.close = _rcvAllCovered();
+    _renderReceive();
+  }
+  function _rcvAllCovered() {
+    if (!_rcv) return false;
+    return _rcv.lines.every(function (l) { return _SC().toQty(_rcv.vals[l.id]) >= (_rcv.rem[l.id] || 0); });
+  }
+  function _renderReceive() {
+    var esc = MX.esc, SC = _SC(), r = _rcv;
+    if (!r) return;
+    var body = '<div class="stk2-rcv">';
+    body += '<div class="stk2-muted" style="margin-bottom:8px">' + (r.resumed
+      ? '<b>Reprise de la réception n° ' + r.n + '</b> : les quantités enregistrées au démarrage sont rejouées ; les lignes déjà passées ne sont jamais ajoutées deux fois.'
+      : 'Réception physique n° ' + r.n + ' : saisissez les quantités <b>réellement reçues</b>. Chaque ligne crée une entrée de stock (motif « Réception ' + esc(r.number) + ' »).') + '</div>';
+    body += '<div class="stk2-rcv-list">';
+    r.lines.forEach(function (l) {
+      var p = _prodById(l.id);
+      var res = r.result && r.result.lineState ? r.result.lineState[l.id] : '';
+      body += '<div class="stk2-rcv-row' + (p ? '' : ' stk2-rcv-row--missing') + '" data-pid="' + esc(l.id) + '"' + (res ? ' data-state="' + esc(res) + '"' : '') + '>';
+      body += '<span class="stk2-rcv-main"><b>' + esc(l.name || (p && p.name) || '—') + '</b><small>commandé ' + l.need + ' · déjà reçu ' + (r.got[l.id] || 0) + (p ? ' · stock ' + SC.toQty(p.qty) : ' · <span style="color:var(--red)">article supprimé</span>') + '</small></span>';
+      if (r.resumed) {
+        body += '<span class="stk2-rcv-fixed">' + esc(r.vals[l.id] || '0') + '</span>';
+      } else {
+        body += '<input class="stk2-rcv-qty" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7" value="' + esc(r.vals[l.id] || '0') + '" oninput="MX.Pages.Orders._rcvInput(' + MX.jsArg(l.id) + ',this.value)"' + (p ? '' : ' disabled') + ' aria-label="Quantité reçue — ' + esc(l.name || '') + '">';
+      }
+      if (res) body += '<span class="stk2-rcv-state">' + (res === 'ok' ? '✓' : res === 'missing' ? 'ignoré' : '✗') + '</span>';
+      body += '</div>';
+    });
+    body += '</div>';
+    body += '<label class="stk2-rcv-close"><input id="stk2-rcv-closechk" type="checkbox"' + (r.close ? ' checked' : '') + ' onchange="MX.Pages.Orders._rcvClose(this.checked)"> Clôturer le bon après cette réception (tout est reçu)</label>';
+    body += '<div id="stk2-rcv-prog" class="stk2-muted">' + (r.prog ? esc(r.prog) : '') + '</div>';
+    body += '<div id="stk2-rcv-err" class="stk2-err" role="alert">' + (r.err ? esc(r.err) : '') + '</div>';
+    body += '</div>';
+    var actions = '<button class="modal-btn cancel" onclick="MX.Pages.Orders._rcvCancel()"' + (r.busy ? ' disabled' : '') + '>Fermer</button>'
+      + '<button id="stk2-rcv-ok" class="modal-btn confirm" onclick="MX.Pages.Orders._rcvConfirm()"' + (r.busy ? ' disabled aria-busy="true"' : '') + '>'
+      + (r.busy ? '<i class="fas fa-spinner fa-spin"></i> Enregistrement…' : (r.resumed || (r.result && !r.result.finished) ? 'Reprendre la réception' : 'Valider la réception')) + '</button>';
+    MX.showModal({ title: 'Réception — ' + esc(r.number || 'bon'), sub: '', body: body, actions: actions });
+  }
+  function _rcvInput(pid, v) {
+    if (!_rcv || _rcv.busy || _rcv.resumed) return;
+    var s = String(v || '').replace(/[^\d]/g, '').slice(0, 7);
+    _rcv.vals[pid] = s;
+    var inp = document.querySelector('.stk2-rcv-row[data-pid="' + (window.CSS && CSS.escape ? CSS.escape(pid) : pid) + '"] .stk2-rcv-qty');
+    if (inp && inp.value !== s) inp.value = s;
+    // « Clôturer le bon » suit les quantités : coché seulement si tout le
+    // reste à recevoir est couvert (modifiable ensuite par l'utilisateur).
+    _rcv.close = _rcvAllCovered();
+    var chk = document.getElementById('stk2-rcv-closechk'); if (chk) chk.checked = _rcv.close;
+  }
+  function _rcvClose(on) { if (_rcv) _rcv.close = !!on; }
+  function _rcvCancel() { if (_rcv && _rcv.busy) return; _rcv = null; MX.closeModal(); render(); }
+  function _rcvConfirm() {
+    var r = _rcv;
+    if (!r || r.busy) return;
+    var SC = _SC();
+    // Reprise (réception déjà démarrée, ici ou ailleurs) : lines = null →
+    // les quantités enregistrées dans le bon font foi.
+    var again = r.resumed || (r.result && !r.result.finished);
+    var lines = null;
+    if (!again) {
+      lines = {};
+      r.lines.forEach(function (l) { var q = SC.toQty(r.vals[l.id]); if (q > 0 && _prodById(l.id)) lines[l.id] = q; });
+      if (!Object.keys(lines).length) { r.err = 'Saisissez au moins une quantité reçue.'; _renderReceive(); return; }
+    }
+    r.busy = true; r.err = ''; r.prog = 'Démarrage…';
+    _renderReceive();
+    MX.syncStart && MX.syncStart();
+    var lineState = (r.result && r.result.lineState) || {};
+    MX.DB.receiveOrder(r.orderId, lines, r.close, r.number, function (i, total, pid, state) {
+      lineState[pid] = state;
+      var pr = document.getElementById('stk2-rcv-prog'); if (pr) pr.textContent = i + ' / ' + total + ' ligne(s) traitée(s)';
+    }).then(function (res) {
+      MX.syncEnd && MX.syncEnd();
+      r.busy = false;
+      res.lineState = lineState;
+      r.result = res; r.n = res.n;
+      if (res.finished) {
+        var nOk = Object.keys(res.done || {}).length;
+        _rcv = null;
+        MX.closeModal();
+        if (MX.toast) MX.toast(res.already
+          ? 'Réception n° ' + res.n + ' déjà terminée (autre appareil) ✓'
+          : 'Réception n° ' + res.n + ' enregistrée ✓ (' + nOk + ' article' + (nOk > 1 ? 's' : '') + (res.skipped && res.skipped.length ? ', ' + res.skipped.length + ' supprimé(s) ignoré(s)' : '') + ')');
+        render();
+        return;
+      }
+      r.resumed = true;
+      // Les quantités rejouées sont celles enregistrées au démarrage.
+      var o = _orderById(r.orderId);
+      if (o && o.receiving && o.receiving.lines) { r.vals = {}; Object.keys(o.receiving.lines).forEach(function (k) { r.vals[k] = String(SC.toQty(o.receiving.lines[k])); }); }
+      r.prog = '';
+      r.err = 'Réception interrompue : ' + res.failed.length + ' ligne(s) non enregistrée(s) (' + res.failed.map(function (f) { return f.message; }).slice(0, 2).join(' ; ') + '). Les lignes déjà passées sont conservées ; reprenez pour terminer (aucun doublon).';
+      _renderReceive();
+      render();
+    }).catch(function (e) {
+      MX.syncFail && MX.syncFail();
+      r.busy = false; r.prog = '';
+      r.err = e && (e.code === 'permission-denied' || /permission/i.test(e.message || ''))
+        ? 'Refusé par le serveur (droits insuffisants ou session expirée). Rien n\'a été ajouté au stock par cette tentative.'
+        : ((e && e.message) || 'Erreur inconnue');
+      // Démarrée ailleurs entre-temps : bascule en reprise.
+      var o = _orderById(r.orderId);
+      if (o && o.receiving) r.resumed = true;
+      _renderReceive();
+    });
+  }
+
+  // ── Clôture ADMINISTRATIVE (ancien bon) : aucun mouvement de stock.
+  // Confirmation explicite obligatoire (case à cocher + bouton dédié).
+  function _closeWithoutStock(orderId) {
+    if (!_isResp()) return;
+    var o = _orderById(orderId);
+    if (!o) return;
+    var esc = MX.esc;
+    var body = '<div class="stk2-err" style="display:block"><b>Aucune quantité ne sera ajoutée au stock.</b></div>'
+      + '<p style="font-size:13px;line-height:1.5;margin:10px 0">Cette clôture marque le bon <b>' + esc(o.number || '') + '</b> comme reçu <b>sans réception physique</b>. À utiliser uniquement pour un ancien bon dont les articles ont déjà été saisis à la main. Pour une livraison réelle, utilisez « Réceptionner ».</p>'
+      + '<label class="stk2-rcv-close"><input id="stk2-close-ack" type="checkbox" onchange="document.getElementById(\'stk2-close-ok\').disabled=!this.checked"> Je confirme : aucune entrée de stock ne doit être créée.</label>';
+    var actions = '<button class="modal-btn cancel" onclick="MX.closeModal()">Annuler</button>'
+      + '<button id="stk2-close-ok" class="modal-btn danger" disabled onclick="MX.Pages.Orders._closeWithoutStockConfirm(' + MX.jsArg(orderId) + ')">Clôturer sans entrée de stock</button>';
+    MX.showModal({ title: 'Clôturer sans entrée de stock ?', sub: '', body: body, actions: actions });
+  }
+  function _closeWithoutStockConfirm(orderId) {
+    var ack = document.getElementById('stk2-close-ack');
+    if (!ack || !ack.checked) return;
+    var b = document.getElementById('stk2-close-ok'); if (b) b.disabled = true;
+    MX.DB.closeOrderWithoutStock(orderId).then(function (res) {
+      MX.closeModal();
+      if (MX.toast) MX.toast(res && res.already ? 'Ce bon était déjà clôturé.' : 'Bon clôturé sans entrée de stock');
+      render();
+    }).catch(function (e) {
+      if (b) b.disabled = false;
+      if (MX.toast) MX.toast('Erreur: ' + (e && e.message), true);
+    });
   }
 
   // ══════════════════════════════════════════════════════════════════════
-  // CRUD Produit — CONSERVÉ (ajout du champ maxQty)
+  // CRUD Produit (responsables) — champs essentiels + « Plus d'options »
   // ══════════════════════════════════════════════════════════════════════
   function _openProdModal(id) {
     var esc = MX.esc;
     var prods = MX.state.products || [];
     var p = id ? prods.find(function (x) { return x.id === id; }) : null;
-    var catDlId = 'prod-cat-dl';
-    var suppDlId = 'prod-supp-dl';
     var suppliers = _getSuppliers();
+    var L = 'style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px"';
 
-    var title = p ? 'Modifier le produit' : 'Nouveau produit';
-    var sub   = p ? ('Réf. ' + (p.ref || '—')) : 'Ajouter un produit au stock';
+    var title = p ? 'Modifier l\'article' : 'Nouvel article';
+    var sub   = p ? ('Réf. ' + esc(p.ref || '—')) : 'Ajouter un article au stock';
 
-    var fields = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">';
-    fields += '<div style="grid-column:1/-1"><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">Désignation</label>';
-    fields += '<input id="prod-name" class="fi" type="text" placeholder="Nom du produit" value="' + esc(p ? p.name || '' : '') + '"></div>';
+    var f = '<div class="stk2-form">';
+    f += '<div class="stk2-form-full"><label ' + L + ' for="prod-name">Désignation</label>';
+    f += '<input id="prod-name" class="fi" type="text" placeholder="Nom de l\'article" value="' + esc(p ? p.name || '' : '') + '"></div>';
 
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">Référence</label>';
-    fields += '<input id="prod-ref" class="fi" type="text" placeholder="Référence" value="' + esc(p ? p.ref || '' : '') + '"></div>';
+    f += '<div class="stk2-form-full"><label ' + L + ' for="prod-loc">Emplacement</label>';
+    f += '<input id="prod-loc" class="fi" type="text" list="prod-loc-dl" placeholder="Ex: Armoire A3, Hall B" value="' + esc(p ? p.location || '' : '') + '">';
+    f += '<datalist id="prod-loc-dl">' + _getLocations().map(function (l) { return '<option value="' + esc(l) + '">'; }).join('') + '</datalist></div>';
 
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">Catégorie</label>';
-    fields += '<input id="prod-cat" class="fi" type="text" placeholder="Catégorie" list="' + catDlId + '" value="' + esc(p ? p.category || '' : '') + '">';
-    fields += '<datalist id="' + catDlId + '">' + _CATEGORIES.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>';
-
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">Emplacement</label>';
-    fields += '<input id="prod-loc" class="fi" type="text" placeholder="Ex: Armoire A3, Hall B" value="' + esc(p ? p.location || '' : '') + '"></div>';
-
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">📊 Stock constaté</label>';
+    f += '<div><label ' + L + ' for="prod-qty">Stock actuel</label>';
     // Article existant : quantité en lecture seule — toute modification passe
     // par « Corriger » (mouvement historisé dans stock_movements).
     if (p) {
-      fields += '<input id="prod-qty" class="fi" type="number" value="' + _qty(p) + '" disabled aria-describedby="prod-qty-help">';
-      fields += '<div id="prod-qty-help" style="font-size:10.5px;color:var(--text3);margin-top:4px">Pour changer la quantité : <a href="#" onclick="event.preventDefault();MX.Pages.Orders._openMove(\'' + esc(id) + '\',\'correction\')">Corriger le stock</a> (historisé).</div></div>';
+      f += '<input id="prod-qty" class="fi" type="number" value="' + _qty(p) + '" disabled aria-describedby="prod-qty-help">';
+      f += '<div id="prod-qty-help" style="font-size:10.5px;color:var(--text3);margin-top:4px"><a href="#" onclick="event.preventDefault();MX.Pages.Orders._openMove(' + MX.jsArg(id) + ',\'correction\')">Corriger le stock</a> (historisé).</div></div>';
     } else {
-      fields += '<input id="prod-qty" class="fi" type="number" min="0" inputmode="numeric" placeholder="0" value=""></div>';
+      f += '<input id="prod-qty" class="fi" type="number" min="0" inputmode="numeric" placeholder="0" value=""></div>';
     }
+    f += '<div><label ' + L + ' for="prod-minqty">Minimum</label>';
+    f += '<input id="prod-minqty" class="fi" type="number" min="0" inputmode="numeric" placeholder="0" value="' + (p ? _min(p) : '') + '"></div>';
+    f += '<div><label ' + L + ' for="prod-maxqty">Maximum <span style="font-weight:400;color:var(--text3)">(objectif)</span></label>';
+    f += '<input id="prod-maxqty" class="fi" type="number" min="0" inputmode="numeric" placeholder="' + (p ? 'Actuel : ' + _maxQty(p) : 'Ex: 20') + '" value="' + (p && p.maxQty !== undefined && p.maxQty !== null && p.maxQty !== '' ? parseInt(p.maxQty, 10) : '') + '"></div>';
+    f += '</div>';
 
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--red);display:block;margin-bottom:5px">📉 Stock minimum</label>';
-    fields += '<input id="prod-minqty" class="fi" type="number" min="0" placeholder="0" value="' + (p ? _min(p) : '') + '"></div>';
-
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--green);display:block;margin-bottom:5px">📦 Stock maximum <span style="font-size:10px;font-weight:400;color:var(--text3)">(objectif de réassort)</span></label>';
-    fields += '<input id="prod-maxqty" class="fi" type="number" min="0" placeholder="Ex: 20" value="' + (p && p.maxQty !== undefined && p.maxQty !== null && p.maxQty !== '' ? parseInt(p.maxQty, 10) : '') + '"></div>';
-
-    fields += '<div><label style="font-size:11px;font-weight:600;color:var(--cyan);display:block;margin-bottom:5px">Stock recommandé <span style="font-size:10px;font-weight:400;color:var(--text3)">(bon de commande, optionnel)</span></label>';
-    fields += '<input id="prod-recqty" class="fi" type="number" min="0" placeholder="Ex: 20" value="' + (p && p.recQty ? parseInt(p.recQty, 10) : '') + '"></div>';
-
-    fields += '<div style="grid-column:1/-1"><label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:5px">Fournisseur</label>';
-    fields += '<input id="prod-supplier" class="fi" type="text" placeholder="Fournisseur" list="' + suppDlId + '" value="' + esc(p ? p.supplier || '' : '') + '">';
-    fields += '<datalist id="' + suppDlId + '">' + suppliers.map(function (s) { return '<option value="' + esc(s) + '">'; }).join('') + '</datalist></div>';
-    fields += '</div>';
+    f += '<details class="stk2-more"' + (p && (p.ref || p.category || p.supplier) ? '' : '') + '><summary>Plus d\'options</summary><div class="stk2-form">';
+    f += '<div><label ' + L + ' for="prod-ref">Référence</label>';
+    f += '<input id="prod-ref" class="fi" type="text" placeholder="Référence" value="' + esc(p ? p.ref || '' : '') + '"></div>';
+    f += '<div><label ' + L + ' for="prod-cat">Catégorie</label>';
+    f += '<input id="prod-cat" class="fi" type="text" placeholder="Catégorie" list="prod-cat-dl" value="' + esc(p ? p.category || '' : '') + '">';
+    f += '<datalist id="prod-cat-dl">' + _CATEGORIES.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>';
+    f += '<div class="stk2-form-full"><label ' + L + ' for="prod-supplier">Fournisseur</label>';
+    f += '<input id="prod-supplier" class="fi" type="text" placeholder="Fournisseur" list="prod-supp-dl" value="' + esc(p ? p.supplier || '' : '') + '">';
+    f += '<datalist id="prod-supp-dl">' + suppliers.map(function (s) { return '<option value="' + esc(s) + '">'; }).join('') + '</datalist></div>';
+    // Ancien « Stock recommandé » : conservé (données), utilisé seulement si
+    // le Maximum est vide (repli Maximum → Recommandé → 2 × Minimum).
+    f += '<div class="stk2-form-full"><label ' + L + ' for="prod-recqty">Ancien stock recommandé <span style="font-weight:400;color:var(--text3)">(utilisé si Maximum vide)</span></label>';
+    f += '<input id="prod-recqty" class="fi" type="number" min="0" inputmode="numeric" placeholder="—" value="' + (p && p.recQty ? parseInt(p.recQty, 10) : '') + '"></div>';
+    f += '</div></details>';
 
     var actions = '';
-    if (p) actions += '<button class="modal-btn danger" onclick="MX.Pages.Orders._delProd(\'' + esc(id) + '\')">Supprimer</button>';
+    if (p) actions += '<button class="modal-btn danger" onclick="MX.Pages.Orders._delProd(' + MX.jsArg(id) + ')">Supprimer</button>';
     actions += '<button class="modal-btn cancel" onclick="MX.closeModal()">Annuler</button>';
-    actions += '<button class="modal-btn confirm" onclick="MX.Pages.Orders._saveProd(' + (id ? '\'' + esc(id) + '\'' : 'null') + ')">' + (p ? 'Enregistrer' : 'Ajouter') + '</button>';
+    actions += '<button class="modal-btn confirm" onclick="MX.Pages.Orders._saveProd(' + (id ? MX.jsArg(id) : 'null') + ')">' + (p ? 'Enregistrer' : 'Ajouter') + '</button>';
 
-    MX.showModal({ title: title, sub: sub, body: fields, actions: actions });
+    MX.showModal({ title: title, sub: sub, body: f, actions: actions });
   }
 
   function _saveProd(id) {
-    var name     = (document.getElementById('prod-name')     || {}).value || '';
-    var ref      = (document.getElementById('prod-ref')      || {}).value || '';
-    var cat      = (document.getElementById('prod-cat')      || {}).value || '';
-    var loc      = (document.getElementById('prod-loc')      || {}).value || '';
-    var qty      = parseInt((document.getElementById('prod-qty')    || {}).value || '0', 10);
-    var minQty   = parseInt((document.getElementById('prod-minqty') || {}).value || '0', 10);
-    var maxRaw   = (document.getElementById('prod-maxqty') || {}).value;
-    var supplier = (document.getElementById('prod-supplier') || {}).value || '';
-    var recQty   = parseInt((document.getElementById('prod-recqty') || {}).value || '0', 10);
+    var val = function (k) { var e = document.getElementById(k); return e ? e.value : ''; };
+    var p = id ? _prodById(id) : null;
+    var name = val('prod-name'), ref = val('prod-ref'), cat = val('prod-cat'), loc = val('prod-loc'), supplier = val('prod-supplier');
+    var qty      = parseInt(val('prod-qty') || '0', 10);
+    var minQty   = parseInt(val('prod-minqty') || '0', 10);
+    var maxRaw   = val('prod-maxqty');
+    var recRaw   = val('prod-recqty');
 
     if (!name.trim()) { if (MX.toast) MX.toast('Le nom est obligatoire', true); return; }
     if (isNaN(qty) || qty < 0) qty = 0;
     if (isNaN(minQty) || minQty < 0) minQty = 0;
-    if (isNaN(recQty) || recQty < 0) recQty = 0;
-    var data = { name: name.trim(), ref: ref.trim(), category: cat.trim(), location: loc.trim(), minQty: minQty, recQty: recQty, supplier: supplier.trim() };
+    var data = { name: name.trim(), ref: ref.trim(), category: cat.trim(), location: loc.trim(), minQty: minQty, supplier: supplier.trim() };
     data.maxQty = (maxRaw !== undefined && maxRaw !== null && maxRaw !== '') ? Math.max(0, parseInt(maxRaw, 10) || 0) : null;
+    // recQty : écrit seulement s'il est saisi, ou s'il existait (donnée
+    // historique jamais ajoutée ni effacée sans action explicite).
+    if (recRaw !== '' || (p && p.recQty !== undefined)) {
+      var rq = parseInt(recRaw || '0', 10);
+      data.recQty = isNaN(rq) || rq < 0 ? 0 : rq;
+    }
 
-    var done = function () { MX.closeModal(); if (MX.toast) MX.toast(id ? 'Produit mis à jour ✓' : 'Produit ajouté ✓'); render(); };
+    var done = function () { MX.closeModal(); if (MX.toast) MX.toast(id ? 'Article mis à jour ✓' : 'Article ajouté ✓'); render(); };
     var fail = function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); };
     // Modification : la quantité n'est JAMAIS écrite ici (voir « Corriger »).
     if (id) MX.DB.updateProduct(id, data).then(done).catch(fail);
@@ -1509,54 +1620,15 @@
   }
 
   function _delProd(id) {
-    var prods = MX.state.products || [];
-    var p = prods.find(function (x) { return x.id === id; });
+    var p = _prodById(id);
     var name = p ? p.name : id;
     if (!confirm('Supprimer "' + name + '" ? Cette action est irréversible.')) return;
     MX.DB.deleteProduct(id).then(function () {
       MX.closeModal();
-      _sel.delete(id);
-      if (MX.toast) MX.toast('Produit supprimé');
+      _ordExcl.delete(id); _ordExtra.delete(id); delete _ordQty[id];
+      if (MX.toast) MX.toast('Article supprimé');
       render();
     }).catch(function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); });
-  }
-
-  function _prodMenu(e, id) {
-    e.stopPropagation();
-    var esc = MX.esc;
-    var prods = MX.state.products || [];
-    var p = prods.find(function (x) { return x.id === id; });
-    if (!p) return;
-    var name = p.name || id;
-    var body = '<div style="display:flex;flex-direction:column;gap:8px">';
-    body += '<button class="modal-btn confirm" onclick="MX.closeModal();MX.Pages.Orders._openProdModal(\'' + esc(id) + '\')">&#9998; Modifier</button>';
-    body += '<button class="modal-btn cancel" onclick="MX.closeModal();MX.Pages.Orders._setOrderStatus(\'' + esc(id) + '\',\'ordered\')">&#128230; Marquer commandée</button>';
-    body += '<button class="modal-btn cancel" onclick="MX.closeModal();MX.Pages.Orders._setOrderStatus(\'' + esc(id) + '\',\'delivering\')">&#128666; En livraison</button>';
-    body += '<button class="modal-btn cancel" onclick="MX.closeModal();MX.Pages.Orders._setOrderStatus(\'' + esc(id) + '\',\'received\')">&#9989; Réceptionné</button>';
-    body += '<button class="modal-btn cancel" onclick="MX.closeModal();MX.Pages.Orders._setOrderStatus(\'' + esc(id) + '\',\'\')">&#8635; Réinitialiser</button>';
-    body += '</div>';
-    MX.showModal({ title: 'Actions — ' + esc(name), sub: '', body: body, actions: '' });
-  }
-
-  function _setOrderStatus(id, status) {
-    if (MX.DB && MX.DB.updateProduct) {
-      MX.DB.updateProduct(id, { orderStatus: status }).then(function () {
-        if (MX.toast) MX.toast('Statut mis à jour ✓');
-        render();
-      }).catch(function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); });
-    }
-  }
-
-  function _cycleOrderStatus(id, current) {
-    var cycle = ['pending', 'ordered', 'delivering', 'received'];
-    var idx  = cycle.indexOf(current);
-    var next = cycle[(idx + 1) % cycle.length];
-    if (MX.DB && MX.DB.updateOrderStatus) {
-      MX.DB.updateOrderStatus(id, next).then(function () {
-        if (MX.toast) MX.toast('Statut: ' + _histStatusLabel(next));
-        render();
-      }).catch(function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); });
-    }
   }
 
   function _deleteOrder(id) {
@@ -1578,30 +1650,6 @@
         { label: 'Annuler', cls: 'cancel' }
       ]
     );
-  }
-
-  function _showAllHistory() {
-    var esc = MX.esc;
-    var orders = MX.state.orders || [];
-    if (!orders.length) {
-      MX.showModal({ title: 'Historique', sub: '', body: '<p style="color:var(--text3);font-size:13px">Aucune commande enregistrée.</p>', actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
-      return;
-    }
-    var body = '<div style="display:flex;flex-direction:column;gap:6px;max-height:400px;overflow-y:auto">';
-    orders.forEach(function (o) {
-      body += '<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:8px">';
-      body += '<span style="font-size:12px;font-weight:700;font-family:var(--ffm);color:var(--text1);flex-shrink:0">' + esc(o.number || '—') + '</span>';
-      body += '<span style="font-size:10px;color:var(--text3);flex-shrink:0">' + _fmtDate(o.createdAt) + '</span>';
-      body += '<span style="font-size:11px;color:var(--text2);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(o.user || '—') + '</span>';
-      body += '<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;white-space:nowrap;' + _histStatusStyle(o.status) + '">' + _histStatusLabel(o.status) + '</span>';
-      if (_isResp()) {
-        body += '<button class="ord-hist-upd" onclick="MX.Pages.Orders._cycleOrderStatus(\'' + esc(o.id) + '\',\'' + esc(o.status) + '\')">&#8635;</button>';
-        body += '<button class="ord-hist-del" title="Supprimer" onclick="MX.closeModal();MX.Pages.Orders._deleteOrder(\'' + esc(o.id) + '\')">&#10005;</button>';
-      }
-      body += '</div>';
-    });
-    body += '</div>';
-    MX.showModal({ title: 'Historique des commandes', sub: orders.length + ' commande' + (orders.length > 1 ? 's' : ''), body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
   }
 
   function _export() {
@@ -1641,14 +1689,6 @@
     _goTabNoRender(tab);
     render();
   }
-  function _setFilter(f) { _filter = f; render(); }
-  function _onSearch(v) { _search = v; render(); }
-  function _toggleSel(id, on) { if (on) _sel.add(id); else _sel.delete(id); render(); }
-  function _selAllVis(on) {
-    var vis = _filtered();
-    vis.forEach(function (p) { if (on) _sel.add(p.id); else _sel.delete(p.id); });
-    render();
-  }
 
   window.MX = window.MX || {};
   window.MX.Pages = window.MX.Pages || {};
@@ -1656,30 +1696,38 @@
     render: render,
     updateQty: updateQty,
     _goTab: _goTab,
-    _setFilter: _setFilter,
-    _onSearch: _onSearch,
     _toggleSel: _toggleSel,
-    _selAllVis: _selAllVis,
-    _setPdfSupp: function (v) { _pdfSupp = v; },
-    _setPdfNote: function (v) { _pdfNote = v; },
-    _setPdfInc: function (k, v) { _pdfInc[k] = !!v; render(); },
+    _setPdfSupp: function (v) { _pdfSupp = String(v == null ? '' : v); },
+    _setPdfNote: function (v) { _pdfNote = String(v == null ? '' : v); },
+    _setOrdSupp: _setOrdSupp,
+    _setOrdQty: _setOrdQty,
+    _ordAddToggle: _ordAddToggle,
+    _ordAddSearch: _ordAddSearch,
+    _ordAdd: _ordAdd,
+    _generatePDF: _generatePDF,
+    _retrySave: _retrySave,
     _openProdModal: _openProdModal,
     _saveProd: _saveProd,
     _delProd: _delProd,
-    _generatePDF: _generatePDF,
-    _prodMenu: _prodMenu,
-    _setOrderStatus: _setOrderStatus,
-    _cycleOrderStatus: _cycleOrderStatus,
+    _updOrderStatus: _updOrderStatus,
     _deleteOrder: _deleteOrder,
     _showAllHistory: _showAllHistory,
+    _openReceive: _openReceive,
+    _rcvInput: _rcvInput,
+    _rcvClose: _rcvClose,
+    _rcvCancel: _rcvCancel,
+    _rcvConfirm: _rcvConfirm,
+    _closeWithoutStock: _closeWithoutStock,
+    _closeWithoutStockConfirm: _closeWithoutStockConfirm,
     _export: _export,
     _startCheck: _startCheck,
-    _startCheckFromSelect: _startCheckFromSelect,
     _resumeCheck: _resumeCheck,
     _cancelCheck: _cancelCheck,
     _validateCheck: _validateCheck,
     _resumeValidation: _resumeValidation,
     _viewCheckDetail: _viewCheckDetail,
+    _ckStep: _ckStep,
+    _checkLater: _checkLater,
     _scanStart: _scanStart,
     _scanCancel: _scanCancel,
     _rerender: render,
@@ -1687,19 +1735,24 @@
     _setArtFilter: _setArtFilter,
     _setArtLoc: _setArtLoc,
     _showLoc: _showLoc,
+    _openLocPicker: _openLocPicker,
+    _openPicker: _openPicker,
+    _pickSearch: _pickSearch,
+    _pickChoose: _pickChoose,
     _openArticle: _openArticle,
     _openMove: _openMove,
     _mvInput: _mvInput,
     _mvStep: _mvStep,
     _mvType: _mvType,
     _mvReason: _mvReason,
+    _mvMotif: _mvMotif,
     _mvCancel: _mvCancel,
     _mvConfirm: _mvConfirm,
     _loadMovs: _loadMovs,
     // Exposée pour réutilisation par l'Accueil (cockpit) : mêmes règles que
-    // celles affichées ici (badge "Sous le seuil" v2, _statusMax), aucune
-    // formule dupliquée. Un produit doit avoir été contrôlé au moins une
-    // fois (lastCheckAt) pour être considéré fiable.
+    // celles affichées ici (_statusMax), aucune formule dupliquée. Un produit
+    // doit avoir été contrôlé au moins une fois (lastCheckAt) pour être
+    // considéré fiable.
     getCriticalProducts: function () {
       return (MX.state.products || []).filter(function (p) { return _controlled(p) && _statusMax(p) === 'order'; });
     },

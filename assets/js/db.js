@@ -541,7 +541,27 @@
     });
     return _unsub.orders;
   }
-  async function addOrder(data) {
+  // Identifiant d'un futur bon (généré localement, sans écriture) : permet de
+  // calculer le numéro CMD-AAMMJJ-XXXX AVANT l'enregistrement, et de
+  // réessayer un enregistrement échoué avec le MÊME identifiant (aucun
+  // doublon de bon).
+  function newOrderId() { return db.collection("orders").doc().id; }
+  async function addOrder(data, id) {
+    if (id) {
+      const ref = db.collection("orders").doc(id);
+      try {
+        await ref.set({ ...data, createdAt: FV.serverTimestamp() });
+      } catch (e) {
+        // Nouvel essai après un premier enregistrement dont la réponse s'est
+        // perdue : le bon existe déjà (un technicien ne peut pas le
+        // réécrire — règle orders) → c'est un succès, pas un doublon.
+        let snap = null;
+        try { snap = await ref.get(); } catch (e2) { /* erreur d'origine conservée */ }
+        if (snap && snap.exists && (snap.data() || {}).number === data.number) return { id, already: true };
+        throw e;
+      }
+      return { id };
+    }
     return await db.collection("orders").add({ ...data, createdAt: FV.serverTimestamp() });
   }
   async function updateOrderStatus(id, status) {
@@ -624,15 +644,28 @@
   // où il a confirmé. Si la quantité réelle a changé entre-temps (autre
   // saisie), RIEN n'est écrit et l'erreur code 'stock/changed' porte la
   // quantité actuelle — l'interface la réaffiche et demande de reconfirmer.
-  async function applyStockMovement(productId, type, value, reason, expectedBefore) {
+  // opts.movId (facultatif) : identifiant STABLE du mouvement (réception de
+  // bon de commande). S'il existe déjà, rien n'est écrit et le mouvement
+  // existant est renvoyé avec skipped: true — une reprise ne crée jamais de
+  // doublon. (stock_movements est en ajout seul : les règles refusent de
+  // toute façon de réécrire un mouvement existant.)
+  async function applyStockMovement(productId, type, value, reason, expectedBefore, opts) {
     const SC = window.MX && window.MX.StockCore;
     if (!SC) throw new Error('Module stock indisponible.');
     const actor = _stockActor();
     const pRef = db.collection("products").doc(productId);
-    const mRef = db.collection("stock_movements").doc();
+    const movId = opts && opts.movId;
+    const mRef = movId ? db.collection("stock_movements").doc(movId) : db.collection("stock_movements").doc();
     return db.runTransaction(async function (tx) {
       const snap = await tx.get(pRef);
-      if (!snap.exists) throw new Error('Article introuvable (supprimé ?).');
+      if (movId) {
+        const ms = await tx.get(mRef);
+        if (ms.exists) {
+          const d = ms.data() || {};
+          return { ok: true, skipped: true, type: d.type, qtyBefore: d.qtyBefore, qtyAfter: d.qtyAfter, delta: d.delta };
+        }
+      }
+      if (!snap.exists) throw Object.assign(new Error('Article introuvable (supprimé ?).'), { code: 'stock/missing' });
       const p = Object.assign({ id: productId }, snap.data());
       if (typeof expectedBefore === 'number' && SC.toQty(p.qty) !== expectedBefore) {
         throw Object.assign(new Error('La quantité a changé entre-temps : stock actuel ' + SC.toQty(p.qty) + '. Vérifiez puis confirmez à nouveau.'),
@@ -668,6 +701,141 @@
     batch.set(pRef, prod);
     await batch.commit();
     return pRef.id;
+  }
+  // ── RÉCEPTION D'UN BON DE COMMANDE (responsables / administrateurs) ──
+  // Trois étapes, chacune rejouable sans effet en double :
+  //   1. startOrderReceipt : transaction sur le bon → receiving = { n, lines }
+  //      (n = numéro de réception, lines = quantités RÉELLEMENT reçues saisies).
+  //      Modification d'un bon = responsable/admin (règle orders) : un
+  //      technicien est refusé PAR LE SERVEUR avant toute écriture de stock.
+  //      Une réception déjà en cours (autre appareil, interruption) est
+  //      reprise telle quelle — ses quantités enregistrées font foi.
+  //   2. une entrée de stock par ligne, identifiant STABLE
+  //      rcv-<bon>-<n>-<article> : déjà présente → sautée (aucun doublon).
+  //   3. finishOrderReceipt : transaction qui RELIT chaque mouvement attendu ;
+  //      ne clôt la réception que si toutes les lignes sont passées (ou
+  //      l'article a été supprimé) ; receipts[] += { n, lines réellement
+  //      appliquées, skipped }, receiving = null. Les champs historiques du
+  //      bon (number, items, user, supplier…) ne sont jamais réécrits.
+  function _receiptLinesClean(lines) {
+    const SC = window.MX.StockCore, out = {};
+    Object.keys(lines || {}).forEach(function (pid) {
+      const q = SC.parseInput(lines[pid]);
+      if (q !== null && q > 0) out[pid] = q;
+    });
+    return out;
+  }
+  async function startOrderReceipt(orderId, lines) {
+    const SC = window.MX && window.MX.StockCore;
+    const actor = _stockActor();
+    const oRef = db.collection("orders").doc(orderId);
+    return db.runTransaction(async function (tx) {
+      const s = await tx.get(oRef);
+      if (!s.exists) throw Object.assign(new Error('Bon de commande introuvable.'), { code: 'order/missing' });
+      const o = s.data() || {};
+      if (o.receiving && parseInt(o.receiving.n, 10) >= 1) {
+        return { n: parseInt(o.receiving.n, 10), lines: o.receiving.lines || {}, resumed: true };
+      }
+      if (o.status === 'received') throw Object.assign(new Error('Ce bon est déjà clôturé (reçu).'), { code: 'order/closed' });
+      const clean = _receiptLinesClean(lines);
+      if (!Object.keys(clean).length) throw Object.assign(new Error('Saisissez au moins une quantité reçue.'), { code: 'order/empty' });
+      for (const pid of Object.keys(clean)) {
+        if (!SC.receiptMovementId(orderId, 1, pid)) throw Object.assign(new Error('Identifiant d\'article incompatible : ' + pid), { code: 'order/badid' });
+      }
+      const n = SC.nextReceiptNo(o);
+      tx.update(oRef, { receiving: { n: n, lines: clean, by: actor.name, byUserId: actor.userId, startedAt: new Date().toISOString() } });
+      return { n: n, lines: clean, resumed: false };
+    });
+  }
+  async function finishOrderReceipt(orderId, n, closeOrder) {
+    const SC = window.MX.StockCore;
+    const actor = _stockActor();
+    const oRef = db.collection("orders").doc(orderId);
+    return db.runTransaction(async function (tx) {
+      const s = await tx.get(oRef);
+      if (!s.exists) throw Object.assign(new Error('Bon de commande introuvable.'), { code: 'order/missing' });
+      const o = s.data() || {};
+      const rc = o.receiving;
+      if (!rc || parseInt(rc.n, 10) !== n) return { already: true };
+      const pids = Object.keys(rc.lines || {});
+      const done = {}, skipped = [], pending = [];
+      for (const pid of pids) {
+        const ms = await tx.get(db.collection("stock_movements").doc(SC.receiptMovementId(orderId, n, pid)));
+        if (ms.exists) { done[pid] = SC.toQty((ms.data() || {}).delta); continue; }
+        const ps = await tx.get(db.collection("products").doc(pid));
+        if (!ps.exists) skipped.push(pid); else pending.push(pid);
+      }
+      if (pending.length) throw Object.assign(new Error('Réception incomplète : ' + pending.length + ' ligne(s) non enregistrée(s).'), { code: 'order/incomplete', pending: pending });
+      const receipt = { n: n, kind: 'physical', lines: done, skipped: skipped, by: actor.name, byUserId: actor.userId, at: new Date().toISOString() };
+      const upd = { receipts: (Array.isArray(o.receipts) ? o.receipts : []).concat([receipt]), receiving: null, lastReceiptAt: FV.serverTimestamp() };
+      if (closeOrder) upd.status = 'received';
+      tx.update(oRef, upd);
+      return { n: n, done: done, skipped: skipped, closed: !!closeOrder };
+    });
+  }
+  // Orchestration complète (ou reprise : lines = null → quantités déjà
+  // enregistrées dans receiving). onProgress(i, total, pid, état).
+  // Retour : { n, done, skipped, failed: [{ pid, message }], finished }.
+  // finished = false → la réception reste « en cours » (bandeau de reprise).
+  async function receiveOrder(orderId, lines, closeOrder, number, onProgress) {
+    const SC = window.MX.StockCore;
+    const st = await startOrderReceipt(orderId, lines);
+    const pids = Object.keys(st.lines);
+    const reason = SC.reasonText('Réception', (number || '') + (st.n > 1 ? ' (réception n° ' + st.n + ')' : ''));
+    const missing = [];
+    let todo = pids.slice(), failed = [], retried = 0;
+    // Jusqu'à 3 passages : une ligne en échec (réseau, conflit de transaction
+    // avec un autre appareil qui reprend la même réception) est rejouée —
+    // sans risque, son identifiant est stable (déjà passée → sautée).
+    for (let pass = 0; pass < 3 && todo.length; pass++) {
+      if (pass > 0) retried += todo.length;
+      failed = [];
+      for (let i = 0; i < todo.length; i++) {
+        const pid = todo[i];
+        try {
+          await applyStockMovement(pid, 'ajout', SC.toQty(st.lines[pid]), reason, undefined, { movId: SC.receiptMovementId(orderId, st.n, pid) });
+          if (onProgress) onProgress(pids.indexOf(pid) + 1, pids.length, pid, 'ok');
+        } catch (e) {
+          if (e && e.code === 'stock/missing') { missing.push(pid); if (onProgress) onProgress(pids.indexOf(pid) + 1, pids.length, pid, 'missing'); continue; }
+          failed.push({ pid: pid, message: (e && e.message) || String(e), code: (e && e.code) || '' });
+          if (onProgress) onProgress(pids.indexOf(pid) + 1, pids.length, pid, 'failed');
+        }
+      }
+      todo = failed.map(f => f.pid);
+    }
+    if (failed.length) {
+      // Terminée entre-temps par un autre appareil ? (la clôture relit chaque
+      // mouvement : elle n'a pu réussir que si toutes les lignes sont passées)
+      try {
+        const os = await db.collection("orders").doc(orderId).get();
+        const o = os.exists ? (os.data() || {}) : {};
+        const rc = o.receiving;
+        if (!(rc && parseInt(rc.n, 10) === st.n) && (o.receipts || []).some(r => r && parseInt(r.n, 10) === st.n)) {
+          return { n: st.n, resumed: st.resumed, failed: [], missing: missing, finished: true, done: {}, skipped: [], already: true, retried: retried };
+        }
+      } catch (e) { /* échec d'origine conservé ci-dessous */ }
+      return { n: st.n, resumed: st.resumed, failed: failed, missing: missing, finished: false, retried: retried };
+    }
+    const fin = await finishOrderReceipt(orderId, st.n, closeOrder);
+    return { n: st.n, resumed: st.resumed, failed: [], missing: missing, finished: true, done: fin.done || {}, skipped: fin.skipped || [], already: !!fin.already, retried: retried };
+  }
+  // Clôture ADMINISTRATIVE d'un ancien bon (responsable) : statut « reçu »
+  // SANS aucun mouvement de stock. Tracée comme telle (kind administrative,
+  // closedWithoutStock) — distincte d'une réception physique.
+  async function closeOrderWithoutStock(orderId) {
+    const SC = window.MX.StockCore;
+    const actor = _stockActor();
+    const oRef = db.collection("orders").doc(orderId);
+    return db.runTransaction(async function (tx) {
+      const s = await tx.get(oRef);
+      if (!s.exists) throw Object.assign(new Error('Bon de commande introuvable.'), { code: 'order/missing' });
+      const o = s.data() || {};
+      if (o.receiving) throw Object.assign(new Error('Une réception est en cours sur ce bon : reprenez-la d\'abord.'), { code: 'order/receiving' });
+      if (o.status === 'received') return { already: true };
+      const receipt = { n: SC.nextReceiptNo(o), kind: 'administrative', lines: {}, skipped: [], by: actor.name, byUserId: actor.userId, at: new Date().toISOString() };
+      tx.update(oRef, { status: 'received', closedWithoutStock: true, receipts: (Array.isArray(o.receipts) ? o.receipts : []).concat([receipt]), lastReceiptAt: FV.serverTimestamp() });
+      return { closed: true };
+    });
   }
   // Derniers mouvements (tous produits, ou un seul produit — ce dernier cas
   // utilise l'index composite stock_movements(productId, at desc) déclaré
@@ -4145,7 +4313,8 @@
     setNote, archiveWeek,
     saveFcmToken, deleteFcmToken,
     updatePresence, listenPresence,
-    listenOrders, addOrder, updateOrderStatus, deleteOrder,
+    listenOrders, addOrder, newOrderId, updateOrderStatus, deleteOrder,
+    startOrderReceipt, finishOrderReceipt, receiveOrder, closeOrderWithoutStock,
     listenStockChecks, createStockCheck, saveStockCheckDraft, cancelStockCheck,
     commitStockCheck, resumeStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
     listenPlanningShifts, loadPlanningMonth, listenPlanningEntries, setPlanningEntry, deletePlanningEntry, savePlanningShifts,

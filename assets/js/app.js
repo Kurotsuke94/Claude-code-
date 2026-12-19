@@ -12,7 +12,7 @@
     { id: "samedi",        icon: "fa-6",              l: "Sam",             day: true },
     { id: "dimanche",      icon: "fa-7",              l: "Dim",             day: true },
     null,
-    { id: "orders",        icon: "fa-box",            l: "Stock & Commandes" },
+    { id: "orders",        icon: "fa-box",            l: "Stock" },
     { id: "fournisseurs",  icon: "fa-truck",          l: "Fournisseurs",    noBot: true },
     { id: "documents",     icon: "fa-book",           l: "Bible Maintix",   noBot: true },
     null,
@@ -519,21 +519,15 @@
 
     // ── 📦 Stock ──
     if (_see('stock') && _nv('stock')) {
-      let stockItems = "";
-      // Refonte Stock v2 : 3 vues (+ « Gérer » pour les responsables) au lieu
-      // de 10 entrées — les anciens identifiants restent acceptés par
-      // MX.showOrdersTab (voir orders.js:_VIEW_OF).
-      const _stkTabs = [
-        { tab: "articles",   icon: "fa-boxes-stacked",   l: "Articles" },
-        { tab: "inventaire", icon: "fa-clipboard-check", l: "Inventaire" },
-        { tab: "commandes",  icon: "fa-cart-shopping",   l: "Commandes" },
-      ];
-      if (canAll) _stkTabs.push({ tab: "gerer", icon: "fa-gear", l: "Gérer" });
-      _stkTabs.forEach(t => {
-        stockItems += `<button class="sx-item sx-sub" onclick="MX.showOrdersTab('${t.tab}')" title="${t.l}"><i class="fas ${t.icon} sx-ico"></i><span class="sx-lbl">${t.l}</span></button>`;
-      });
-      h += _group("fa-box", "sx-group-ico--cyan", "Stock", "stock", "toggleNavStock", _stockOpen, stockItems, "orders", "Stock");
-      _dbgAdd("[Groupe] Stock");
+      // Refonte Stock (UX) : UNE seule entrée « Stock » ; les onglets (Stock,
+      // Inventaire, Commandes, Historique) sont dans la page. Mêmes règles de
+      // visibilité, même favori « orders ». Les anciens identifiants d'onglet
+      // restent acceptés par MX.showOrdersTab (voir orders.js:_VIEW_OF).
+      // L'état d'ouverture de l'ancien groupe (_stockOpen, toggleNavStock,
+      // mx_sx_stock) est laissé en place, sans effet (logique commune des
+      // groupes non modifiée).
+      h += _item("orders", "fa-box", "Stock", { favable: true, fn: "MX.showOrdersTab('articles')" });
+      _dbgAdd("Stock");
     }
 
     // ── 🔥 CTA / VC (groupe accordéon, regroupe aussi Configuration

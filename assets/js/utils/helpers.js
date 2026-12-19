@@ -41,6 +41,19 @@
       .replace(/'/g, "&#39;");
   }
 
+  // Campagne D2 V2 (R1/R6) — argument de gestionnaire inline (onclick="…").
+  // esc() seul ne protège PAS une chaîne JavaScript placée dans un attribut :
+  // le navigateur décode &#39; en ' AVANT d'exécuter le code, la chaîne peut
+  // donc être refermée. jsArg() produit un LITTÉRAL JavaScript complet
+  // (guillemets inclus, via JSON.stringify : \ " et caractères de contrôle
+  // échappés), puis l'échappe pour l'attribut HTML (" → &quot;, décodé en "
+  // par le navigateur : le littéral reste fermé et inerte). Usage :
+  //   onclick="MX.fn(${MX.jsArg(valeur)})"      (SANS guillemets autour)
+  // Valable uniquement dans un attribut délimité par des guillemets doubles.
+  function jsArg(v) {
+    return esc(JSON.stringify(v == null ? '' : String(v)));
+  }
+
   function fmtTime(ts) {
     if (!ts) return "";
     const d = (ts.toDate ? ts.toDate() : new Date(ts));
@@ -494,7 +507,7 @@
   window.MX = window.MX || {};
   Object.assign(window.MX, {
     SLOTS, DAYS, DEFT, TEAM_COLORS,
-    esc, fmtTime, mkWeekLabel, todayId, getDaySlots,
+    esc, jsArg, fmtTime, mkWeekLabel, todayId, getDaySlots,
     checkKey, checkOwnerId, checkDateForDay, checkWeekOf,
     weekKeyOf, mondayOfWeekKey, dateForWeekDay, weekLabelOf,
     getEffectiveDaySchedule, myInstancesFromSchedule,
