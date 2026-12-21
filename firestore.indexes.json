@@ -50,6 +50,14 @@
       ]
     },
     {
+      "collectionGroup": "cso_readings",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "meterId", "order": "ASCENDING" },
+        { "fieldPath": "date",    "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "stock_movements",
       "queryScope": "COLLECTION",
       "fields": [
