@@ -133,7 +133,9 @@ const APP_FNS = ['listenAbsences', 'listenAlertRules', 'listenAlerts', 'listenAl
     return Object.assign({}, window.__fsListeners, { per });
   }, APP_FNS);
   { // 0.1 : la liste APP_FNS correspond exactement aux appels de setupListeners() dans app.js
-    const appSrc = fs.readFileSync(path.join(ROOT, 'assets/js/app.js'), 'utf8');
+    // Fins de ligne normalisées (CRLF sous Windows avec core.autocrlf) : le
+    // découpage ci-dessous suppose des LF.
+    const appSrc = fs.readFileSync(path.join(ROOT, 'assets/js/app.js'), 'utf8').replace(/\r\n/g, '\n');
     const start = appSrc.indexOf('  function setupListeners() {');
     const body = appSrc.slice(start, appSrc.indexOf('\n  }\n', start));
     const inCode = Array.from(new Set((body.match(/DB\.listen[A-Za-z]+/g) || []).map(s => s.slice(3)))).sort();

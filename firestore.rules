@@ -978,6 +978,12 @@ service cloud.firestore {
     function stockQtyOk(v) {
       return v is int && v >= 0 && v <= 1000000;
     }
+    // Identifiant de document inerte (refonte Stock : identifiants de
+    // mouvement stables rcv-<bon>-<n>-<article>, voir stock-core.js
+    // receiptMovementId — même motif côté client).
+    function docIdOk(id) {
+      return id is string && id.matches('^[A-Za-z0-9_.:-]{1,200}$');
+    }
     // Quantité stockée → entier (anciens produits : chaîne "8" ou absente).
     function storedQty(d) {
       let q = d.get('qty', 0);
@@ -1036,7 +1042,7 @@ service cloud.firestore {
     // modifié ni supprimé, y compris par un administrateur).
     match /stock_movements/{movId} {
       allow read: if isTokenUser();
-      allow create: if isTokenUser()
+      allow create: if docIdOk(movId) && isTokenUser()
         && request.resource.data.keys().hasOnly(['productId','productName','location','type','qtyBefore','qtyAfter','delta','reason','checkId','byName','byUserId','at'])
         && request.resource.data.keys().hasAll(['productId','type','qtyBefore','qtyAfter','delta','byName','byUserId','at'])
         && request.resource.data.productId is string
@@ -1069,9 +1075,13 @@ service cloud.firestore {
 
     // Commandes fournisseur : bon de commande généré par tout utilisateur de
     // l'application ; statut et suppression réservés aux responsables.
+    // Refonte Stock : un utilisateur PIN ne crée un bon qu'à SON nom (champ
+    // « user » = nom de sa fiche users/{userId}, comme orders.js) ;
+    // l'administrateur n'est pas concerné.
     match /orders/{docId} {
       allow read: if true;
-      allow create: if isTokenUser();
+      allow create: if isAdmin()
+                    || (isTokenUser() && request.resource.data.get('user', '') == sessName());
       allow update, delete: if isLiveResponsableOrAdmin();
     }
     match /transfers/{docId} {

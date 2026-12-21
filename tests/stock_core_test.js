@@ -65,7 +65,9 @@ ok('F.9 Article vide / invalide : 0', SC.needQty({}) === 0 && SC.needQty(null) =
 // Même règle que la fonction serveur des inventaires (functions/stock-check.js,
 // maxQtyOf) : fonction extraite du fichier source et comparée sur des cas.
 {
-  const src = require('fs').readFileSync(require('path').join(__dirname, '../functions/stock-check.js'), 'utf8');
+  // Fins de ligne normalisées (CRLF sous Windows avec core.autocrlf) : le
+  // découpage ci-dessous suppose des LF.
+  const src = require('fs').readFileSync(require('path').join(__dirname, '../functions/stock-check.js'), 'utf8').replace(/\r\n/g, '\n');
   const fToQty = src.match(/function toQty\(v\)[^\n]*\n/)[0];
   const fMax = src.match(/function maxQtyOf\(p\) \{[\s\S]*?\n\}\n/)[0];
   const serverMax = new Function(fToQty + fMax + 'return maxQtyOf;')();

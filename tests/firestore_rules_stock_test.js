@@ -210,7 +210,13 @@ async function check(label, fn) {
 
   console.log('\n--- 7. Commandes fournisseur ---');
   const O = (ctx, id) => ctx.firestore().collection('orders').doc(id || 'o1');
-  await check('7.1 Technicien : créer un bon de commande', () => assertSucceeds(O(jordan).set({ number: 'CMD-1', status: 'pending', items: [] })));
+  // Refonte Stock : création au nom de SA fiche (champ « user », schéma réel
+  // d'orders.js) — l'ancien contrôle utilisait un schéma minimal sans auteur.
+  await check('7.1 Technicien : créer un bon de commande (schéma orders.js, à son nom)', () => assertSucceeds(O(jordan).set({ number: 'CMD-1', user: 'Jordan', supplier: '', comment: '', status: 'pending', createdAt: serverTimestamp(), items: [] })));
+  await check("7.1b Technicien : bon au nom d'un autre / sans auteur : refusés", async () => {
+    await assertFails(O(jordan, 'o_forge').set({ number: 'CMD-2', user: 'Kevin', supplier: '', comment: '', status: 'pending', createdAt: serverTimestamp(), items: [] }));
+    await assertFails(O(jordan, 'o_forge2').set({ number: 'CMD-3', status: 'pending', items: [] }));
+  });
   await check('7.2 Technicien : changer le statut : refusé', () => assertFails(O(jordan).update({ status: 'ordered' })));
   await check('7.3 Technicien : supprimer : refusé', () => assertFails(O(jordan).delete()));
   await check('7.4 Responsable : changer le statut', () => assertSucceeds(O(kevin).update({ status: 'ordered' })));
