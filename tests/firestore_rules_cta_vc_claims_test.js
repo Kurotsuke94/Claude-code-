@@ -1,7 +1,10 @@
 // Vérification RÉELLE (émulateur Firestore, pas un mock navigateur) des
-// règles CLAIMS-BASED proposées pour sécuriser CTA/VC — voir
-// firestore.rules.draft-claims-migration (BROUILLON, non appliqué à
-// firestore.rules, jamais déployé). Charge ce brouillon dans un véritable
+// règles CLAIMS-BASED qui sécurisent CTA/VC dans firestore.rules — les
+// règles RÉELLEMENT déployables (correctif I2 : ce fichier chargeait
+// auparavant le brouillon obsolète firestore.rules.draft-claims-migration,
+// dont le modèle chauffage a été repris dans firestore.rules). Sessions PIN
+// VALIDES au sens de pinSessionValid (auth_time + appareil enregistré dans
+// users_private). Charge firestore.rules dans un véritable
 // moteur de règles (Firebase Emulator Suite) via @firebase/rules-unit-testing
 // — la seule façon de prouver un comportement serveur réel, comme pour
 // tests/firestore_rules_navigation_visibility_test.js (même technique).
@@ -9,7 +12,7 @@
 // PRÉREQUIS : @firebase/rules-unit-testing + firebase-tools (installés en
 // devDependencies pour ce chantier — voir package.json). Exécution :
 //   npx firebase emulators:exec --only firestore \
-//     --project maintix-rules-test "node tests/firestore_rules_cta_vc_claims_test.js"
+//     --project demo-maintix-rules "node tests/firestore_rules_cta_vc_claims_test.js"
 // (même émulateur/port que les autres tests de règles — voir firebase.json
 // "emulators".)
 //
@@ -57,7 +60,7 @@ const path = require('path');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
 const { serverTimestamp } = require('firebase/firestore');
 
-const RULES_PATH = path.join(__dirname, '..', 'firestore.rules.draft-claims-migration');
+const RULES_PATH = path.join(__dirname, '..', 'firestore.rules');
 let failures = 0;
 function ok(label, cond) { if (!cond) { failures++; console.error('FAIL ' + label); } else console.log('ok   ' + label); }
 async function check(label, fn) {
@@ -67,7 +70,7 @@ async function check(label, fn) {
 
 (async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'maintix-rules-test',
+    projectId: 'demo-maintix-rules',
     firestore: {
       rules: fs.readFileSync(RULES_PATH, 'utf8'),
       host: '127.0.0.1',
@@ -76,22 +79,26 @@ async function check(label, fn) {
   });
 
   // ── Contextes ──
+  const NOW_S = Math.floor(Date.now() / 1000);
   const admin = testEnv.authenticatedContext('admin-uid', {
     email: 'admin@maintix.local',
     firebase: { sign_in_provider: 'password' }, mxAdmin: true,
   });
   const responsable = testEnv.authenticatedContext('pinuser_resp1', {
     firebase: { sign_in_provider: 'custom' },
+    auth_time: NOW_S,
     role: 'responsable',
     userId: 'resp1',
   });
   const technicien = testEnv.authenticatedContext('pinuser_tech1', {
     firebase: { sign_in_provider: 'custom' },
+    auth_time: NOW_S,
     role: 'technicien',
     userId: 'tech1',
   });
   const technicien2 = testEnv.authenticatedContext('pinuser_tech2', {
     firebase: { sign_in_provider: 'custom' },
+    auth_time: NOW_S,
     role: 'technicien',
     userId: 'tech2',
   });
@@ -132,6 +139,10 @@ async function check(label, fn) {
     // "Null value error" lors de l'évaluation de resource.data.diff(), pas
     // un vrai refus de règle). Ce fichier doit être auto-suffisant.
     await db.collection('users').doc('tech2').set({ name: 'Tech Deux', role: 'technicien' });
+    // Appareils enregistrés (verifyPin) : sans eux, pinSessionValid refuse.
+    await db.collection('users_private').doc('resp1').set({ devices: { pinuser_resp1: 1 } });
+    await db.collection('users_private').doc('tech1').set({ devices: { pinuser_tech1: 1 } });
+    await db.collection('users_private').doc('tech2').set({ devices: { pinuser_tech2: 1 } });
   });
 
   console.log('\n--- 1. Administrateur : accès complet aux 4 collections ---');
@@ -249,13 +260,11 @@ async function check(label, fn) {
     technicien.firestore().collection('users').doc('tech1').update({ role: 'responsable' })
   ));
   await check('9.2 Technicien NE PEUT PAS modifier le document d\'un AUTRE utilisateur', () => assertFails(
-    technicien.firestore().collection('users').doc('tech1').set({ name: 'Tech Un (self)' }).then(() =>
-      technicien2.firestore().collection('users').doc('tech1').update({ name: 'Changé par un autre' })
-    )
+    technicien2.firestore().collection('users').doc('tech1').update({ name: 'Changé par un autre' })
   ));
   // CORRECTION AUDIT (session suivante) : 'pin' n'a plus jamais sa place
   // dans users/{userId} — déplacé vers users_private/{userId} (non lisible
-  // par le client, voir firestore.rules.draft-claims-migration). L'ancienne
+  // par le client, voir firestore.rules). L'ancienne
   // version de ce test attendait un SUCCÈS ici ("champ non privilégié") ;
   // c'est désormais l'inverse qui est correct : AUCUNE écriture de 'pin'
   // n'est plus jamais tolérée sur ce document, même pour soi-même — voir
@@ -264,10 +273,18 @@ async function check(label, fn) {
   await check('9.3 Technicien NE PEUT PAS écrire "pin" dans users/{id}, même le sien (déplacé vers users_private)', () => assertFails(
     technicien.firestore().collection('users').doc('tech1').update({ pin: 'nouveauhash' })
   ));
-  await check('9.4 Technicien PEUT modifier son propre nom (self-service)', () => assertSucceeds(
+  // firestore.rules : le self-service d'un technicien est limité à
+  // avatarUrl / pseudo (le nom est géré par l'équipe).
+  await check('9.4 Technicien PEUT modifier son propre pseudo (self-service firestore.rules)', () => assertSucceeds(
+    technicien.firestore().collection('users').doc('tech1').update({ pseudo: 'Nouveau Pseudo' })
+  ));
+  await check('9.4b Technicien NE PEUT PAS modifier son propre nom (hors avatarUrl/pseudo)', () => assertFails(
     technicien.firestore().collection('users').doc('tech1').update({ name: 'Nouveau Nom' })
   ));
-  await check('9.5 Responsable PEUT toujours gérer l\'équipe : changer le roleId d\'un AUTRE utilisateur (non-régression)', () => assertSucceeds(
+  await check('9.5 Responsable PEUT toujours gérer l\'équipe : modifier le nom d\'un AUTRE utilisateur (non-régression)', () => assertSucceeds(
+    responsable.firestore().collection('users').doc('tech1').update({ name: 'Tech Un (renommé)' })
+  ));
+  await check('9.5b Responsable NE PEUT PAS changer le roleId d\'un utilisateur depuis le client (Cloud Function setUserRole)', () => assertFails(
     responsable.firestore().collection('users').doc('tech1').update({ roleId: 'role-xyz' })
   ));
   await check('9.6 Un utilisateur non authentifié ne peut rien modifier sur users', () => assertFails(
@@ -296,10 +313,10 @@ async function check(label, fn) {
   // test le plus proche (tests/firestore_rules_navigation_visibility_test.js,
   // test 7) prouve la même chose mais avec sign_in_provider=='anonymous'
   // (l'ANCIEN modèle, jamais celui réellement émis par verifyPin) et
-  // charge en plus firestore.rules (le fichier ACTIF), pas ce brouillon.
+  // charge lui aussi firestore.rules.
   // Ce test-ci exerce directement la ligne
-  // "sign_in_provider != 'custom'" de isAdmin() (voir le helper en tête de
-  // firestore.rules.draft-claims-migration) : si cette exclusion était un
+  // de isAdmin() exigeant sign_in_provider == 'password' (voir le helper en
+  // tête de firestore.rules) : si cette exigence était un
   // jour retirée, 12.1/12.2/12.4/12.5 passeraient de assertFails à un
   // succès et ce test échouerait. Cette sensibilité n'a pas pu être
   // vérifiée par exécution ce tour (retrait temporaire de l'exclusion +
@@ -336,17 +353,27 @@ async function check(label, fn) {
   ));
 
   console.log('\n--- 13. Administration des rôles : Admin peut, Technicien ne peut pas s\'auto-élever ---');
-  await check('13.1 Admin PEUT changer le rôle d\'un utilisateur (technicien -> responsable)', () => assertSucceeds(
+  // firestore.rules : role/rank/roleId ne sont JAMAIS modifiables depuis un
+  // client, Administrateur compris — changement de rôle via la Cloud
+  // Function setUserRole (Admin SDK), qui révoque aussi les sessions.
+  await check('13.1 Admin NE PEUT PAS changer le rôle depuis le client (setUserRole uniquement)', () => assertFails(
     admin.firestore().collection('users').doc('tech2').update({ role: 'responsable' })
   ));
-  await check('13.2 Admin PEUT changer le rang (rank) d\'un utilisateur', () => assertSucceeds(
+  await check('13.2 Admin NE PEUT PAS changer le rang (rank) depuis le client (setUserRole uniquement)', () => assertFails(
     admin.firestore().collection('users').doc('tech2').update({ rank: 'responsable' })
+  ));
+  await check('13.2b Admin PEUT modifier un champ non privilégié (non-régression gestion d\'équipe)', () => assertSucceeds(
+    admin.firestore().collection('users').doc('tech2').update({ name: 'Tech Deux (admin)' })
   ));
   await check('13.3 Technicien NE PEUT PAS s\'attribuer un roleId sur son propre document (élévation via la matrice de permissions)', () => assertFails(
     technicien.firestore().collection('users').doc('tech1').update({ roleId: 'role-non-destine' })
   ));
 
-  console.log('\n--- 13b. DÉFAUT DÉCOUVERT pendant l\'écriture de ce test — à corriger seulement après autorisation ---');
+  console.log('\n--- 13b. Défaut du brouillon (auto-attribution de roleId par un Responsable) : ABSENT de firestore.rules ---');
+  // Le défaut décrit ci-dessous existait dans le BROUILLON. firestore.rules
+  // interdit toute modification de role/rank/roleId depuis un client
+  // (affectedKeys().hasAny([...]) en tête de la règle users), pour tous les
+  // acteurs : l'attente devient donc un REFUS.
   // isResponsableOrAdmin() = isAdmin() || isPinRole('responsable') ne
   // dépend QUE de l'ACTEUR (son propre jeton), jamais de la CIBLE visée —
   // contrairement à la branche self-service juste à côté, cette branche ne
@@ -366,17 +393,24 @@ async function check(label, fn) {
   // permissions (assets/js/pages/admin.js:PERM_MODULES) qui ne lui était
   // pas destiné — un élargissement de permissions CLIENT, jamais une
   // élévation vers isAdmin() côté serveur.
-  // NON CORRIGÉ ici, conformément à la consigne ("ne modifie pas le
-  // brouillon sauf si un défaut réel est démontré et demande alors mon
-  // autorisation avant de le corriger") — ce test démontre le défaut et
-  // attend une décision.
-  await check('13b.1 [DÉFAUT, voir commentaire] Un Responsable PEUT modifier roleId sur SON PROPRE document (bypass via isResponsableOrAdmin(), non lié à isAdmin())', () =>
-    assertSucceeds(responsable.firestore().collection('users').doc('resp1').update({ roleId: 'role-auto-attribue' }))
+  // (Historique : défaut constaté sur le brouillon, jamais présent dans
+  // firestore.rules — l'assertion ci-dessous vérifie le refus réel.)
+  await check('13b.1 Un Responsable NE PEUT PAS modifier roleId sur SON PROPRE document (défaut du brouillon corrigé dans firestore.rules)', () =>
+    assertFails(responsable.firestore().collection('users').doc('resp1').update({ roleId: 'role-auto-attribue' }))
   );
+
+  console.log('\n--- 14. Session anonyme (bootstrap) et config/heating_config ---');
+  await check('14.1 Session anonyme : lecture heating_circuits refusée', () => assertFails(anonyme.firestore().collection('heating_circuits').doc('c1').get()));
+  await check('14.2 Session anonyme : relevé refusé', () => assertFails(anonyme.firestore().collection('heating_readings').doc('rd-anon').set({ circuitId: 'c1', temp: 20, createdAt: serverTimestamp() })));
+  await check('14.3 Session anonyme : recommandation refusée', () => assertFails(anonyme.firestore().collection('heating_recommendations').doc('r-anon').set({ status: 'a_examiner', circuitId: 'c1', createdAt: serverTimestamp() })));
+  await check('14.4 Session anonyme : weather_daily illisible', () => assertFails(anonyme.firestore().collection('weather_daily').doc('2026-10-20').get()));
+  await check('14.5 Technicien NE PEUT PAS écrire config/heating_config', () => assertFails(technicien.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 18 })));
+  await check('14.6 Responsable PEUT écrire config/heating_config', () => assertSucceeds(responsable.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 18 })));
+  await check('14.7 Sans session : écriture config/heating_config refusée', () => assertFails(unauth.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 18 })));
 
   await testEnv.cleanup();
   console.log(failures
     ? ('\n' + failures + ' test(s) EN ÉCHEC.')
-    : '\nTous les tests de règles Firestore CTA/VC (émulateur réel, brouillon claims) passent.');
+    : '\nTous les tests de règles Firestore CTA/VC (émulateur réel, firestore.rules) passent.');
   process.exit(failures ? 1 : 0);
 })().catch(e => { console.error('ERREUR FATALE', e); process.exit(1); });

@@ -1,6 +1,11 @@
-// Vérification RÉELLE (émulateur Firestore) des règles AJOUTÉES par la
-// REFONTE CTA/VC (v2, quantitatif) dans firestore.rules.draft-claims-
-// migration — BROUILLON, jamais déployé. Même méthode et même fichier de
+// Vérification RÉELLE (émulateur Firestore) des règles de la REFONTE
+// CTA/VC (v2, quantitatif) et de la Configuration Thermique, chargées
+// depuis firestore.rules — les règles RÉELLEMENT déployables (correctif I2 :
+// ce fichier chargeait auparavant le brouillon obsolète
+// firestore.rules.draft-claims-migration). Les sessions PIN sont VALIDES au
+// sens de pinSessionValid (auth_time, appareil enregistré dans
+// users_private) et le Responsable est « vivant » (fiche users responsable,
+// isLiveResponsableOrAdmin). Même méthode et même fichier de
 // règles que tests/firestore_rules_cta_vc_claims_test.js (qui couvre déjà
 // le modèle v1) ; ce fichier est volontairement SÉPARÉ pour ne couvrir que
 // les ajouts de cette refonte, sans alourdir le fichier existant :
@@ -19,13 +24,13 @@
 //
 // Exécution (même émulateur que les autres suites de règles) :
 //   node tests/firestore_rules_heating_v2_test.js   (émulateur déjà démarré)
-// ou : npx firebase emulators:exec --only firestore --project maintix-rules-test \
+// ou : npx firebase emulators:exec --only firestore --project demo-maintix-rules \
 //        "node tests/firestore_rules_heating_v2_test.js"
 const fs = require('fs');
 const path = require('path');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
 
-const RULES_PATH = path.join(__dirname, '..', 'firestore.rules.draft-claims-migration');
+const RULES_PATH = path.join(__dirname, '..', 'firestore.rules');
 let failures = 0;
 function ok(label, cond) { if (!cond) { failures++; console.error('FAIL ' + label); } else console.log('ok   ' + label); }
 async function check(label, fn) {
@@ -35,14 +40,34 @@ async function check(label, fn) {
 
 (async () => {
   const testEnv = await initializeTestEnvironment({
-    projectId: 'maintix-rules-test',
+    projectId: 'demo-maintix-rules',
     firestore: { rules: fs.readFileSync(RULES_PATH, 'utf8'), host: '127.0.0.1', port: 8090 },
   });
 
+  // Sessions PIN au format émis par verifyPin (claims role/userId,
+  // auth_time), appareil enregistré dans users_private/{userId}.devices.
+  const NOW_S = Math.floor(Date.now() / 1000);
+  const pin = (uid, role, userId) => testEnv.authenticatedContext(uid, { firebase: { sign_in_provider: 'custom' }, auth_time: NOW_S, role, userId });
   const admin = testEnv.authenticatedContext('v2-admin-uid', { email: 'admin@maintix.local', firebase: { sign_in_provider: 'password' }, mxAdmin: true });
-  const responsable = testEnv.authenticatedContext('v2-pinuser-resp1', { firebase: { sign_in_provider: 'custom' }, role: 'responsable', userId: 'v2resp1' });
-  const technicien = testEnv.authenticatedContext('v2-pinuser-tech1', { firebase: { sign_in_provider: 'custom' }, role: 'technicien', userId: 'v2tech1' });
+  const responsable = pin('v2-pinuser-resp1', 'responsable', 'v2resp1');
+  const technicien = pin('v2-pinuser-tech1', 'technicien', 'v2tech1');
+  // Responsable rétrogradé : jeton « responsable » encore valide, fiche users
+  // redevenue technicien — isLiveResponsableOrAdmin() doit le refuser.
+  const retrograde = pin('v2-pinuser-ex', 'responsable', 'v2ex');
+  // Session PIN révoquée : appareil absent de users_private.devices.
+  const revoque = pin('v2-pinuser-rev', 'technicien', 'v2rev');
   const anonyme = testEnv.authenticatedContext('v2-anon-uid', { firebase: { sign_in_provider: 'anonymous' } });
+  const unauth = testEnv.unauthenticatedContext();
+  const seed = async (p, data) => testEnv.withSecurityRulesDisabled(async (c) => { await c.firestore().doc(p).set(data); });
+  await testEnv.clearFirestore();
+  await seed('users/v2resp1', { name: 'Resp V2', role: 'responsable', rank: 'responsable' });
+  await seed('users/v2tech1', { name: 'Jordan V2', role: 'technicien' });
+  await seed('users/v2ex', { name: 'Ex V2', role: 'technicien' });
+  await seed('users/v2rev', { name: 'Rev V2', role: 'technicien' });
+  await seed('users_private/v2resp1', { devices: { 'v2-pinuser-resp1': 1 } });
+  await seed('users_private/v2tech1', { devices: { 'v2-pinuser-tech1': 1 } });
+  await seed('users_private/v2ex', { devices: { 'v2-pinuser-ex': 1 } });
+  await seed('users_private/v2rev', { devices: { 'un-autre-appareil': 1 } });
 
   const SV = { __type__: 'serverTimestamp' }; // placeholder — remplacé par les helpers withSecurityRulesDisabled ci-dessous si besoin
   // request.time lors d'une écriture réelle depuis le SDK client correspond
@@ -59,8 +84,12 @@ async function check(label, fn) {
     assertFails(technicien.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 10 })));
   await check('1.4 Technicien PEUT lire config/heating_config', () =>
     assertSucceeds(technicien.firestore().collection('config').doc('heating_config').get()));
-  await check('1.5 Non authentifié NE PEUT PAS écrire config/heating_config', () =>
+  await check('1.5 Session anonyme NE PEUT PAS écrire config/heating_config', () =>
     assertFails(anonyme.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 10 })));
+  await check('1.6 Sans session NE PEUT PAS écrire config/heating_config', () =>
+    assertFails(unauth.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 10 })));
+  await check('1.7 Responsable rétrogradé (fiche technicien) NE PEUT PAS écrire config/heating_config', () =>
+    assertFails(retrograde.firestore().collection('config').doc('heating_config').set({ djuBaseTemp: 18 })));
 
   console.log('\n--- 1b. PASSE DE FIABILISATION — config/heating_config : validation serveur complète des 6 champs ---');
   await check('1b.1 Les 6 champs valides, ensemble, sont acceptés', () =>
@@ -259,8 +288,12 @@ async function check(label, fn) {
     assertSucceeds(responsable.firestore().collection('heating_curve_points').doc('cp1').set({ buildingId: 'bA', dju: 8, expectedIndoorTemp: 20 })));
   await check('11.2 Technicien NE PEUT PAS créer de point de courbe', () =>
     assertFails(technicien.firestore().collection('heating_curve_points').doc('cp2').set({ buildingId: 'bA', dju: 10, expectedIndoorTemp: 19 })));
-  await check('11.3 Responsable PEUT supprimer un point de courbe (correction d\'une saisie erronée)', () =>
-    assertSucceeds(responsable.firestore().collection('heating_curve_points').doc('cp1').delete()));
+  // firestore.rules n'autorise AUCUNE suppression de point de courbe (état
+  // déployé, inchangé par le correctif I2 : aucune permission ajoutée). Le
+  // brouillon l'autorisait au Responsable — décision en attente, l'UI
+  // (deleteHeatingCurvePoint) reçoit donc un refus.
+  await check('11.3 Responsable NE PEUT PAS supprimer un point de courbe (aucune suppression dans firestore.rules — décision en attente)', () =>
+    assertFails(responsable.firestore().collection('heating_curve_points').doc('cp1').delete()));
   await check('11.4 Technicien NE PEUT PAS supprimer un point de courbe', async () => {
     await responsable.firestore().collection('heating_curve_points').doc('cp3').set({ buildingId: 'bA', dju: 8, expectedIndoorTemp: 20 });
     await assertFails(technicien.firestore().collection('heating_curve_points').doc('cp3').delete());
@@ -279,9 +312,50 @@ async function check(label, fn) {
   await check('12.5 Technicien PEUT lire les bâtiments mais PAS le journal d\'audit', () =>
     assertFails(technicien.firestore().collection('heating_config_audit').doc('a1').get()));
 
+  console.log('\n--- 13. Sessions non vérifiées (anonyme, sans session, PIN révoqué) : aucun accès chauffage ---');
+  await seed('heating_circuits/s13c', { name: 'Circuit S13' });
+  await seed('heating_readings/s13r', { circuitId: 's13c', temp: 20 });
+  await seed('heating_recommendations/s13a', { circuitId: 's13c', status: 'a_examiner', createdAt: new Date() });
+  await seed('weather_daily/2026-12-01', { date: '2026-12-01', kind: 'observed' });
+  await seed('heating_buildings/s13b', { name: 'Bât S13', mode: 'manuel_assiste' });
+  await seed('heating_rooms/s13p', { name: 'Pièce S13', buildingId: 's13b' });
+  await seed('heating_curve_points/s13k', { buildingId: 's13b', dju: 8, expectedIndoorTemp: 20 });
+  const READ_PATHS = ['heating_circuits/s13c', 'heating_readings/s13r', 'heating_recommendations/s13a', 'weather_daily/2026-12-01',
+    'heating_buildings/s13b', 'heating_rooms/s13p', 'heating_curve_points/s13k'];
+  for (const [nom, ctx] of [['anonyme', anonyme], ['sans session', unauth], ['PIN révoqué', revoque]]) {
+    for (const p of READ_PATHS) {
+      await check('13 ' + nom + ' : lecture ' + p + ' refusée', () => assertFails(ctx.firestore().doc(p).get()));
+    }
+    await check('13 ' + nom + ' : création de circuit refusée', () => assertFails(ctx.firestore().collection('heating_circuits').doc('s13-x').set({ name: 'X' })));
+    await check('13 ' + nom + ' : relevé refusé', () => assertFails(ctx.firestore().collection('heating_readings').doc('s13-x').set({ circuitId: 's13c', temp: 20, createdAt: serverTimestamp() })));
+    await check('13 ' + nom + ' : recommandation refusée', () => assertFails(ctx.firestore().collection('heating_recommendations').doc('s13-x').set({ circuitId: 's13c', status: 'a_examiner', createdAt: serverTimestamp() })));
+    await check('13 ' + nom + ' : expiration refusée', () => assertFails(ctx.firestore().doc('heating_recommendations/s13a').update({ status: 'expiree', expiredAt: serverTimestamp() })));
+    await check('13 ' + nom + ' : écriture weather_daily refusée', () => assertFails(ctx.firestore().doc('weather_daily/2026-12-02').set({ date: '2026-12-02' })));
+    await check('13 ' + nom + ' : bâtiment refusé', () => assertFails(ctx.firestore().collection('heating_buildings').doc('s13-x').set({ name: 'X', mode: 'automatique' })));
+    await check('13 ' + nom + ' : pièce refusée', () => assertFails(ctx.firestore().collection('heating_rooms').doc('s13-x').set({ name: 'X', buildingId: 's13b' })));
+    await check('13 ' + nom + ' : point de courbe refusé', () => assertFails(ctx.firestore().collection('heating_curve_points').doc('s13-x').set({ buildingId: 's13b', dju: 1, expectedIndoorTemp: 19 })));
+    await check('13 ' + nom + ' : audit refusé', () => assertFails(ctx.firestore().collection('heating_config_audit').doc('s13-x').set({ entityType: 'building', entityId: 's13b', at: serverTimestamp() })));
+  }
+  await check('13.r1 Lecture config/heating_config publique (bloc générique /config, inchangé)', () =>
+    assertSucceeds(unauth.firestore().collection('config').doc('heating_config').get()));
+
+  console.log('\n--- 14. Responsable rétrogradé (jeton responsable, fiche technicien) : droits de technicien seulement ---');
+  await check('14.1 Rétrogradé NE PEUT PAS créer de circuit', () => assertFails(retrograde.firestore().collection('heating_circuits').doc('s14c').set({ name: 'X' })));
+  await check('14.2 Rétrogradé NE PEUT PAS décider une recommandation', () => assertFails(retrograde.firestore().doc('heating_recommendations/s13a').update({ status: 'acceptee', decidedBy: 'Ex V2' })));
+  await check('14.3 Rétrogradé NE PEUT PAS créer de bâtiment', () => assertFails(retrograde.firestore().collection('heating_buildings').doc('s14b').set({ name: 'X', mode: 'automatique' })));
+  await check('14.4 Rétrogradé PEUT lire les circuits (session PIN valide)', () => assertSucceeds(retrograde.firestore().doc('heating_circuits/s13c').get()));
+  await check('14.5 Rétrogradé PEUT saisir un relevé à SON nom', () => assertSucceeds(retrograde.firestore().collection('heating_readings').doc('s14r').set({ circuitId: 's13c', temp: 19, author: 'Ex V2', createdAt: serverTimestamp() })));
+
+  console.log('\n--- 15. Aucune suppression ni modification d\'historique ---');
+  await check('15.1 Admin NE PEUT PAS supprimer un circuit (archivage uniquement)', () => assertFails(admin.firestore().doc('heating_circuits/s13c').delete()));
+  await check('15.2 Responsable NE PEUT PAS modifier un relevé', () => assertFails(responsable.firestore().doc('heating_readings/s13r').update({ temp: 25 })));
+  await check('15.3 Admin NE PEUT PAS supprimer un relevé', () => assertFails(admin.firestore().doc('heating_readings/s13r').delete()));
+  await check('15.4 Admin NE PEUT PAS supprimer une recommandation', () => assertFails(admin.firestore().doc('heating_recommendations/s13a').delete()));
+  await check('15.5 Responsable PEUT lire le journal d\'audit', () => assertSucceeds(responsable.firestore().collection('heating_config_audit').doc('a1').get()));
+
   await testEnv.cleanup();
   console.log(failures
     ? ('\n' + failures + ' test(s) EN ÉCHEC.')
-    : '\nTous les tests de règles Firestore REFONTE CTA/VC v2 (émulateur réel, brouillon claims) passent.');
+    : '\nTous les tests de règles Firestore REFONTE CTA/VC v2 (émulateur réel, firestore.rules) passent.');
   process.exit(failures ? 1 : 0);
 })().catch(e => { console.error('ERREUR FATALE', e); process.exit(1); });

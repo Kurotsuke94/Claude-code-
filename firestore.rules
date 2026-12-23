@@ -162,7 +162,7 @@ service cloud.firestore {
     // (bloc dédié plus bas, schéma strict, responsables et administrateurs).
     match /config/{docId} {
       allow read: if true;
-      allow create, update: if isAdmin() && docId != 'navigation_visibility' && docId != 'adminSession' && docId != 'interventions_display' && docId != 'alerts_v2';
+      allow create, update: if isAdmin() && docId != 'navigation_visibility' && docId != 'adminSession' && docId != 'interventions_display' && docId != 'alerts_v2' && docId != 'heating_config';
       // delete : interdit — aucune suppression de config
 
       // Sous-collection : config/maintenance/deploy_log
@@ -1678,102 +1678,214 @@ service cloud.firestore {
     }
 
     // ── CTA/VC — CONSEILLER CHAUFFAGE (DJU, circuits, relevés, recommandations) ──
-    // ⚠ RÈGLES TEMPORAIRES — environnement de test fermé, sans données
-    // sensibles (validé explicitement par l'utilisateur pour accélérer les
-    // essais de la V1). À REVOIR avant toute ouverture plus large de
-    // l'application : ces 4 collections sont aussi permissives que
-    // org_tasks/org_config (aucune restriction par rôle côté serveur), ce
-    // qui est cohérent avec elles mais PAS un choix définitif pour de la
-    // donnée de production.
+    // Correctif I2 (audit final PR #1) : ces collections étaient en
+    // « if true » (lecture ET écriture sans aucune authentification). Elles
+    // reposent désormais sur les sessions RÉELLEMENT vérifiées par le
+    // serveur :
+    //   • isAdmin()                 : Administrateur (password + claim mxAdmin) ;
+    //   • isPinRole('responsable' | 'technicien') : session PIN émise par
+    //     verifyPin (claims role/userId — seuls rôles émis, voir
+    //     functions/pin-auth.js ROLES), appareil et révocation vérifiés
+    //     (pinSessionValid) ;
+    //   • isLiveResponsableOrAdmin() : Responsable PIN dont la fiche
+    //     users/{userId} est TOUJOURS responsable, ou Administrateur.
+    // Une session anonyme (bootstrap firebase-config.js) ou l'absence de
+    // session n'a plus AUCUN accès.
     //
-    // Permissif à dessein : Techniciens et Responsables s'authentifient par
-    // code PIN (request.auth == null côté Firestore — voir l'en-tête de ce
-    // fichier), donc une règle "Admin Firebase Auth uniquement" (comme
-    // config/hotel_config) leur interdirait toute saisie de circuit ou de
-    // relevé. Protection réelle assurée côté client uniquement
-    // (MX.Auth.canSeeAll, MX.NavVisibility) — même modèle que le bloc
-    // ORGANISATION RESPONSABLE ci-dessus.
-    //
-    // Suppression définitive interdite partout ici : archivage uniquement
-    // pour les circuits (archiveHeatingCircuit), historique append-only
-    // pour les relevés, expiration par changement de statut (jamais de
-    // delete) pour les recommandations — cohérent avec la conservation
-    // d'historique demandée pour ce module.
-    //
-    // ── Accès technicien aux relevés (revue sécurité) ──
-    // Le technicien doit pouvoir créer des relevés de température
-    // (heating_readings) — déjà permis ci-dessous, aucun changement requis.
-    //
-    // En revanche, restreindre heating_circuits/heating_recommendations au
-    // "Responsable + Admin" (en excluant le Technicien) N'EST PAS
-    // applicable au niveau des règles Firestore aujourd'hui : Responsable
-    // et Technicien utilisent la MÊME session Firebase (connexion anonyme,
-    // voir firebase-config.js) — l'identité PIN et le rôle ne sont jamais
-    // transmis ni vérifiés côté serveur, uniquement lus côté client
-    // (MX.state.currentUser.role, fourni par le client lui-même). Une règle
-    // qui ferait confiance à une donnée de rôle fournie par le client (ex.
-    // request.resource.data.role) ne serait PAS une vraie protection — un
-    // technicien pourrait simplement se déclarer "responsable" dans sa
-    // requête Firestore. isAdmin() seul ne convient pas non plus : il
-    // exclurait aussi le Responsable PIN, qui doit garder la main sur les
-    // circuits et les recommandations.
-    // Migration nécessaire avant d'écrire une règle réellement sécurisée :
-    // une Cloud Function callable qui vérifie le PIN côté serveur (Admin
-    // SDK) et assigne un custom claim Firebase Auth (ex. role:'responsable'
-    // /'technicien') sur le token anonyme, que les règles pourraient alors
-    // lire via request.auth.token.role. Sans cette migration, la séparation
-    // Responsable/Technicien reste — comme pour ORGANISATION RESPONSABLE —
-    // une protection côté client uniquement (MX.Auth.canSeeAll dans
-    // cta-vc.js), pas une garantie serveur. Rules inchangées dans
-    // l'attente de cette migration.
-    match /heating_circuits/{docId} {
-      allow read, create, update: if true;
+    // Répartition (moindre privilège, alignée sur l'UI existante) :
+    //   • lecture : tout utilisateur vérifié (le technicien consulte
+    //     circuits, relevés et recommandations sur la page CTA/VC) ;
+    //   • circuits, décisions, configuration : Responsable vivant / Admin
+    //     (même périmètre que _canManage() dans cta-vc.js et heating-config.js) ;
+    //   • relevés : création par tout utilisateur vérifié, au nom de sa
+    //     propre fiche ; jamais modifiés ni supprimés ;
+    //   • recommandations : création (statut initial uniquement) et
+    //     transitions de terrain (expiration automatique, réglage effectué,
+    //     consigne confirmée, contrôle) par tout utilisateur vérifié — machine
+    //     à états stricte, aucun champ en trop ; toute autre modification
+    //     réservée au Responsable vivant / Admin ; aucune suppression ;
+    //   • weather_daily : écrit UNIQUEMENT par le serveur
+    //     (computeDailyWeatherDju, Admin SDK, hors règles).
+    // Modèle repris de firestore.rules.draft-claims-migration (brouillon
+    // obsolète), adapté aux fonctions de contrôle de CE fichier.
+    function isHeatingUser() {
+      return isAdmin() || isPinRole('responsable') || isPinRole('technicien');
     }
-    match /heating_readings/{docId} {
-      allow read, create: if true;
+    // Point de mesure à 2 points (heating_readings.points.point1/point2) :
+    // forme et bornes physiques uniquement (la pertinence métier, ex.
+    // plafond VC 50 °C, reste appliquée par MX.HeatingEngine).
+    function _validHeatingPoint(p) {
+      return p is map
+        && p.waterTemp is number && p.waterTemp > -50 && p.waterTemp < 100
+        && p.blowTemp is number && p.blowTemp > -50 && p.blowTemp < 100
+        && p.ambientTemp is number && p.ambientTemp > -50 && p.ambientTemp < 100;
     }
-    match /heating_recommendations/{docId} {
-      allow read, create, update: if true;
-    }
-    match /weather_daily/{docId} {
-      allow read, create, update: if true;
+    // Champ optionnel : absent, null, ou nombre dans [lo, hi].
+    function _optNum(d, k, lo, hi) {
+      return !(k in d) || d[k] == null || (d[k] is number && d[k] >= lo && d[k] <= hi);
     }
 
-    // ── Configuration Thermique (DJU MX) — nouvelles collections ──
-    // isAuthenticated() (PAS "if true") : même bar que les autres
-    // collections opérationnelles de ce fichier (voir plus haut, ex.
-    // cso_charts). Exige une vraie session Firebase Auth (au minimum le
-    // bootstrap anonyme de firebase-config.js), ce qui bloque déjà tout
-    // accès direct à l'API Firestore sans jamais avoir chargé l'app —
-    // contrairement à "if true", qui n'exige rien du tout. Ne distingue
-    // PAS Responsable/Technicien (aucun claim fiable n'existe tant que
-    // verifyPin n'est pas déployé, migration PIN volontairement suspendue
-    // pour cette phase) : seule la UI cliente (_canManage() dans
-    // heating-config.js/cta-vc.js) sépare les deux rôles, comme pour le
-    // reste de l'app avant la migration claims.
+    match /heating_circuits/{docId} {
+      allow read: if isHeatingUser();
+      allow create, update: if isLiveResponsableOrAdmin()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && (!('buildingId' in request.resource.data) || request.resource.data.buildingId == null
+            || (request.resource.data.buildingId is string && request.resource.data.buildingId.size() > 0))
+        && (!('vcMaxTemp' in request.resource.data) || request.resource.data.vcMaxTemp == null
+            || (request.resource.data.vcMaxTemp is number && request.resource.data.vcMaxTemp > 0 && request.resource.data.vcMaxTemp <= 50))
+        && _optNum(request.resource.data, 'ctaRangeMin', 0, 30)
+        && _optNum(request.resource.data, 'ctaRangeMax', 0, 30)
+        && _optNum(request.resource.data, 'waterTempMin', 0, 100)
+        && _optNum(request.resource.data, 'waterTempMax', 0, 100)
+        && _optNum(request.resource.data, 'tempMin', 0, 100)
+        && _optNum(request.resource.data, 'tempMax', 0, 100);
+      allow delete: if false;   // archivage uniquement (archiveHeatingCircuit)
+    }
+
+    match /heating_readings/{docId} {
+      allow read: if isHeatingUser();
+      allow create: if isHeatingUser()
+        && !(('circuitId' in request.resource.data) && ('roomId' in request.resource.data))
+        && (
+          (
+            ('circuitId' in request.resource.data)
+            && request.resource.data.circuitId is string && request.resource.data.circuitId.size() > 0
+            && (
+              (('temp' in request.resource.data) && request.resource.data.temp is number
+                && request.resource.data.temp > -50 && request.resource.data.temp < 100)
+              || (('points' in request.resource.data) && request.resource.data.points is map
+                && _validHeatingPoint(request.resource.data.points.point1)
+                && _validHeatingPoint(request.resource.data.points.point2))
+            )
+          )
+          || (
+            ('roomId' in request.resource.data)
+            && request.resource.data.roomId is string && request.resource.data.roomId.size() > 0
+            && ('temp' in request.resource.data) && request.resource.data.temp is number
+            && request.resource.data.temp > -50 && request.resource.data.temp < 100
+            && !('points' in request.resource.data)
+          )
+        )
+        && request.resource.data.createdAt == request.time
+        && (!('comment' in request.resource.data)
+            || (request.resource.data.comment is string && request.resource.data.comment.size() <= 500))
+        // Auteur : pour une session PIN, le nom de SA fiche (pas de relevé
+        // signé au nom d'un autre) ; l'Administrateur n'est pas concerné.
+        && (!('author' in request.resource.data) || (
+          request.resource.data.author is string && request.resource.data.author.size() <= 120
+          && (isAdmin() || request.resource.data.author == sessName())
+        ));
+      allow update, delete: if false;   // historique append-only
+    }
+
+    match /heating_recommendations/{docId} {
+      allow read: if isHeatingUser();
+      // Création : statut initial uniquement (le moteur, exécuté dans le
+      // navigateur de tout utilisateur vérifié, persiste ses candidats).
+      allow create: if isHeatingUser()
+        && request.resource.data.circuitId is string
+        && request.resource.data.createdAt == request.time
+        && (
+          request.resource.data.status == 'a_examiner'
+          || (request.resource.data.status == 'proposition_generee' && request.resource.data.engineVersion == 'v2')
+        );
+      allow update: if isLiveResponsableOrAdmin()
+        // Expiration automatique d'une recommandation « à examiner ».
+        || (
+          isHeatingUser()
+          && resource.data.status == 'a_examiner'
+          && request.resource.data.status == 'expiree'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'expiredAt'])
+        )
+        // Actions physiques (v2) : un état à la fois, jamais de saut.
+        || (
+          isHeatingUser() && resource.data.get('engineVersion', '') == 'v2'
+          && (
+            (resource.data.status == 'validee' && request.resource.data.status == 'reglage_effectue'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'appliedAt', 'appliedBy', 'appliedValue']))
+            || (resource.data.status == 'reglage_effectue' && request.resource.data.status == 'consigne_confirmee'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedAt', 'confirmedBy', 'confirmedValue']))
+            || (resource.data.status == 'consigne_confirmee' && request.resource.data.status == 'controle_effectue'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'controlledAt', 'controlledBy', 'controlReadingId']))
+          )
+        );
+      allow delete: if false;   // expiration par statut, jamais de suppression
+    }
+
+    match /weather_daily/{docId} {
+      allow read: if isHeatingUser();
+      allow create, update, delete: if false;   // serveur uniquement (computeDailyWeatherDju)
+    }
+
+    // ── Configuration Thermique (DJU MX) — bâtiments, pièces, courbe, audit ──
+    // Correctif I2 (audit final PR #1) : ces collections n'exigeaient
+    // qu'une session Firebase quelconque (isAuthenticated(), donc aussi la
+    // session ANONYME de démarrage). Elles suivent désormais le même modèle
+    // que le bloc CTA/VC ci-dessus :
+    //   • lecture : tout utilisateur vérifié (isHeatingUser) — le
+    //     technicien choisit la pièce d'un relevé, CTA/VC lit bâtiments,
+    //     pièces et courbe ;
+    //   • écriture : Responsable vivant / Admin uniquement (toutes les
+    //     écritures de heating-config.js passent par _canManage()) ;
+    //   • journal d'audit : création Responsable vivant / Admin, lecture
+    //     Responsable vivant / Admin, jamais modifié ni supprimé.
+    // Aucune suppression ajoutée : heating_curve_points reste sans delete,
+    // comme avant ce correctif (décision à prendre séparément).
     match /heating_buildings/{docId} {
-      allow read, create, update: if isAuthenticated();
+      allow read: if isHeatingUser();
+      allow create, update: if isLiveResponsableOrAdmin()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0
+        && request.resource.data.mode in ['automatique', 'manuel_assiste'];
     }
     match /heating_rooms/{docId} {
-      allow read, create, update: if isAuthenticated();
+      allow read: if isHeatingUser();
+      allow create, update: if isLiveResponsableOrAdmin()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0
+        && request.resource.data.buildingId is string && request.resource.data.buildingId.size() > 0;
     }
     match /heating_curve_points/{docId} {
-      allow read, create, update: if isAuthenticated();
+      allow read: if isHeatingUser();
+      allow create, update: if isLiveResponsableOrAdmin()
+        && request.resource.data.buildingId is string && request.resource.data.buildingId.size() > 0
+        && request.resource.data.dju is number
+        && request.resource.data.expectedIndoorTemp is number;
     }
     match /heating_config_audit/{docId} {
-      // Append-only : jamais de update/delete, cohérent avec le journal
-      // d'audit (voir heating_config_audit côté client, db.js).
-      allow read, create: if isAuthenticated();
+      allow read: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin()
+        && request.resource.data.entityType in ['building', 'installation', 'room', 'curve_point']
+        && request.resource.data.entityId is string
+        && request.resource.data.at == request.time;
     }
-    // Additif à la règle générique config/{docId} (ligne ~90) : celle-ci
-    // exige isAdmin() (session Firebase Auth NON anonyme) pour écrire, ce
-    // qu'aucune session PIN Responsable n'a — Firestore fait l'union (OR)
-    // des règles sur un même chemin, donc ce bloc ne retire rien à la
-    // règle générique, il ajoute seulement un second chemin d'autorisation
-    // pour les sessions PIN (anonymes) via isAuthenticated().
+    // config/heating_config : référence DJU + bornes CTA/VC (Correctif I2).
+    // Écriture : Responsable vivant / Admin uniquement (même périmètre que
+    // _canManage() dans cta-vc.js), avec validation serveur des 6 champs.
+    // Le bloc générique /config/{docId} exclut ce document (docId !=
+    // 'heating_config') : l'Administrateur passe lui aussi par cette
+    // validation. Lecture : publique via le bloc générique (inchangé).
+    // Seules les clés MODIFIÉES sont limitées (affectedKeys) : un champ
+    // historique déjà présent dans le document ne bloque pas un réglage.
     match /config/heating_config {
-      allow read: if true;
-      allow create, update: if isAuthenticated();
+      allow create, update: if isLiveResponsableOrAdmin()
+        && (resource == null
+              ? request.resource.data.keys()
+              : request.resource.data.diff(resource.data).affectedKeys())
+           .hasOnly(['djuBaseTemp', 'ctaRangeMin', 'ctaRangeMax', 'vcMaxTemp', 'ctaWaterTempMin', 'ctaWaterTempMax', 'updatedAt'])
+        && (!('djuBaseTemp' in request.resource.data) || request.resource.data.djuBaseTemp == null
+            || (request.resource.data.djuBaseTemp is number && request.resource.data.djuBaseTemp > 0 && request.resource.data.djuBaseTemp <= 30))
+        && _optNum(request.resource.data, 'ctaRangeMin', 0, 30)
+        && _optNum(request.resource.data, 'ctaRangeMax', 0, 30)
+        && (!('ctaRangeMin' in request.resource.data && 'ctaRangeMax' in request.resource.data)
+            || request.resource.data.ctaRangeMin == null || request.resource.data.ctaRangeMax == null
+            || request.resource.data.ctaRangeMin < request.resource.data.ctaRangeMax)
+        && (!('vcMaxTemp' in request.resource.data) || request.resource.data.vcMaxTemp == null
+            || (request.resource.data.vcMaxTemp is number && request.resource.data.vcMaxTemp > 0 && request.resource.data.vcMaxTemp <= 50))
+        && _optNum(request.resource.data, 'ctaWaterTempMin', 0, 100)
+        && _optNum(request.resource.data, 'ctaWaterTempMax', 0, 100)
+        && (!('ctaWaterTempMin' in request.resource.data && 'ctaWaterTempMax' in request.resource.data)
+            || request.resource.data.ctaWaterTempMin == null || request.resource.data.ctaWaterTempMax == null
+            || request.resource.data.ctaWaterTempMin < request.resource.data.ctaWaterTempMax);
     }
 
     // ── RVI TECHNICIENS (phase 2) ────────────────────────────────────────────

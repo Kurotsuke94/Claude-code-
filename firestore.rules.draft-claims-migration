@@ -1,9 +1,20 @@
 rules_version = '2';
 
 // ════════════════════════════════════════════════════════════════════════════
-//  MAINTIX — RÈGLES FIRESTORE PRODUCTION
-//  Réseau interne fermé · Sécurité intermédiaire
-//  Généré le : 2026-07-13
+//  ⛔ BROUILLON OBSOLÈTE — NE JAMAIS DÉPLOYER ⛔
+//
+//  Ce fichier N'EST PAS le jeu de règles de Production et ne doit JAMAIS
+//  être publié, sur aucun projet. Il est très en retard sur firestore.rules
+//  (produits / commandes ouverts sans authentification, 16 collections
+//  absentes, dont stock_movements, week_templates et RVI).
+//  Règles réellement déployables : firestore.rules (référencé par
+//  firebase.json ET firebase.local.json). Le modèle chauffage CTA/VC de ce
+//  brouillon y a été repris (correctif I2) ; ce fichier n'est conservé
+//  que comme archive de conception — aucun test ni aucune configuration
+//  ne le charge plus.
+//
+//  (Historique) Généré le : 2026-07-13 — ancien titre « règles Firestore
+//  Production », caduc.
 //
 //  PHILOSOPHIE :
 //  • Lectures   : libres pour toutes les collections (listeners temps réel)
@@ -17,8 +28,7 @@ rules_version = '2';
 //  • Responsable     → PIN Firestore (pas de Firebase Auth → request.auth null)
 //  • Technicien      → PIN Firestore (pas de Firebase Auth → request.auth null)
 //
-//  NE PAS DÉPLOYER SANS AVOIR RELU CE FICHIER.
-//  Commande de déploiement : firebase deploy --only firestore:rules
+//  NE JAMAIS DÉPLOYER CE FICHIER.
 // ════════════════════════════════════════════════════════════════════════════
 
 service cloud.firestore {
@@ -791,15 +801,14 @@ service cloud.firestore {
     // ── MIGRATION CUSTOM CLAIMS — Responsable/Technicien désormais
     // réellement distingués côté serveur via isPinRole()/isAnyVerifiedRole()
     // (voir les HELPERS en haut de ce fichier et functions/index.js:
-    // verifyPin). CECI EST UN BROUILLON — NE PAS DÉPLOYER avant que :
+    // verifyPin). BROUILLON OBSOLÈTE — NE JAMAIS DÉPLOYER (modèle repris
+    // dans firestore.rules). Conditions d'origine, pour archive :
     //  1. verifyPin soit déployée et validée en conditions réelles ;
     //  2. assets/js/auth.js utilise bien signInWithCustomToken() (plus la
     //     comparaison de hash côté client) pour CHAQUE connexion PIN ;
     //  3. computeDailyWeatherDju soit déployée (sans quoi weather_daily ne
     //     serait plus jamais alimenté une fois l'écriture client bloquée
     //     ci-dessous — voir le rapport de migration, section séquencement).
-    // Tant que ces 3 conditions ne sont pas réunies, garder les règles
-    // actuelles (permissives) déployées, pas celles-ci.
     match /heating_circuits/{docId} {
       allow read: if isAnyVerifiedRole();
       // Gestion des circuits ("installations", CONFIGURATION THERMIQUE) =

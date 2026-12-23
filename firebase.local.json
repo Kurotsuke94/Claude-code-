@@ -1,6 +1,7 @@
 {
   "hosting": {
     "public": ".",
+    "predeploy": ["node scripts/local-config-deploy-guard.js"],
     "ignore": [
       "firebase.json",
       "firebase.local.json",
@@ -35,17 +36,20 @@
     ]
   },
   "firestore": {
-    "rules": "firestore.rules.draft-claims-migration",
-    "indexes": "firestore.indexes.json"
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json",
+    "predeploy": ["node scripts/local-config-deploy-guard.js"]
   },
   "storage": {
-    "rules": "storage.rules"
+    "rules": "storage.rules",
+    "predeploy": ["node scripts/local-config-deploy-guard.js"]
   },
   "functions": [
     {
       "source": "functions",
       "codebase": "default",
-      "runtime": "nodejs22"
+      "runtime": "nodejs22",
+      "predeploy": ["node scripts/local-config-deploy-guard.js"]
     }
   ],
   "emulators": {

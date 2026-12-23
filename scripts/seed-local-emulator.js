@@ -46,9 +46,12 @@
 //    pin_security_test.js, partie C).
 //
 // Usage (après avoir démarré les émulateurs — voir firebase.local.json,
-// qui charge firestore.rules.draft-claims-migration plutôt que les règles
-// actives, nécessaire pour tester le correctif PIN en local) :
-//   firebase emulators:start --config firebase.local.json --only firestore,auth,functions,hosting,storage
+// qui charge les règles RÉELLES firestore.rules ; le brouillon
+// firestore.rules.draft-claims-migration est obsolète et n'est plus chargé).
+// Toujours passer un projet demo-* : sans --project, la CLI prendrait le
+// projet par défaut de .firebaserc (Production). firebase.local.json refuse
+// en outre tout « firebase deploy » vers un projet autre que demo-*.
+//   firebase emulators:start --config firebase.local.json --project demo-maintix-local --only firestore,auth,functions,hosting,storage
 //   node scripts/seed-local-emulator.js
 // ════════════════════════════════════════════════════════════════════════
 
@@ -106,7 +109,7 @@ async function main() {
     console.error('[seed] sont pas détectés — un seed partiel produirait un environnement de test inutilisable');
     console.error('[seed] (l\'application elle-même requiert Auth pour toute opération Firestore) et, pour ne');
     console.error('[seed] jamais risquer d\'écrire ailleurs (y compris, par erreur de configuration, en production).');
-    console.error('[seed] Démarrez d\'abord : firebase emulators:start --config firebase.local.json --only firestore,auth,functions,hosting,storage');
+    console.error('[seed] Démarrez d\'abord : firebase emulators:start --config firebase.local.json --project demo-maintix-local --only firestore,auth,functions,hosting,storage');
     process.exit(1);
   }
 
