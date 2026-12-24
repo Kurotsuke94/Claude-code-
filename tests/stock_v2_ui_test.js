@@ -441,7 +441,7 @@ const txt = (page, sel) => page.evaluate((s) => { const e = document.querySelect
   await page.waitForTimeout(400);
   p1 = await prod(page, 'p1');
   ok('7.7 Fiche enregistrée sans toucher la quantité (5)', p1.name === 'Ampoule E27 LED' && p1.minQty === 3 && p1.qty === 5 && p1.ref === 'AMP-1', p1);
-  ok('7.7b Ancien article : son emplacement devient sa zone (jamais « À définir » en silence), libellé conservé', p1.zoneId === 'zone-armoire-a' && p1.location === 'Armoire A' && !p1.legacyLocation, p1);
+  ok('7.7b Ancien article modifié sans toucher aux menus : AUCUN classement écrit (reste « à classer », libellé intact — revue I3)', !p1.zoneId && !('familyId' in p1) && p1.location === 'Armoire A' && !p1.legacyLocation && !('taxAt' in p1), p1);
   await page.evaluate(() => MX.Pages.Orders._openProdModal(null));
   // Familles et Zones V1 : zone principale choisie dans une liste (ici,
   // création d'une nouvelle zone « Réserve » depuis la fiche).

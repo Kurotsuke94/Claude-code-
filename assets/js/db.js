@@ -212,7 +212,15 @@
   async function newWeek(label, num)  { await R.week().set({ label, num }); await resetChecks(); }
 
   async function addProduct(p)        { await R.products().add(p); }
-  async function updateProduct(id, p) { await R.products().doc(id).update(p); }
+  // Familles et Zones V1 : toute modification du classement (famille, zone
+  // ou leurs libellés) porte taxAt = heure serveur ; les règles l'exigent
+  // pour un article déjà classé (un ancien client, qui ne connaît pas
+  // taxAt, ne peut plus réécrire en texte libre la zone d'un article classé).
+  async function updateProduct(id, p) {
+    const d = Object.assign({}, p);
+    if (['familyId', 'category', 'zoneId', 'location'].some(k => k in d)) d.taxAt = FV.serverTimestamp();
+    await R.products().doc(id).update(d);
+  }
   async function deleteProduct(id)    { await R.products().doc(id).delete(); }
 
   async function uploadMessageImage(file) {
@@ -910,40 +918,97 @@
     });
     return id;
   }
-  // Applique des mises à jour d'articles [{ id, set }] par transactions de
-  // `size` articles : chaque article est RELU, sauté s'il a été supprimé ;
-  // `guard(p, set)` (facultatif) peut réduire ou annuler l'écriture d'après
-  // l'état actuel (assistant : ne jamais écraser un classement fait entre-
-  // temps). onProgress(fait, total). Retour { updated, skipped, failed, error }.
+  // Inventaires en cours (lecture SERVEUR, sans cache ni limite de liste) :
+  // leur périmètre ne doit jamais bouger pendant le comptage (revue I1).
+  async function _activeStockChecks() {
+    const T = _tax();
+    const snap = await db.collection("stock_checks").where("status", "in", T.ACTIVE_CHECK_STATUSES).get({ source: "server" });
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  }
+  // Conflits avec un inventaire en cours pour des mises à jour [{ id, set }]
+  // (articles de l'état local). [] = aucun.
+  async function checkTaxConflicts(updates) {
+    const T = _tax();
+    if (!(updates || []).length) return [];
+    const prods = (window.MX && window.MX.state && window.MX.state.products) || [];
+    return T.checkConflicts(await _activeStockChecks(), prods, updates);
+  }
+  function _checkConflictError(conf) {
+    return Object.assign(new Error(_tax().checkConflictMessage(conf)), { code: 'stock/check-in-progress', conflicts: conf });
+  }
+  // Erreurs « réseau / session » : on s'arrête (reprise plus tard) ; toute
+  // autre erreur d'un lot → le lot est coupé en deux jusqu'à isoler le ou
+  // les articles refusés, signalés par leur nom, sans bloquer les autres.
+  const _TAX_STOP = ['unavailable', 'deadline-exceeded', 'cancelled', 'resource-exhausted', 'unauthenticated', 'failed-precondition', 'stock/check-in-progress'];
+  // Applique des mises à jour d'articles [{ id, name?, set }] par
+  // transactions de `size` articles. Chaque article est RELU (lectures en
+  // parallèle), sauté s'il a été supprimé ; `guard(p, set)` (facultatif)
+  // réduit ou annule l'écriture d'après l'état actuel. Avant chaque lot,
+  // les inventaires en cours sont relus sur le serveur : un lot qui ferait
+  // entrer ou sortir un article d'un inventaire en cours est refusé
+  // (code stock/check-in-progress) — rien n'est écrit pour ce lot.
+  // Seuls les champs PRODUCT_TAX_FIELDS (+ taxAt) sont écrits : jamais une
+  // quantité. onProgress(fait, total).
+  // Retour { updated, skipped, failed (non écrits), rejected [{ id, name,
+  // error }], error (arrêt) }.
   async function _applyProductTaxUpdates(updates, opts) {
     const T = _tax(), o = opts || {};
-    const chunks = T.chunk(updates || [], o.size || 150);
+    const list = updates || [], total = list.length;
     let updated = 0, skipped = 0, done = 0;
-    const total = (updates || []).length;
-    for (const part of chunks) {
-      try {
-        const r = await db.runTransaction(async tx => {
-          const refs = part.map(u => db.collection("products").doc(u.id));
-          const snaps = [];
-          for (const ref of refs) snaps.push(await tx.get(ref));
-          let up = 0, sk = 0;
-          snaps.forEach((s, i) => {
-            if (!s.exists) { sk++; return; }
-            let set = _taxSet(part[i].set);
-            if (o.guard) set = o.guard(s.data() || {}, set) || {};
-            if (!Object.keys(set).length) { sk++; return; }
-            tx.update(refs[i], set); up++;
-          });
-          return { up, sk };
-        });
-        updated += r.up; skipped += r.sk;
-      } catch (e) {
-        return { updated, skipped, failed: total - done, error: e };
+    const rejected = [];
+    const runPart = (part, checks) => db.runTransaction(async tx => {
+      const refs = part.map(u => db.collection("products").doc(u.id));
+      const snaps = await Promise.all(refs.map(r => tx.get(r)));
+      const plans = [];
+      let sk = 0;
+      snaps.forEach((s, i) => {
+        if (!s.exists) { sk++; return; }
+        let set = _taxSet(part[i].set);
+        if (o.guard) set = o.guard(s.data() || {}, set) || {};
+        if (!Object.keys(set).length) { sk++; return; }
+        plans.push({ ref: refs[i], id: part[i].id, before: Object.assign({ id: part[i].id }, s.data()), set });
+      });
+      if (checks && checks.length) {
+        const conf = T.checkConflicts(checks, plans.map(x => x.before), plans.map(x => ({ id: x.id, set: x.set })));
+        if (conf.length) throw _checkConflictError(conf);
       }
+      plans.forEach(x => tx.update(x.ref, Object.assign({}, x.set, { taxAt: FV.serverTimestamp() })));
+      return { up: plans.length, sk };
+    });
+    let streak = 0;   // refus consécutifs sans aucun succès (erreur générale)
+    const attempt = async (part, checks) => {
+      try {
+        const r = await runPart(part, checks);
+        updated += r.up; skipped += r.sk; streak = 0;
+        return null;
+      } catch (e) {
+        const code = String((e && e.code) || '');
+        if (_TAX_STOP.indexOf(code) >= 0) return e;
+        if (part.length === 1) {
+          rejected.push({ id: part[0].id, name: String(part[0].name || ''), error: code || String((e && e.message) || e) });
+          streak++;
+          return streak >= 8 && !updated ? e : null;
+        }
+        const mid = Math.ceil(part.length / 2);
+        const e1 = await attempt(part.slice(0, mid), checks);
+        if (e1) return e1;
+        return attempt(part.slice(mid), checks);
+      }
+    };
+    for (const part of T.chunk(list, o.size || 150)) {
+      let checks = null, err = null;
+      if (o.checkGuard !== false) {
+        try { checks = await _activeStockChecks(); } catch (e) { err = e; }
+      }
+      if (!err) err = await attempt(part, checks);
+      if (err) return { updated, skipped, failed: total - updated - skipped, rejected, error: err };
       done += part.length;
       if (o.onProgress) o.onProgress(done, total);
     }
-    return { updated, skipped, failed: 0, error: null };
+    // Tous refusés (ex. droits insuffisants) : c'est une erreur, pas un succès.
+    const error = (!updated && rejected.length && rejected.length === total - skipped)
+      ? Object.assign(new Error(rejected[0].error), { code: rejected[0].error }) : null;
+    return { updated, skipped, failed: total - updated - skipped, rejected, error };
   }
   // Modification d'une fiche (nom, couleur, ordre, archivage…). Renommage :
   // le nouveau nom est recopié sur les articles rattachés (libellé affiché
@@ -959,9 +1024,12 @@
     const doc = _taxDoc(kind, id, data);
     if (kind === 'zone' && !doc.description) doc.description = FV.delete();
     if (kind === 'family') { if (!doc.color) doc.color = FV.delete(); if (!doc.icon) doc.icon = FV.delete(); }
-    await ref.update(Object.assign(doc, { updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
     const ups = T.renameUpdates(products || [], kind, id, data.name);
-    if (!ups.length) return { updated: 0, skipped: 0, failed: 0, error: null };
+    // Renommage : refusé AVANT toute écriture si un inventaire en cours
+    // compte encore ces articles par leur ancien libellé (revue I1).
+    if (ups.length) { const conf = await checkTaxConflicts(ups); if (conf.length) throw _checkConflictError(conf); }
+    await ref.update(Object.assign(doc, { updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
+    if (!ups.length) return { updated: 0, skipped: 0, failed: 0, rejected: [], error: null };
     const label = kind === 'zone' ? 'location' : 'category', idField = kind === 'zone' ? 'zoneId' : 'familyId';
     return _applyProductTaxUpdates(ups, { guard: (p, set) => (p[idField] === id ? set : (delete set[label], set)) });
   }
@@ -988,21 +1056,30 @@
   async function applyStockTaxonomyPlan(plan, onProgress) {
     const T = _tax();
     if (!plan || !plan.ok) throw new Error('Plan de migration invalide.');
+    // Inventaire en cours touché : refus AVANT toute écriture (revue I1).
+    const conf0 = await checkTaxConflicts(plan.updates || []);
+    if (conf0.length) throw _checkConflictError(conf0);
     const refs = []
       .concat((plan.createFamilies || []).map(f => ({ kind: 'family', id: f.id, data: f })))
-      .concat((plan.createZones || []).map(z => ({ kind: 'zone', id: z.id, data: z })));
-    let created = 0;
+      .concat((plan.createZones || []).map(z => ({ kind: 'zone', id: z.id, data: z })))
+      .concat((plan.reactivate || []).map(r => ({ kind: r.kind, id: r.id, reactivate: true })));
+    let created = 0, reactivated = 0;
     for (const part of T.chunk(refs, 100)) {
       created += await db.runTransaction(async tx => {
         const items = part.map(r => ({ r, ref: db.collection(_TAXC[r.kind]).doc(r.id) }));
-        const snaps = [];
-        for (const it of items) snaps.push(await tx.get(it.ref));
-        let n = 0;
+        const snaps = await Promise.all(items.map(it => tx.get(it.ref)));
+        let n = 0, ra = 0;
         items.forEach((it, i) => {
+          if (it.r.reactivate) {
+            // Fiche archivée choisie dans l'aperçu : réactivée (rien d'autre).
+            if (snaps[i].exists && (snaps[i].data() || {}).active === false) { tx.update(it.ref, { active: true, updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }); ra++; }
+            return;
+          }
           if (snaps[i].exists) return;
           tx.set(it.ref, Object.assign(_taxDoc(it.r.kind, it.r.id, it.r.data), { createdAt: FV.serverTimestamp(), updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
           n++;
         });
+        reactivated += ra;
         return n;
       });
     }
@@ -1018,7 +1095,7 @@
         return s;
       },
     });
-    return Object.assign({ created }, res);
+    return Object.assign({ created, reactivated }, res);
   }
 
   // ── REWARDS ──
@@ -4479,7 +4556,7 @@
     startOrderReceipt, finishOrderReceipt, receiveOrder, closeOrderWithoutStock,
     listenStockChecks, createStockCheck, saveStockCheckDraft, cancelStockCheck,
     commitStockCheck, resumeStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
-    listenStockFamilies, listenStockZones, createStockRef, updateStockRef, moveProductsTax, ensureUndefZone, applyStockTaxonomyPlan,
+    listenStockFamilies, listenStockZones, createStockRef, updateStockRef, moveProductsTax, checkTaxConflicts, ensureUndefZone, applyStockTaxonomyPlan,
     listenPlanningShifts, loadPlanningMonth, listenPlanningEntries, setPlanningEntry, deletePlanningEntry, savePlanningShifts,
     listenShiftTemplates, addShiftTemplate, updateShiftTemplate, deleteShiftTemplate, duplicateShiftTemplate, initShiftTemplateDefaults,
     listenWeekSlots, getWeekSlots, ensureWeekSlots, loadTemplateIntoWeekDay,

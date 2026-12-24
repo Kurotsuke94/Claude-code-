@@ -24,6 +24,12 @@
   var NONE_LABEL = 'Non classé';
   var ALL_LOCATIONS = 'Tous les produits';   // = functions/stock-check.js
   var NAME_MAX = 60;
+  // Anciens libellés (legacyCategory / legacyLocation) : conservés TELS
+  // QUELS (ni nettoyés ni raccourcis à NAME_MAX) ; plafond = règles.
+  var LEGACY_MAX = 500;
+  // Inventaires dont le périmètre ne doit pas bouger (règles stock_checks,
+  // fonction commitStockCheck).
+  var ACTIVE_CHECK_STATUSES = ['in_progress', 'committing'];
   var DESC_MAX = 200;
   // Identifiant compatible avec firestore.rules (docIdOk) ET la fonction
   // serveur (ID_RE : ni point ni deux-points).
@@ -72,6 +78,8 @@
     return String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
       .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   }
+  // Ancien libellé conservé à l'identique ('' si vide ou blanc).
+  function legacyLabel(s) { var t = String(s == null ? '' : s); return t.trim() ? t.slice(0, LEGACY_MAX) : ''; }
   function cleanName(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, NAME_MAX); }
   function slug(s) { return (normKey(s).replace(/ /g, '-').slice(0, 48).replace(/-+$/, '')) || 'x'; }
 
@@ -118,6 +126,7 @@
     if (!n) return 'Le nom est obligatoire.';
     if (String(name).trim().length > NAME_MAX) return 'Nom trop long (' + NAME_MAX + ' caractères au plus).';
     if (kind !== 'zone' && normKey(n) === normKey(NONE_LABEL)) return '« ' + NONE_LABEL + ' » est réservé.';
+    if (kind === 'zone' && normKey(n) === normKey(ALL_LOCATIONS)) return '« ' + ALL_LOCATIONS + ' » est réservé (inventaire de tout le stock).';
     var k = normKey(n);
     var dup = (list || []).find(function (r) { return r && r.id !== exceptId && normKey(r.name) === k; });
     if (dup) return 'Une ' + what + ' « ' + dup.name + ' » existe déjà' + (isActive(dup) ? '.' : ' (archivée : réactivez-la).');
@@ -144,6 +153,19 @@
   function familyOf(p, famMap) { return (p && p.familyId && famMap && famMap[p.familyId]) || null; }
   function familyKey(p, famMap) { var f = familyOf(p, famMap); return f ? f.id : ''; }
   function familyLabel(p, famMap) { var f = familyOf(p, famMap); return f ? String(f.name || '') : NONE_LABEL; }
+  // Affichage / export : un ancien article pas encore classé garde sa
+  // catégorie d'origine visible (« Mécanique (à classer) ») — jamais
+  // remplacée par « Non classé » avant la migration (revue I7).
+  var TO_CLASSIFY = ' (à classer)';
+  function familyDisplay(p, famMap) {
+    if (familyOf(p, famMap)) return familyLabel(p, famMap);
+    var c = !(p && p.familyId) && p && String(p.category || '').trim();
+    return c ? String(p.category).trim() + TO_CLASSIFY : NONE_LABEL;
+  }
+  // Anciens libellés pour l'export : sauvegardés, sinon libellé d'origine
+  // d'un article pas encore classé.
+  function legacyCategoryOf(p) { return String((p && (p.legacyCategory || (!p.familyId ? p.category : ''))) || ''); }
+  function legacyLocationOf(p) { return String((p && (p.legacyLocation || (!p.zoneId ? p.location : ''))) || ''); }
 
   // Zone EFFECTIVE d'un article pour le périmètre d'un inventaire — MÊME
   // règle que functions/stock-check.js (inScope) :
@@ -207,6 +229,9 @@
     sortRefs(list || []).forEach(function (r) { var k = normKey(r.name); if (k && (!m[k] || (!isActive(m[k]) && isActive(r)))) m[k] = r; });
     return m;
   }
+  // Proposition vers une fiche existante ; archivée → réactivation
+  // EXPLICITE (affichée dans les choix et dans l'aperçu).
+  function _sugg(r) { return isActive(r) ? { action: 'existing', id: r.id } : { action: 'existing', id: r.id, reactivate: true }; }
   function analyze(products, families, zones) {
     var famMap = indexById(families), zoneMap = indexById(zones);
     var famByKey = _byKey(families), zoneByKey = _byKey(zones);
@@ -215,16 +240,17 @@
     famGroups.forEach(function (g) {
       if (!g.key) { g.suggestion = { action: 'none' }; return; }
       var ex = famByKey[g.key];
-      if (ex) { g.suggestion = { action: 'existing', id: ex.id }; return; }
+      if (ex) { g.suggestion = _sugg(ex); return; }
       var defId = LEGACY_CATEGORY_MAP[g.key];
-      if (defId && (famMap[defId] || defaultsById[defId])) { g.suggestion = { action: 'existing', id: defId }; return; }
+      if (defId && famMap[defId]) { g.suggestion = _sugg(famMap[defId]); return; }
+      if (defId && defaultsById[defId]) { g.suggestion = { action: 'existing', id: defId }; return; }
       g.suggestion = { action: 'create', name: g.label };
     });
     var zoneGroups = _groups(products, 'location', function (p) { return isMigrated(p); });
     zoneGroups.forEach(function (g) {
       if (!g.key) { g.suggestion = { action: 'existing', id: ZONE_UNDEF_ID }; return; }
       var ex = zoneByKey[g.key];
-      g.suggestion = ex ? { action: 'existing', id: ex.id } : { action: 'create', name: g.label };
+      g.suggestion = ex ? _sugg(ex) : { action: 'create', name: g.label };
     });
     var missingDefaults = DEFAULT_FAMILIES.filter(function (d) { return !famMap[d.id] && !famByKey[normKey(d.name)]; });
     return {
@@ -256,8 +282,14 @@
     var famAll = (families || []).slice(), zoneAll = (zones || []).slice();
     var taken = {};
     famAll.concat(zoneAll).forEach(function (r) { taken[r.id] = 1; });
-    var createFamilies = [], createZones = [];
+    var createFamilies = [], createZones = [], reactivate = [], reactSeen = {};
     var famMap = indexById(famAll), zoneMap = indexById(zoneAll);
+    // Fiche archivée choisie (ou retrouvée par son nom) : réactivée par le
+    // plan, jamais utilisée en silence.
+    function useRef(kind, r) {
+      if (r && !isActive(r) && !reactSeen[kind + ':' + r.id]) { reactSeen[kind + ':' + r.id] = 1; reactivate.push({ kind: kind, id: r.id, name: String(r.name || '') }); }
+      return r;
+    }
     var famOrder = nextOrder(famAll), zoneOrder = nextOrder(zoneAll);
 
     if (choices && choices.seedDefaults) {
@@ -271,12 +303,17 @@
     if (!zoneMap[ZONE_UNDEF_ID]) {
       var u = undefZone(); createZones.push(u); zoneAll.push(u); zoneMap[u.id] = u; taken[u.id] = 1;
     }
+    // Même nom : la fiche active d'abord, sinon l'archivée.
+    function _pref(list, k) {
+      var same = list.filter(function (r) { return normKey(r.name) === k; });
+      return same.find(isActive) || same[0] || null;
+    }
     function ensureFamily(name) {
       var n = cleanName(name);
       if (!n) return null;
       var k = normKey(n);
-      var ex = famAll.find(function (f) { return normKey(f.name) === k; });
-      if (ex) return ex;
+      var ex = _pref(famAll, k);
+      if (ex) return useRef('family', ex);
       var defMeta = DEFAULT_FAMILIES.find(function (d) { return normKey(d.name) === k; }) || {};
       var f = Object.assign({ id: newId('fam', n, taken) }, familyDoc({ name: n, order: famOrder, color: defMeta.color || COLORS[createFamilies.length % COLORS.length], icon: defMeta.icon || 'tag' }));
       famOrder += 10; createFamilies.push(f); famAll.push(f); famMap[f.id] = f; taken[f.id] = 1;
@@ -286,8 +323,8 @@
       var n = cleanName(name);
       if (!n) return zoneMap[ZONE_UNDEF_ID];
       var k = normKey(n);
-      var ex = zoneAll.find(function (z) { return normKey(z.name) === k; });
-      if (ex) return ex;
+      var ex = _pref(zoneAll, k);
+      if (ex) return useRef('zone', ex);
       var z = Object.assign({ id: newId('zone', n, taken) }, zoneDoc({ name: n, order: zoneOrder }));
       zoneOrder += 10; createZones.push(z); zoneAll.push(z); zoneMap[z.id] = z; taken[z.id] = 1;
       return z;
@@ -305,7 +342,7 @@
       var ch = (choices && choices.families && choices.families[g.key]) || g.suggestion || { action: 'none' };
       var fam = null;
       if (ch.action === 'existing') {
-        fam = famMap[ch.id] || null;
+        fam = famMap[ch.id] ? useRef('family', famMap[ch.id]) : null;
         if (!fam) {
           var d = DEFAULT_FAMILIES.find(function (x) { return x.id === ch.id; });
           fam = d ? ensureFamily(d.name) : null;
@@ -321,8 +358,8 @@
         var u = upd(pid);
         u.set.familyId = fam.id;
         u.set.category = fam.name;
-        var old = cleanName(p.category);
-        if (old && old !== fam.name && !p.legacyCategory) u.set.legacyCategory = old;
+        var old = legacyLabel(p.category);
+        if (old && !p.legacyCategory) u.set.legacyCategory = old;
         stats.classified++;
       });
     });
@@ -330,23 +367,25 @@
       var ch = (choices && choices.zones && choices.zones[g.key]) || g.suggestion;
       var zone = null;
       if (ch && ch.action === 'create') zone = ensureZone(ch.name || g.label);
-      else if (ch && ch.action === 'existing') zone = zoneMap[ch.id] || null;
+      else if (ch && ch.action === 'existing') zone = zoneMap[ch.id] ? useRef('zone', zoneMap[ch.id]) : null;
       if (!zone) { errors.push('Zone inconnue pour « ' + (g.label || ZONE_UNDEF_NAME) + ' ».'); return; }
       g.productIds.forEach(function (pid) {
         var p = prodMap[pid]; if (!p) return;
         var u = upd(pid);
         u.set.zoneId = zone.id;
         u.set.location = zone.name;
-        var old = cleanName(p.location);
-        if (old && old !== zone.name && !p.legacyLocation) u.set.legacyLocation = old;
+        var old = legacyLabel(p.location);
+        if (old && !p.legacyLocation) u.set.legacyLocation = old;
         stats.located++;
       });
     });
     return {
       ok: errors.length === 0, errors: errors,
-      createFamilies: createFamilies, createZones: createZones,
+      createFamilies: createFamilies, createZones: createZones, reactivate: reactivate,
       updates: order.map(function (id) { return updates[id]; }),
       summary: { familiesCreated: createFamilies.length, zonesCreated: createZones.length, productsUpdated: order.length,
+                 familiesReactivated: reactivate.filter(function (r) { return r.kind === 'family'; }).length,
+                 zonesReactivated: reactivate.filter(function (r) { return r.kind === 'zone'; }).length,
                  classified: stats.classified, unclassified: stats.unclassified, located: stats.located },
     };
   }
@@ -377,15 +416,15 @@
         var fid = fam ? fam.id : '', fname = fam ? String(fam.name) : '';
         if ((p.familyId || '') !== fid || String(p.category || '') !== fname) {
           set.familyId = fid; set.category = fname;
-          var oc = cleanName(p.category);
-          if (oc && !p.familyId && !p.legacyCategory && oc !== fname) set.legacyCategory = oc;
+          var oc = legacyLabel(p.category);
+          if (oc && !p.familyId && !p.legacyCategory) set.legacyCategory = oc;
         }
       }
       if (hasZone) {
         if ((p.zoneId || '') !== zone.id || String(p.location || '') !== String(zone.name)) {
           set.zoneId = zone.id; set.location = String(zone.name);
-          var ol = cleanName(p.location);
-          if (ol && !p.zoneId && !p.legacyLocation && ol !== zone.name) set.legacyLocation = ol;
+          var ol = legacyLabel(p.location);
+          if (ol && !p.zoneId && !p.legacyLocation) set.legacyLocation = ol;
         }
       }
       if (Object.keys(set).length) out.push({ id: p.id, set: set });
@@ -402,6 +441,36 @@
       if (p && p[idField] === id && String(p[label] || '') !== n) { var s = {}; s[label] = n; out.push({ id: p.id, set: s }); }
     });
     return out;
+  }
+  // Inventaires en cours dont le PÉRIMÈTRE changerait si les mises à jour
+  // [{ id, set }] étaient appliquées (article qui entre ou sort de la
+  // zone / du libellé compté). Migration, renommage et déplacement sont
+  // refusés tant qu'un tel inventaire n'est pas validé ou abandonné.
+  // Retour : [{ check, productIds }] (vide = aucun conflit).
+  function checkConflicts(checks, products, updates) {
+    var act = (checks || []).filter(function (c) { return c && ACTIVE_CHECK_STATUSES.indexOf(c.status) >= 0; });
+    if (!act.length || !(updates || []).length) return [];
+    var pm = indexById(products), out = [];
+    act.forEach(function (c) {
+      var ids = [];
+      updates.forEach(function (u) {
+        var p = pm[u.id]; if (!p) return;
+        var after = Object.assign({}, p, u.set || {});
+        if (inCheckScope(c, p) !== inCheckScope(c, after)) ids.push(u.id);
+      });
+      if (ids.length) out.push({ check: c, productIds: ids });
+    });
+    return out;
+  }
+  function checkConflictMessage(conf) {
+    if (!conf || !conf.length) return '';
+    var names = conf.map(function (x) {
+      var c = x.check || {};
+      return '« ' + String(c.location || (c.zoneId || '')) + ' »' + (c.userName ? ' (' + c.userName + ')' : '');
+    });
+    var n = conf.reduce(function (s, x) { return s + x.productIds.length; }, 0);
+    return 'Inventaire' + (conf.length > 1 ? 's' : '') + ' en cours : ' + names.join(', ') + '. ' + n + ' article' + (n > 1 ? 's' : '') +
+      ' changerai' + (n > 1 ? 'ent' : 't') + ' de périmètre. Validez ou abandonnez ' + (conf.length > 1 ? 'ces inventaires' : 'cet inventaire') + ' avant de continuer.';
   }
   function countBy(products, kind) {
     var c = {};
@@ -434,15 +503,15 @@
 
   return {
     ZONE_UNDEF_ID: ZONE_UNDEF_ID, ZONE_UNDEF_NAME: ZONE_UNDEF_NAME, NONE_LABEL: NONE_LABEL, ALL_LOCATIONS: ALL_LOCATIONS,
-    NAME_MAX: NAME_MAX, DESC_MAX: DESC_MAX, COLORS: COLORS, ICONS: ICONS, DEFAULT_FAMILIES: DEFAULT_FAMILIES,
+    NAME_MAX: NAME_MAX, DESC_MAX: DESC_MAX, LEGACY_MAX: LEGACY_MAX, ACTIVE_CHECK_STATUSES: ACTIVE_CHECK_STATUSES, COLORS: COLORS, ICONS: ICONS, DEFAULT_FAMILIES: DEFAULT_FAMILIES,
     LEGACY_CATEGORY_MAP: LEGACY_CATEGORY_MAP, PRODUCT_TAX_FIELDS: PRODUCT_TAX_FIELDS, ID_RE: ID_RE,
-    normKey: normKey, cleanName: cleanName, slug: slug, newId: newId, idOk: idOk, indexById: indexById, isActive: isActive,
+    normKey: normKey, cleanName: cleanName, legacyLabel: legacyLabel, slug: slug, newId: newId, idOk: idOk, indexById: indexById, isActive: isActive,
     sortRefs: sortRefs, activeRefs: activeRefs, nextOrder: nextOrder, validateName: validateName,
     familyDoc: familyDoc, zoneDoc: zoneDoc, undefZone: undefZone,
-    familyOf: familyOf, familyKey: familyKey, familyLabel: familyLabel,
+    familyOf: familyOf, familyKey: familyKey, familyLabel: familyLabel, familyDisplay: familyDisplay, legacyCategoryOf: legacyCategoryOf, legacyLocationOf: legacyLocationOf,
     effectiveZoneId: effectiveZoneId, zoneKey: zoneKey, zoneLabel: zoneLabel, isMigrated: isMigrated, inCheckScope: inCheckScope,
     analyze: analyze, defaultChoices: defaultChoices, buildPlan: buildPlan,
-    bulkMoveUpdates: bulkMoveUpdates, renameUpdates: renameUpdates, countBy: countBy, chunk: chunk,
+    bulkMoveUpdates: bulkMoveUpdates, renameUpdates: renameUpdates, checkConflicts: checkConflicts, checkConflictMessage: checkConflictMessage, countBy: countBy, chunk: chunk,
     zoneQrText: zoneQrText, parseZoneQr: parseZoneQr,
   };
 });

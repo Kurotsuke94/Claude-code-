@@ -111,6 +111,7 @@ const SHELL = [
   "/assets/css/stock-taxonomy.css" + V,
   "/assets/js/firebase-config.js"            + V,
   "/assets/js/utils/helpers.js"              + V,
+  "/assets/js/utils/stock-taxonomy.js"       + V,
   "/assets/js/utils/uuid.js"                 + V,
   "/assets/js/utils/dju.js"                  + V,
   "/assets/js/utils/heating-engine.js"       + V,

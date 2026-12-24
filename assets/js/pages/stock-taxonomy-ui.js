@@ -28,8 +28,15 @@
   function refresh() { if (MX.Pages.Orders && MX.state.currentPage === 'orders') MX.Pages.Orders.render(); }
   function errMsg(e) {
     var c = (e && e.code) || '';
+    if (c === 'stock/check-in-progress') return (e && e.message) || 'Un inventaire en cours est concerné.';
     if (c === 'permission-denied' || /permission/i.test(String(e && e.message))) return 'Action refusée par le serveur (droits responsable requis).';
     return (e && e.message) || 'Erreur inconnue.';
+  }
+  // Articles refusés un par un par le serveur (les autres sont traités).
+  function rejectedHtml(rej) {
+    if (!rej || !rej.length) return '';
+    var names = rej.slice(0, 8).map(function (r) { return esc(r.name || r.id); }).join(', ') + (rej.length > 8 ? '…' : '');
+    return '<div class="stk2-err" style="display:block">' + rej.length + ' article' + (rej.length > 1 ? 's refusés' : ' refusé') + ' par le serveur (fiche à corriger) : ' + names + '.</div>';
   }
   function dot(color) { return '<span class="stx-dot" style="background:' + esc(color || 'var(--text3)') + '"></span>'; }
   function famBadge(f) {
@@ -66,7 +73,8 @@
       body += '</div></details>';
     }
     if (k === 'family') {
-      var none = prods().filter(function (p) { return !tx.familyOf(p, tx.indexById(fams())); }).length;
+      var fmIdx = tx.indexById(fams());
+      var none = prods().filter(function (p) { return !tx.familyOf(p, fmIdx); }).length;
       body += '<div class="stk2-muted stx-foot">' + esc(tx.NONE_LABEL) + ' : ' + none + ' article' + (none > 1 ? 's' : '') + ' (famille facultative).</div>';
     }
     var actions = '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>';
@@ -255,14 +263,34 @@
     if (!r.ok || !r.updates.length) return;
     _move.busy = true;
     var ok = document.getElementById('stx-mv-ok'); if (ok) { ok.disabled = true; ok.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 0 / ' + r.updates.length; }
-    MX.DB.moveProductsTax(r.updates, function (d, t) { var b = document.getElementById('stx-mv-ok'); if (b) b.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' + d + ' / ' + t; })
-      .then(function (res) {
-        var cb = _move && _move.onDone; _move = null;
-        if (res.error) toast(res.updated + ' article(s) déplacé(s) ; ' + res.failed + ' non traité(s) : ' + errMsg(res.error), true);
-        else toast(res.updated + ' article' + (res.updated > 1 ? 's déplacés' : ' déplacé') + ' ✓');
-        if (cb) cb(true); else MX.closeModal();
-        refresh();
-      });
+    var names = {}; prods().forEach(function (p) { names[p.id] = p.name || ''; });
+    var ups = r.updates.map(function (u) { return { id: u.id, name: names[u.id] || '', set: u.set }; });
+    var fail = function (e) {
+      if (_move) _move.busy = false;
+      var b = document.getElementById('stx-mv-ok'); if (b) { b.disabled = false; b.textContent = 'Déplacer'; }
+      _err(errMsg(e));
+    };
+    // Inventaire en cours concerné : refus AVANT toute écriture (revue I1).
+    MX.DB.checkTaxConflicts(ups).then(function (conf) {
+      if (conf.length) return fail({ code: 'stock/check-in-progress', message: T().checkConflictMessage(conf) });
+      return MX.DB.moveProductsTax(ups, function (d, t) { var b = document.getElementById('stx-mv-ok'); if (b) b.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' + d + ' / ' + t; })
+        .then(function (res) {
+          var complete = !res.error && !(res.rejected || []).length;
+          if (!complete) {
+            // Échec partiel : la fenêtre reste ouverte, la sélection est gardée.
+            if (_move) _move.busy = false;
+            var b = document.getElementById('stx-mv-ok'); if (b) { b.disabled = false; b.textContent = 'Réessayer'; }
+            _err(res.updated + ' article(s) déplacé(s) ; ' + res.failed + ' non traité(s)' + (res.error ? ' : ' + errMsg(res.error) : '.'));
+            var box = document.getElementById('stx-mv-prev'); if (box) box.insertAdjacentHTML('beforeend', rejectedHtml(res.rejected));
+            refresh();
+            return;
+          }
+          var cb = _move && _move.onDone; _move = null;
+          toast(res.updated + ' article' + (res.updated > 1 ? 's déplacés' : ' déplacé') + ' ✓');
+          if (cb) cb(true); else MX.closeModal();
+          refresh();
+        });
+    }).catch(fail);
   }
 
   // ════════════════════════════════════════════════════════════════════
@@ -278,6 +306,8 @@
     var tx = T(), cur = ch.action === 'existing' ? 'x:' + ch.id : ch.action === 'create' ? 'c:' : 'n:';
     var o = '', seen = {};
     tx.activeRefs(fams()).forEach(function (f) { seen[f.id] = 1; o += '<option value="x:' + esc(f.id) + '"' + (cur === 'x:' + f.id ? ' selected' : '') + '>' + esc(f.name) + '</option>'; });
+    // Archivées : proposées explicitement (« sera réactivée »).
+    tx.sortRefs(fams()).filter(function (f) { return !tx.isActive(f); }).forEach(function (f) { seen[f.id] = 1; o += '<option value="x:' + esc(f.id) + '"' + (cur === 'x:' + f.id ? ' selected' : '') + '>' + esc(f.name) + ' (archivée — sera réactivée)</option>'; });
     tx.DEFAULT_FAMILIES.forEach(function (d) {
       if (seen[d.id] || fams().some(function (f) { return tx.normKey(f.name) === tx.normKey(d.name); })) return;
       o += '<option value="x:' + esc(d.id) + '"' + (cur === 'x:' + d.id ? ' selected' : '') + '>' + esc(d.name) + ' (à créer)</option>';
@@ -291,6 +321,7 @@
     var o = '', act = tx.activeRefs(zones());
     if (!act.some(function (z) { return z.id === tx.ZONE_UNDEF_ID; })) o += '<option value="x:' + tx.ZONE_UNDEF_ID + '"' + (cur === 'x:' + tx.ZONE_UNDEF_ID ? ' selected' : '') + '>' + esc(tx.ZONE_UNDEF_NAME) + (zones().some(function (z) { return z.id === tx.ZONE_UNDEF_ID; }) ? '' : ' (à créer)') + '</option>';
     act.forEach(function (z) { o += '<option value="x:' + esc(z.id) + '"' + (cur === 'x:' + z.id ? ' selected' : '') + '>' + esc(z.name) + '</option>'; });
+    tx.sortRefs(zones()).filter(function (z) { return !tx.isActive(z); }).forEach(function (z) { o += '<option value="x:' + esc(z.id) + '"' + (cur === 'x:' + z.id ? ' selected' : '') + '>' + esc(z.name) + ' (archivée — sera réactivée)</option>'; });
     if (g.key) o += '<option value="c:"' + (cur === 'c:' ? ' selected' : '') + '>Nouvelle zone « ' + esc(g.label) + ' »</option>';
     return o;
   }
@@ -340,6 +371,8 @@
     b += '<div class="stx-kpis"><span><b>' + s.familiesCreated + '</b> famille' + (s.familiesCreated > 1 ? 's' : '') + ' créée' + (s.familiesCreated > 1 ? 's' : '') + '</span><span><b>' + s.zonesCreated + '</b> zone' + (s.zonesCreated > 1 ? 's' : '') + ' créée' + (s.zonesCreated > 1 ? 's' : '') + '</span><span><b>' + s.productsUpdated + '</b> article' + (s.productsUpdated > 1 ? 's' : '') + ' modifié' + (s.productsUpdated > 1 ? 's' : '') + '</span></div>';
     if (plan.createFamilies.length) b += '<div class="stx-chips">' + plan.createFamilies.map(function (f) { return famBadge(f); }).join('') + '</div>';
     if (plan.createZones.length) b += '<div class="stx-chips">' + plan.createZones.map(function (z) { return '<span class="stx-fam"><i class="fas fa-location-dot"></i> ' + esc(z.name) + '</span>'; }).join('') + '</div>';
+    if ((plan.reactivate || []).length) b += '<div class="stx-warn" role="note"><i class="fas fa-box-archive"></i> Fiche' + (plan.reactivate.length > 1 ? 's archivées réactivées' : ' archivée réactivée') + ' : ' + plan.reactivate.map(function (r) { return '<b>' + esc(r.name) + '</b> (' + (r.kind === 'zone' ? 'zone' : 'famille') + ')'; }).join(', ') + '.</div>';
+    b += '<div id="stx-mig-chk" class="stk2-muted"><i class="fas fa-spinner fa-spin"></i> Vérification des inventaires en cours…</div>';
     if (s.unclassified) b += '<div class="stk2-muted">' + s.unclassified + ' article' + (s.unclassified > 1 ? 's restent' : ' reste') + ' « ' + esc(tx.NONE_LABEL) + ' » (famille facultative).</div>';
     var allF = tx.indexById(fams().concat(plan.createFamilies)), allZ = tx.indexById(zones().concat(plan.createZones));
     b += '<div class="stx-table" role="table" aria-label="Articles modifiés"><div class="stx-tr stx-th" role="row"><span>Article</span><span>Famille</span><span>Zone</span></div>';
@@ -352,16 +385,28 @@
     });
     if (plan.updates.length > MAXR) b += '<div class="stx-tr"><span class="stk2-muted">… et ' + (plan.updates.length - MAXR) + ' autres articles</span></div>';
     b += '</div>';
-    b += '<div class="stk2-muted stx-foot">Les anciens libellés différents sont conservés sur chaque article (legacyCategory / legacyLocation). Les mouvements, commandes et inventaires passés ne sont pas modifiés.</div>';
+    b += '<div class="stk2-muted stx-foot">Les anciens libellés sont conservés tels quels sur chaque article (legacyCategory / legacyLocation). Les mouvements, commandes et inventaires passés ne sont pas modifiés.</div>';
     var nothing = !plan.updates.length && !plan.createFamilies.length && !plan.createZones.length;
     var a = '<button class="modal-btn cancel" onclick="MX.Pages.StockTax._migBack()">Retour</button>';
-    a += '<button class="modal-btn confirm" id="stx-mig-ok" onclick="MX.Pages.StockTax._migApply()"' + (plan.ok && !nothing ? '' : ' disabled') + '>Valider la migration</button>';
+    // Validation possible seulement après la vérification des inventaires.
+    a += '<button class="modal-btn confirm" id="stx-mig-ok" onclick="MX.Pages.StockTax._migApply()" disabled>Valider la migration</button>';
     MX.showModal({ title: 'Aperçu de la migration', sub: nothing ? 'Rien à faire : tout est déjà classé.' : 'Vérifiez avant de valider', body: b, actions: a });
+    var canRun = plan.ok && !nothing;
+    MX.DB.checkTaxConflicts(plan.updates).then(function (conf) {
+      if (!_mig || _mig.plan !== plan) return;
+      _mig.conflict = conf.length ? T().checkConflictMessage(conf) : '';
+      var box = document.getElementById('stx-mig-chk'), btn = document.getElementById('stx-mig-ok');
+      if (box) box.outerHTML = conf.length ? '<div id="stx-mig-chk" class="stk2-err" style="display:block" role="alert">' + esc(_mig.conflict) + '</div>' : '<div id="stx-mig-chk" class="stk2-muted"><i class="fas fa-circle-check"></i> Aucun inventaire en cours concerné.</div>';
+      if (btn) btn.disabled = !(canRun && !conf.length);
+    }).catch(function (e) {
+      var box = document.getElementById('stx-mig-chk');
+      if (box) box.outerHTML = '<div id="stx-mig-chk" class="stk2-err" style="display:block" role="alert">Vérification des inventaires impossible (' + esc(errMsg(e)) + '). Réessayez en ligne.</div>';
+    });
   }
   function _migBack() { if (_mig) _renderMigChoices(); }
   function _migApply() {
     if (!isResp()) return denied();
-    if (!_mig || !_mig.plan || !_mig.plan.ok || _mig.busy) return;
+    if (!_mig || !_mig.plan || !_mig.plan.ok || _mig.busy || _mig.conflict) return;
     _mig.busy = true;
     var total = _mig.plan.updates.length;
     MX.showModal({ title: 'Migration en cours', sub: 'Ne fermez pas l\'application',
@@ -376,8 +421,9 @@
       var okRun = !res.error;
       var b = '<div class="stx-result ' + (okRun ? 'ok' : 'ko') + '"><i class="fas ' + (okRun ? 'fa-circle-check' : 'fa-triangle-exclamation') + '"></i><div>';
       b += okRun ? '<b>Migration terminée.</b>' : '<b>Migration interrompue.</b> ' + esc(errMsg(res.error));
-      b += '<br>' + res.created + ' fiche(s) créée(s) · ' + res.updated + ' article(s) classé(s)' + (res.skipped ? ' · ' + res.skipped + ' ignoré(s) (déjà classés ou supprimés)' : '') + (res.failed ? ' · ' + res.failed + ' restant(s)' : '') + '.</div></div>';
-      if (!okRun) b += '<div class="stk2-muted">Relancez l\'assistant : seuls les articles restants seront traités, sans doublon.</div>';
+      b += '<br>' + res.created + ' fiche(s) créée(s)' + (res.reactivated ? ' · ' + res.reactivated + ' réactivée(s)' : '') + ' · ' + res.updated + ' article(s) classé(s)' + (res.skipped ? ' · ' + res.skipped + ' ignoré(s) (déjà classés ou supprimés)' : '') + (res.failed ? ' · ' + res.failed + ' restant(s)' : '') + '.</div></div>';
+      b += rejectedHtml(res.rejected);
+      if (!okRun || (res.rejected || []).length) b += '<div class="stk2-muted">Relancez l\'assistant : seuls les articles restants seront traités, sans doublon.</div>';
       var a = '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>';
       a += okRun ? '<button class="modal-btn confirm" onclick="MX.Pages.StockTax.open(\'family\')">Voir les familles</button>' : '<button class="modal-btn confirm" onclick="MX.Pages.StockTax.migrate()">Reprendre</button>';
       MX.showModal({ title: 'Assistant de migration', sub: '', body: b, actions: a });

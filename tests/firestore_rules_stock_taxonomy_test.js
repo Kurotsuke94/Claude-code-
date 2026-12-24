@@ -112,13 +112,13 @@ async function check(label, fn) {
     await assertSucceeds(Z(kevin, 'zone-a-definir').set(zone({ name: 'À définir', order: 0, system: true })));
   });
 
-  console.log('--- 4. Articles : création avec zone obligatoire ---');
+  console.log('--- 4. Articles : création (zone posée par l\'application ; ancien client toléré) ---');
   const art = (over) => Object.assign({ name: 'Disjoncteur', ref: 'D1', category: 'Électricité', location: 'Réserve', qty: 0, minQty: 1, supplier: '', maxQty: null, familyId: 'fam-electricite', zoneId: 'zone-reserve' }, over || {});
   await check('4.1 Responsable : créer avec famille et zone', () => assertSucceeds(P(kevin, 'a1').set(art())));
   await check('4.2 Famille facultative (\'\' = Non classé)', () => assertSucceeds(P(kevin, 'a2').set(art({ familyId: '', category: '' }))));
   await check('4.3 Sans famille du tout : accepté', async () => { const d = art(); delete d.familyId; await assertSucceeds(P(kevin, 'a3').set(d)); });
-  await check('4.4 Sans zone → refusé', async () => { const d = art(); delete d.zoneId; await assertFails(P(kevin, 'a4').set(d)); });
-  await check('4.5 Zone vide → refusé', () => assertFails(P(kevin, 'a5').set(art({ zoneId: '' }))));
+  await check('4.4 Sans zone (ancien client encore ouvert pendant la mise à jour) → accepté, article « à classer »', async () => { const d = art(); delete d.zoneId; delete d.familyId; await assertSucceeds(P(kevin, 'a4').set(d)); });
+  await check('4.5 Zone vide → acceptée comme « à classer »', () => assertSucceeds(P(kevin, 'a5').set(art({ zoneId: '' }))));
   await check('4.6 Identifiant de zone / famille invalide → refusé', async () => {
     await assertFails(P(kevin, 'a6').set(art({ zoneId: 'zone a' })));
     await assertFails(P(kevin, 'a7').set(art({ familyId: 'fam:x' })));
@@ -126,7 +126,10 @@ async function check(label, fn) {
   });
   await check('4.7 Zone « À définir » par défaut : accepté', () => assertSucceeds(P(kevin, 'a9').set(art({ zoneId: 'zone-a-definir', location: 'À définir' }))));
   await check('4.8 Technicien : créer un article → toujours refusé', () => assertFails(P(jordan, 'a10').set(art())));
-  await check('4.9 Ancien libellé trop long → refusé', () => assertFails(P(kevin, 'a11').set(art({ legacyLocation: 'x'.repeat(121) }))));
+  await check('4.9 Ancien libellé conservé jusqu\'à 500 caractères ; au-delà → refusé', async () => {
+    await assertSucceeds(P(kevin, 'a12').set(art({ legacyLocation: 'x'.repeat(500) })));
+    await assertFails(P(kevin, 'a11').set(art({ legacyLocation: 'x'.repeat(501) })));
+  });
 
   console.log('--- 5. Articles : classement, migration, déplacement ---');
   await check('5.1 Migration d\'un ancien article : famille, zone, libellés, ancien libellé sauvegardé', () => assertSucceeds(P(kevin, 'old1').update({
@@ -140,7 +143,7 @@ async function check(label, fn) {
     await assertFails(P(kevin, 'new1').update({ zoneId: '' }));
     await assertFails(P(kevin, 'new1').update({ zoneId: deleteField() }));
   });
-  await check('5.6 Responsable : changer de zone et de famille', () => assertSucceeds(P(kevin, 'new1').update({ zoneId: 'zone-local-cta', location: 'Local CTA', familyId: '', category: '' })));
+  await check('5.6 Responsable : changer de zone et de famille (taxAt = heure serveur)', () => assertSucceeds(P(kevin, 'new1').update({ zoneId: 'zone-local-cta', location: 'Local CTA', familyId: '', category: '', taxAt: serverTimestamp() })));
   await check('5.7 Technicien : changer la zone ou la famille → refusé', async () => {
     await assertFails(P(jordan, 'new1').update({ zoneId: 'zone-reserve', location: 'Réserve' }));
     await assertFails(P(jordan, 'new1').update({ familyId: 'fam-plomberie' }));
@@ -172,7 +175,7 @@ async function check(label, fn) {
     await f.runTransaction(async (tx) => {
       const refs = []; for (let i = 0; i < 150; i++) refs.push(f.doc('products/bulk' + i));
       const snaps = []; for (const r of refs) snaps.push(await tx.get(r));
-      snaps.forEach((s, i) => { if (s.exists) tx.update(refs[i], { zoneId: 'zone-local-cta', location: 'Local CTA' }); });
+      snaps.forEach((s, i) => { if (s.exists) tx.update(refs[i], { zoneId: 'zone-local-cta', location: 'Local CTA', taxAt: serverTimestamp() }); });
     });
   });
   await check('6.4 Technicien : lot de déplacement → refusé (tout ou rien)', async () => {
@@ -201,6 +204,19 @@ async function check(label, fn) {
   await check('7.4 État des lieux par zone (zoneId) : accepté', () => assertSucceeds(jordan.firestore().collection('stock_checks').doc('ck1').set(ck())));
   await check('7.5 État des lieux : zoneId invalide → refusé', () => assertFails(jordan.firestore().collection('stock_checks').doc('ck2').set(ck({ zoneId: 'a/b' }))));
   await check('7.6 État des lieux par libellé (ancien format) : toujours accepté', async () => { const d = ck(); delete d.zoneId; await assertSucceeds(jordan.firestore().collection('stock_checks').doc('ck3').set(d)); });
+
+  console.log('--- 8. Anciens clients (revue I6) : article classé protégé par taxAt ---');
+  await seed('products/cl1', { name: 'Fusible', qty: 4, minQty: 1, category: 'Électricité', familyId: 'fam-electricite', location: 'Réserve', zoneId: 'zone-reserve' });
+  await check('8.1 Ancien client : zone réécrite en texte libre sur un article classé → refusé (jamais appliqué en silence)', () => assertFails(P(kevin, 'cl1').update({ location: 'Armoire B', category: 'Électricité' })));
+  await check('8.2 Ancien client : catégorie libre sur un article classé → refusé', () => assertFails(P(kevin, 'cl1').update({ category: 'Electrique' })));
+  await check('8.3 Ancien client : fiche modifiée sans toucher au classement (mêmes libellés) → accepté', () => assertSucceeds(P(kevin, 'cl1').update({ name: 'Fusible 10A', minQty: 2, category: 'Électricité', location: 'Réserve' })));
+  await check('8.4 taxAt ancien (recopié, pas l\'heure serveur de l\'écriture) → refusé', () => assertFails(P(kevin, 'cl1').update({ location: 'Atelier', zoneId: 'zone-atelier', taxAt: new Date(Date.now() - 3600000) })));
+  await check('8.5 Client à jour : changement de zone avec taxAt serveur → accepté', () => assertSucceeds(P(kevin, 'cl1').update({ location: 'Atelier', zoneId: 'zone-atelier', taxAt: serverTimestamp() })));
+  await seed('products/cl2', { name: 'Vis', qty: 9, minQty: 1, category: 'Divers', location: 'Hall' });
+  await check('8.6 Article pas encore classé : ancien client garde la main (texte libre accepté)', () => assertSucceeds(P(kevin, 'cl2').update({ location: 'Hall B', category: 'Quincaillerie' })));
+  await check('8.7 Technicien : sortie de stock sur un article classé, sans taxAt → acceptée (mouvement)', () => assertSucceeds(move(jordan, 'cl1', 4, 3, { type: 'retrait', zoneId: 'zone-atelier', location: 'Atelier' })));
+  const c1 = await read('products/cl1');
+  ok('8.8 Article classé : quantité et classement cohérents', c1.qty === 3 && c1.zoneId === 'zone-atelier' && c1.location === 'Atelier' && c1.familyId === 'fam-electricite');
 
   console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');
   await testEnv.cleanup();

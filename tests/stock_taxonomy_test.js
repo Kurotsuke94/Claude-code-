@@ -94,9 +94,9 @@ ok('G.3 Crée « À définir » + Armoire A3, Atelier, Local CTA (Réserve exist
   JSON.stringify(plan.createZones.map(z => z.id).sort()) === JSON.stringify(['zone-a-definir', 'zone-armoire-a3', 'zone-atelier', 'zone-local-cta']), plan.createZones);
 ok('G.4 Zone « À définir » marquée système', plan.createZones.find(z => z.id === T.ZONE_UNDEF_ID).system === true);
 ok('G.5 Article classé : famille + libellé, ancien libellé conservé', u('p1').set.familyId === 'fam-electricite' && u('p1').set.category === 'Électricité' && u('p1').set.legacyCategory === 'Éclairage');
-ok('G.6 Libellé identique : pas de legacy inutile', u('p3').set.category === 'Plomberie' && !('legacyCategory' in u('p3').set));
+ok('G.6 Libellé identique : ancien libellé conservé quand même (survit à un renommage ultérieur)', u('p3').set.category === 'Plomberie' && u('p3').set.legacyCategory === 'Plomberie');
 ok('G.7 Variantes d\'emplacement réunies dans UNE zone', ['p1', 'p2', 'p8'].every(id => u(id).set.zoneId === 'zone-armoire-a3' && u(id).set.location === 'Armoire A3'));
-ok('G.8 Variante d\'écriture conservée en legacyLocation', u('p2').set.legacyLocation === 'armoire a3' && !('legacyLocation' in u('p1').set));
+ok('G.8 Variante d\'écriture conservée À L\'IDENTIQUE en legacyLocation (espace final compris)', u('p2').set.legacyLocation === 'armoire a3 ' && u('p1').set.legacyLocation === 'Armoire A3');
 ok('G.9 Article sans emplacement → « À définir », famille non écrite', u('p4').set.zoneId === T.ZONE_UNDEF_ID && !('familyId' in u('p4').set));
 ok('G.10 Article déjà classé : aucune écriture', !u('p7'));
 ok('G.11 JAMAIS de quantité ni d\'autre champ dans le plan',
@@ -169,6 +169,47 @@ ok('I.7 Ancienne étiquette (nom) → zone reconnue par nom', JSON.stringify(T.p
 ok('I.8 Texte inconnu → ancien périmètre par libellé ; vide → null', JSON.stringify(T.parseZoneQr('Hall B', zl)) === '{"location":"Hall B"}' && T.parseZoneQr('  ', zl) === null);
 ok('I.9 Tri : ordre puis nom', T.sortRefs([{ name: 'B', order: 2 }, { name: 'A', order: 2 }, { name: 'C', order: 1 }]).map(x => x.name).join('') === 'CAB');
 ok('I.10 Référentiels actifs uniquement', T.activeRefs([{ name: 'a', active: false }, { name: 'b' }]).length === 1);
+
+console.log('--- R. Régressions de la revue (I1, I3, I4, M5, M6) ---');
+// I1 — inventaires en cours : migration / renommage / déplacement
+const ckLabel = { id: 'c1', status: 'in_progress', location: 'armoire a3 ', userName: 'Jordan' };
+const ckZone  = { id: 'c2', status: 'in_progress', location: 'Armoire A3', zoneId: 'zone-armoire-a3' };
+const ckAll   = { id: 'c3', status: 'in_progress', location: 'Tous les produits' };
+const ckDone  = { id: 'c4', status: 'done', location: 'armoire a3 ' };
+const ckCommit = { id: 'c5', status: 'committing', location: 'Réserve' };
+const legacyP = [{ id: 'a', location: 'armoire a3 ' }, { id: 'b', location: 'Réserve' }, { id: 'c', location: 'Armoire A3', zoneId: 'zone-armoire-a3' }];
+const migUps = [{ id: 'a', set: { zoneId: 'zone-armoire-a3', location: 'Armoire A3' } }, { id: 'b', set: { zoneId: 'zone-reserve', location: 'Réserve' } }];
+const cf1 = T.checkConflicts([ckLabel, ckAll, ckDone], legacyP, migUps);
+ok('R.1 Migration : inventaire par libellé « armoire a3 » en cours → conflit (article a sortirait)', cf1.length === 1 && cf1[0].check.id === 'c1' && cf1[0].productIds.join() === 'a', cf1);
+ok('R.2 Inventaire « Tous les produits » et inventaire validé : jamais en conflit', T.checkConflicts([ckAll, ckDone], legacyP, migUps).length === 0);
+ok('R.3 Libellé inchangé (« Réserve » → zone Réserve) : pas de conflit, même pendant la validation serveur', T.checkConflicts([ckCommit], legacyP, migUps).length === 0);
+const renUps = T.renameUpdates(legacyP, 'zone', 'zone-armoire-a3', 'Armoire A3 bis');
+const ckLbl2 = { id: 'c6', status: 'in_progress', location: 'Armoire A3' };
+ok('R.4 Renommage : inventaire par libellé de l\'ancien nom → conflit ; inventaire par zoneId → aucun', T.checkConflicts([ckLbl2], legacyP, renUps).length === 1 && T.checkConflicts([ckZone], legacyP, renUps).length === 0);
+const mvUps = [{ id: 'c', set: { zoneId: 'zone-reserve', location: 'Réserve' } }];
+ok('R.5 Déplacement hors de la zone inventoriée (zoneId) → conflit ; vers la zone inventoriée « Réserve » (en validation) → conflit', T.checkConflicts([ckZone], legacyP, mvUps).length === 1 && T.checkConflicts([ckCommit], legacyP, mvUps).length === 1);
+ok('R.6 Message explicite (zone, technicien, nombre d\'articles)', /armoire a3/.test(T.checkConflictMessage(cf1)) && /Jordan/.test(T.checkConflictMessage(cf1)) && /1 article/.test(T.checkConflictMessage(cf1)));
+// M6 / exigence 2 — anciens libellés conservés tels quels
+ok('R.7 Ancien libellé conservé à l\'identique (long, espaces) ; vide/blanc → rien', T.legacyLabel('  Armoire   A3 ') === '  Armoire   A3 ' && T.legacyLabel('x'.repeat(100)).length === 100 && T.legacyLabel('   ') === '' && T.legacyLabel(null) === '');
+const bm = T.bulkMoveUpdates([{ id: 'q', category: 'Divers  ', location: 'Hall B' }], ['q'], { familyId: 'fam-autre', zoneId: 'zone-x' }, { 'fam-autre': { id: 'fam-autre', name: 'Autre' } }, { 'zone-x': { id: 'zone-x', name: 'Hall B' } });
+ok('R.8 Déplacement groupé d\'un ancien article : anciens libellés conservés tels quels, même si identiques', bm.updates[0].set.legacyCategory === 'Divers  ' && bm.updates[0].set.legacyLocation === 'Hall B', bm.updates[0]);
+// I4 — fiches archivées
+const famsA = [{ id: 'fam-plomberie', name: 'Plomberie', active: false }];
+const zonesA = [{ id: 'zone-a-definir', name: 'À définir', active: true, system: true }, { id: 'zone-reserve', name: 'Réserve', active: false }];
+const prA = [{ id: 'x1', category: 'Plomberie', location: 'Réserve' }, { id: 'x2', category: 'plomberie', location: 'reserve' }];
+const anA = T.analyze(prA, famsA, zonesA);
+const gF = anA.families.find(g => g.key === 'plomberie'), gZ = anA.zones.find(g => g.key === 'reserve');
+ok('R.9 Proposition vers une fiche archivée : signalée « réactivation »', gF.suggestion.id === 'fam-plomberie' && gF.suggestion.reactivate === true && gZ.suggestion.id === 'zone-reserve' && gZ.suggestion.reactivate === true, [gF.suggestion, gZ.suggestion]);
+const plA = T.buildPlan(anA, T.defaultChoices(anA), famsA, zonesA, prA);
+ok('R.10 Plan : fiches archivées RÉACTIVÉES explicitement (liste + compteurs), jamais recréées en double', plA.ok && plA.reactivate.length === 2 && plA.summary.familiesReactivated === 1 && plA.summary.zonesReactivated === 1 && !plA.createZones.some(z => z.id !== 'zone-a-definir' && /reserve/.test(z.id)) && !plA.createFamilies.some(f => /plomberie/.test(f.id)), plA.reactivate);
+const plB = T.buildPlan(anA, { seedDefaults: false, families: { plomberie: { action: 'create', name: 'Plomberie' } }, zones: { reserve: { action: 'create', name: 'Réserve' } } }, famsA, zonesA, prA);
+ok('R.11 « Nouvelle » fiche au nom d\'une archivée : la fiche archivée est réactivée (pas de doublon)', plB.reactivate.length === 2 && plB.updates.every(u => u.set.familyId === 'fam-plomberie' && u.set.zoneId === 'zone-reserve'));
+const famsC = famsA.concat([{ id: 'fam-plomberie-2', name: 'Plomberie', active: true }]);
+const anC = T.analyze(prA, famsC, zonesA);
+ok('R.12 Même nom actif et archivé : la fiche ACTIVE est proposée', anC.families.find(g => g.key === 'plomberie').suggestion.id === 'fam-plomberie-2' && !anC.families.find(g => g.key === 'plomberie').suggestion.reactivate);
+ok('R.13 Plan sans fiche archivée : aucune réactivation', T.buildPlan(T.analyze(products, [], []), T.defaultChoices(T.analyze(products, [], [])), [], [], products).reactivate.length === 0);
+// M5 — nom réservé
+ok('R.14 Zone « Tous les produits » refusée (réservée à l\'inventaire complet)', /réservé/.test(T.validateName('tous les produits', [], null, 'zone')) && T.validateName('Tous les produits', [], null, 'family') === '');
 
 console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');
 process.exit(failures ? 1 : 0);

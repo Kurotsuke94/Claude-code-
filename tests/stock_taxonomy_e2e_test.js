@@ -165,6 +165,9 @@ const server = http.createServer((req, res) => {
   ok('2.2 Analyse : variantes « Armoire A3 / armoire a3 » regroupées, sans catégorie et sans emplacement listés', /Armoire A3/.test(an.txt) && /armoire a3/.test(an.txt) && /sans emplacement/.test(an.txt) && /sans catégorie/.test(an.txt), an.txt.slice(0, 400));
   ok('2.3 Rien n\'est encore enregistré', (await count('stock_families')) === 0 && (await count('stock_zones')) === 0);
   await ev(K.page, () => MX.Pages.StockTax._migPreview());
+  // Validation possible seulement après la vérification SERVEUR des
+  // inventaires en cours (revue I1).
+  ok('2.4a Aperçu : inventaires en cours vérifiés sur le serveur avant validation', await waitFor(() => ev(K.page, () => /Aucun inventaire en cours concerné/.test(document.getElementById('m-body').innerText))));
   const pv = await ev(K.page, () => ({ txt: document.getElementById('m-body').innerText, rows: document.querySelectorAll('.stx-table .stx-tr').length, okBtn: !!document.getElementById('stx-mig-ok') && !document.getElementById('stx-mig-ok').disabled }));
   ok('2.4 Aperçu : familles et zones à créer, articles modifiés, bouton de validation actif', /Électricité/.test(pv.txt) && /Local CTA/.test(pv.txt) && /165/.test(pv.txt) && pv.rows > 100 && pv.okBtn, { rows: pv.rows, txt: pv.txt.slice(0, 300) });
   ok('2.5 Aperçu affiché : toujours AUCUNE écriture', (await count('stock_families')) === 0 && (await count('stock_zones')) === 0 && !(await prod('L1')).zoneId);
@@ -180,7 +183,7 @@ const server = http.createServer((req, res) => {
   const l1 = await prod('L1'), l2 = await prod('L2'), l4 = await prod('L4'), l5 = await prod('L5');
   ok('2.10 Ancien article classé : famille Électricité, zone Armoire A3, ancienne catégorie conservée, champ historique intact',
     l1.familyId === 'fam-electricite' && l1.category === 'Électricité' && l1.legacyCategory === 'Éclairage' && l1.zoneId === 'zone-armoire-a3' && l1.location === 'Armoire A3' && l1.legacyField === 'x', l1);
-  ok('2.11 Variante d\'écriture réunie dans la même zone, ancien libellé conservé', l2.zoneId === 'zone-armoire-a3' && l2.legacyLocation === 'armoire a3', l2);
+  ok('2.11 Variante d\'écriture réunie dans la même zone, ancien libellé conservé TEL QUEL (espace final compris)', l2.zoneId === 'zone-armoire-a3' && l2.legacyLocation === 'armoire a3 ' && l1.legacyLocation === 'Armoire A3', [l1.legacyLocation, l2.legacyLocation]);
   ok('2.12 Sans emplacement → « À définir » ; sans catégorie → « Non classé »', l4.zoneId === 'zone-a-definir' && !l4.familyId, l4);
   ok('2.13 Lubrifiants → Consommables (proposition)', l5.familyId === 'fam-consommables', l5);
   ok('2.14 Tous les articles ont une zone', (await adb.getAll(...ALL.map(id => adb.collection('products').doc(id)))).every(s => !!s.data().zoneId));
@@ -272,6 +275,8 @@ const server = http.createServer((req, res) => {
   ok('6.6 Mouvements « inventaire » avec zoneId, quantités = 4', invMov.length >= 1 && invMov.every(m => m.type === 'inventaire' && m.zoneId === 'zone-reserve' && m.qtyAfter === 4) && (await prod('L3')).qty === 4, invMov.length);
   await ev(J.page, () => MX.Pages.Orders._onScanResult('MX-ZONE:Armoire A3'));
   await J.page.waitForFunction(() => document.querySelectorAll('.stk-check-input').length > 0, null, { timeout: 15000 });
+  // L'état des lieux est écrit de façon asynchrone : attendre le document.
+  await waitFor(async () => (await adb.collection('stock_checks').where('status', '==', 'in_progress').get()).size > 0, 15000);
   const ck2 = (await adb.collection('stock_checks').where('status', '==', 'in_progress').get()).docs.map(d => d.data())[0];
   ok('6.7 Ancienne étiquette QR « MX-ZONE:<nom> » : zone reconnue (zoneId)', ck2 && ck2.zoneId === 'zone-armoire-a3', ck2);
 
