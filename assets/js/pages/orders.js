@@ -90,7 +90,12 @@
   // { key, label, zone, legacy, products }
   // merge : anciens emplacements de même nom qu'une zone active réunis dans
   // cette zone (filtre de la liste) ; sans merge (inventaire), ils restent
-  // séparés, comme le périmètre contrôlé par le serveur.
+  // séparés. ATTENTION : g.products d'un groupe « loc:X » ne contient que
+  // les articles NON classés ; le PÉRIMÈTRE d'un inventaire « loc:X » (client
+  // inCheckScope comme serveur inScope, inchangés pour ne pas déplacer les
+  // anciens inventaires en cours) est « location === X », donc il comprend
+  // aussi les articles déjà classés dans une zone nommée X. Pour un nombre
+  // d'articles d'inventaire, utiliser _scopeInfo(key) (revue M2).
   function _zoneGroups(merge) {
     var TX = _TX(), zm = _zoneMap(), by = {}, out = [];
     var byName = {}; if (merge) TX.activeRefs(MX.state.stockZones || []).forEach(function (z) { byName[TX.normKey(z.name)] = z.id; });
@@ -117,6 +122,13 @@
     return out;
   }
   function _famDot(f) { return '<span class="stx-dot" style="background:' + MX.esc((f && f.color) || 'var(--text3)') + '"></span>'; }
+  // Périmètre RÉEL d'un inventaire démarré depuis une clé de carte :
+  // { total, classified } (classified = articles déjà rangés dans une zone,
+  // inclus par le périmètre par libellé d'un ancien emplacement).
+  function _scopeInfo(key) {
+    var list = _productsInCheck(_checkScopeOf(key));
+    return { total: list.length, classified: list.filter(function (p) { return _TX().isMigrated(p); }).length };
+  }
   function _productsInCheck(chk) { return (MX.state.products || []).filter(function (p) { return _TX().inCheckScope(chk, p); }); }
   function _hasTaxUI() { return !!(MX.Pages && MX.Pages.StockTax); }
   function _prodById(id) { return (MX.state.products || []).find(function (x) { return x.id === id; }) || null; }
@@ -306,6 +318,7 @@
     var prods = MX.state.products || [];
     var resp = _isResp();
     if (!resp && _selMode) { _selMode = false; _sel.clear(); }
+    if (_selMode) _pruneSel();
     // Actions principales immédiatement visibles, couleurs distinctes.
     var h = '<div class="stk2-io">';
     h += '<button class="stk2-io-btn stk2-io-btn--in" data-io="ajout" onclick="MX.Pages.Orders._openPicker(\'ajout\')"><i class="fas fa-plus"></i><span>Entrée</span></button>';
@@ -405,6 +418,7 @@
 
   function _onArtSearch(v) {
     _artSearch = String(v || '');
+    if (_selMode) { _refreshSel(); return; }
     var list = document.getElementById('stk2-list');
     if (list) list.innerHTML = _renderArtRows(); else render();
   }
@@ -430,6 +444,15 @@
   }
 
   // ── Sélection multiple → déplacement groupé (responsables) ──
+  // Revue M3 : la sélection ne porte QUE sur les articles affichés. Tout
+  // changement de filtre, de recherche ou de données retire de la sélection
+  // les articles qui ne sont plus visibles : le compteur et « Déplacer »
+  // correspondent toujours à ce que l'on voit (jamais d'article masqué).
+  function _pruneSel() {
+    if (!_sel.size) return;
+    var vis = {}; _artList().forEach(function (p) { vis[p.id] = 1; });
+    Array.from(_sel).forEach(function (id) { if (!vis[id]) _sel.delete(id); });
+  }
   function _toggleSelMode() {
     if (!_isResp()) return;
     _selMode = !_selMode; _sel.clear(); render();
@@ -443,6 +466,7 @@
     return h;
   }
   function _refreshSel() {
+    _pruneSel();
     var list = document.getElementById('stk2-list'), bar = document.getElementById('stx-selbar');
     if (list && bar) { list.innerHTML = _renderArtRows(); bar.innerHTML = _selBarHtml(); } else render();
   }
@@ -454,6 +478,7 @@
     _refreshSel();
   }
   function _selMove() {
+    _pruneSel();
     if (!_isResp() || !_hasTaxUI() || !_sel.size) return;
     var ids = Array.from(_sel).filter(function (id) { return !!_prodById(id); });
     MX.Pages.StockTax.bulkMove(ids, function (done) {
@@ -748,8 +773,12 @@
       h += '<div class="stk2-zones">';
       groups.forEach(function (g) {
         var last = _lastCheckOf(g);
+        // Revue M2 : nombre = périmètre réel de l'inventaire (un ancien
+        // emplacement compte aussi les articles déjà classés de même libellé).
+        var si = g.legacy ? _scopeInfo(g.key) : { total: g.products.length, classified: 0 };
+        var nTxt = si.total + ' art.' + (g.legacy && si.classified ? ' (dont ' + si.classified + ' déjà classé' + (si.classified > 1 ? 's' : '') + ')' : '');
         h += '<button class="stk2-zone' + (g.legacy ? ' stk2-zone--legacy' : '') + '" data-zone="' + esc(g.label) + '" data-zone-key="' + esc(g.key) + '" onclick="MX.Pages.Orders._startCheck(' + MX.jsArg(g.key) + ',\'location\')">';
-        h += '<b>' + esc(g.label) + '</b><small>' + g.products.length + ' art. · ' + (last ? 'dernier : ' + _fmtDate(last.updatedAt || last.createdAt) : 'jamais inventorié') + (g.legacy ? ' · à classer' : '') + '</small></button>';
+        h += '<b>' + esc(g.label) + '</b><small>' + nTxt + ' · ' + (last ? 'dernier : ' + _fmtDate(last.updatedAt || last.createdAt) : 'jamais inventorié') + (g.legacy ? ' · à classer' : '') + '</small></button>';
       });
       h += '<button class="stk2-zone stk2-zone--all" data-zone="__all__" onclick="MX.Pages.Orders._startCheck(\'__all__\',\'all\')"><b>Tous les articles</b><small>' + (MX.state.products || []).length + ' art.</small></button>';
       h += '</div></div>';
@@ -900,14 +929,36 @@
   // QR détecté : étiquette V1 « MX-ZONE:<identifiant de zone> », ancienne
   // étiquette « MX-ZONE:<nom> » (zone du même nom) ou texte d'un ancien
   // emplacement non migré (correspondance sans tenir compte de la casse).
+  // Revue M1 : si des articles NON classés portent encore un ancien
+  // emplacement de même nom (casse / accents / espaces près) que la zone de
+  // l'étiquette — ou si plusieurs variantes d'écriture existent — l'appareil
+  // ne choisit plus seul : il propose chaque périmètre avec son nombre réel
+  // d'articles. Aucun classement n'est modifié (un inventaire ne change que
+  // des quantités) ; les périmètres eux-mêmes sont inchangés.
   function _onScanResult(raw) {
     var TX = _TX();
     var r = TX.parseZoneQr(raw, MX.state.stockZones || []);
     if (!r) { if (MX.toast) MX.toast('QR code vide ou illisible', true); return; }
-    if (r.zoneId) { _startCheck(r.zoneId, 'location'); return; }
-    var k = TX.normKey(r.location);
-    var g = _zoneGroups().find(function (x) { return x.legacy && TX.normKey(x.label) === k; });
-    _startCheck(g ? g.key : 'loc:' + r.location, 'location');
+    var z = r.zoneId ? _zoneMap()[r.zoneId] : null;
+    var k = TX.normKey(r.zoneId ? (z ? z.name : '') : r.location);
+    var legacy = k ? _zoneGroups().filter(function (x) { return x.legacy && TX.normKey(x.label) === k; }) : [];
+    var keys = (r.zoneId ? [r.zoneId] : []).concat(legacy.map(function (g) { return g.key; }));
+    if (!keys.length) keys = ['loc:' + r.location];
+    if (keys.length === 1) { _startCheck(keys[0], 'location'); return; }
+    _scanChoice(String(raw || ''), keys);
+  }
+  function _scanChoice(raw, keys) {
+    var esc = MX.esc, zm = _zoneMap();
+    var rows = keys.map(function (key) {
+      var si = _scopeInfo(key), legacy = key.indexOf('loc:') === 0;
+      var label = legacy ? key.slice(4) : (zm[key] ? zm[key].name : key);
+      var det = legacy ? (si.total - si.classified) + ' à classer' + (si.classified ? ' + ' + si.classified + ' déjà classé' + (si.classified > 1 ? 's' : '') : '') : 'articles classés dans la zone';
+      return '<button class="stk2-zone' + (legacy ? ' stk2-zone--legacy' : '') + '" data-scan-key="' + esc(key) + '" onclick="MX.closeModal();MX.Pages.Orders._startCheck(' + MX.jsArg(key) + ',\'location\')">' +
+        '<b>' + (legacy ? 'Ancien emplacement « ' + esc(label) + ' »' : 'Zone « ' + esc(label) + ' »') + '</b><small>' + si.total + ' art. · ' + esc(det) + '</small></button>';
+    }).join('');
+    MX.showModal({ title: 'Quel inventaire ?', sub: esc(raw.replace(/^MX-ZONE:/i, '').trim()),
+      body: '<div class="stx-warn" role="status"><i class="fas fa-triangle-exclamation"></i>Cette étiquette correspond à plusieurs périmètres : des articles portent encore un ancien emplacement non classé. Choisissez ce que vous comptez. Pour un seul inventaire, classez-les d\'abord (Familles et zones → Assistant).</div><div class="stk2-zones" style="margin-top:8px">' + rows + '</div>',
+      actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Annuler</button>' });
   }
 
   function _resumeCheck(id) {
@@ -2054,6 +2105,7 @@
     _scanStart: _scanStart,
     _scanCancel: _scanCancel,
     _onScanResult: _onScanResult,
+    _scopeInfo: _scopeInfo,
     _rerender: render,
     _onArtSearch: _onArtSearch,
     _setArtFilter: _setArtFilter,
