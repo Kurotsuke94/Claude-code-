@@ -21,6 +21,7 @@
   let _ordExtra = new Set();
   let _ordQty   = {};
   let _ordSupp  = '';        // filtre fournisseur ('' = tous)
+  let _ordFam   = '';        // filtre famille ('' = toutes, '__none__' = Non classé)
   let _ordAddQ  = '';        // recherche « ajouter un article au bon »
   let _ordAddOpen = false;
   let _pdfSupp = '';
@@ -42,8 +43,6 @@
 
   // ── Scanner QR (BarcodeDetector natif) ──
   let _scan = { active: false, stream: null, raf: null, detector: null, error: '' };
-
-  const _CATEGORIES = ['Éclairage', 'Électrique', 'Mécanique', 'Filtration', 'Lubrifiants', 'Plomberie', 'Consommables', 'Autre'];
 
   // ══════════════════════════════════════════════════════════════════════
   // HELPERS
@@ -77,12 +76,46 @@
     (MX.state.orders   || []).forEach(function (o) { if (o.supplier && !seen.has(o.supplier)) { seen.add(o.supplier); out.push(o.supplier); } });
     return out;
   }
-  function _getLocations() {
-    var seen = new Set(), out = [];
-    (MX.state.products || []).forEach(function (p) { if (p.location && !seen.has(p.location)) { seen.add(p.location); out.push(p.location); } });
-    return out.sort(function (a, b) { return a.localeCompare(b); });
+  // ── Familles et Zones V1 (référentiels stock_families / stock_zones) ──
+  // Zone d'un article = zoneId ; ancien article non migré = son libellé
+  // location (clé « loc:<libellé> »), comme avant la V1.
+  function _TX() { return MX.StockTaxonomy; }
+  function _famMap()  { return _TX().indexById(MX.state.stockFamilies || []); }
+  function _zoneMap() { return _TX().indexById(MX.state.stockZones || []); }
+  // Zones actives (ordre défini), puis zones archivées / inconnues encore
+  // utilisées, puis anciens emplacements non migrés.
+  // { key, label, zone, legacy, products }
+  // merge : anciens emplacements de même nom qu'une zone active réunis dans
+  // cette zone (filtre de la liste) ; sans merge (inventaire), ils restent
+  // séparés, comme le périmètre contrôlé par le serveur.
+  function _zoneGroups(merge) {
+    var TX = _TX(), zm = _zoneMap(), by = {}, out = [];
+    var byName = {}; if (merge) TX.activeRefs(MX.state.stockZones || []).forEach(function (z) { byName[TX.normKey(z.name)] = z.id; });
+    (MX.state.products || []).forEach(function (p) { var k = TX.zoneKey(p); if (merge && k.indexOf('loc:') === 0 && byName[TX.normKey(p.location)]) k = byName[TX.normKey(p.location)]; (by[k] = by[k] || []).push(p); });
+    TX.activeRefs(MX.state.stockZones || []).forEach(function (z) { out.push({ key: z.id, label: z.name, zone: z, legacy: false, products: by[z.id] || [] }); delete by[z.id]; });
+    var rest = Object.keys(by), legacy = [];
+    rest.forEach(function (k) {
+      if (k.indexOf('loc:') === 0) { legacy.push({ key: k, label: k.slice(4), zone: null, legacy: true, products: by[k] }); return; }
+      var z = zm[k];
+      out.push({ key: k, label: z ? z.name + ' (archivée)' : (k === TX.ZONE_UNDEF_ID ? TX.ZONE_UNDEF_NAME : (by[k][0].location || k)), zone: z || null, legacy: false, products: by[k] });
+    });
+    legacy.sort(function (a, b) { return a.label.localeCompare(b.label, 'fr'); });
+    return out.concat(legacy);
   }
-  function _productsAt(loc) { return (MX.state.products || []).filter(function (p) { return p.location === loc; }); }
+  function _zoneGroup(key, merge) { return _zoneGroups(merge).find(function (g) { return g.key === key; }) || null; }
+  // Familles actives (et archivées encore utilisées), puis « Non classé ».
+  function _famGroups() {
+    var TX = _TX(), fm = _famMap(), by = {}, out = [];
+    (MX.state.products || []).forEach(function (p) { var k = TX.familyKey(p, fm) || '__none__'; (by[k] = by[k] || []).push(p); });
+    TX.sortRefs(MX.state.stockFamilies || []).forEach(function (f) {
+      if (TX.isActive(f) || by[f.id]) out.push({ key: f.id, label: f.name + (TX.isActive(f) ? '' : ' (archivée)'), fam: f, products: by[f.id] || [] });
+    });
+    out.push({ key: '__none__', label: TX.NONE_LABEL, fam: null, products: by.__none__ || [] });
+    return out;
+  }
+  function _famDot(f) { return '<span class="stx-dot" style="background:' + MX.esc((f && f.color) || 'var(--text3)') + '"></span>'; }
+  function _productsInCheck(chk) { return (MX.state.products || []).filter(function (p) { return _TX().inCheckScope(chk, p); }); }
+  function _hasTaxUI() { return !!(MX.Pages && MX.Pages.StockTax); }
   function _prodById(id) { return (MX.state.products || []).find(function (x) { return x.id === id; }) || null; }
 
   // Attribution utilisateur — même logique que _author() dans consommations.js.
@@ -153,7 +186,11 @@
     movements: 'historique', historique: 'historique',
   };
   var _artFilter = 'all';   // all | low | toorder | unctrl
-  var _artLoc    = '';      // emplacement sélectionné ('' = tous)
+  var _artLoc    = '';      // zone sélectionnée : clé StockTaxonomy.zoneKey ('' = toutes)
+  var _artFam    = '';      // famille sélectionnée ('' = toutes, '__none__' = Non classé)
+  var _artGroup  = (function () { try { return localStorage.getItem('mx_stk_group') === '1'; } catch (e) { return false; } })();
+  var _selMode   = false;   // sélection multiple (déplacement groupé, responsables)
+  var _sel       = new Set();
   var _artSearch = '';
   var _movs = null, _movsErr = '';
   var _mv = null;           // mouvement en cours de saisie
@@ -208,7 +245,14 @@
     var h = '<div class="stk2-hdr">';
     h += '<div class="stk2-hdr-txt"><div class="pg-eye">STOCK</div><div class="stk2-title">Stock</div>';
     h += '<div class="stk2-sub">' + prods.length + ' article' + (prods.length > 1 ? 's' : '') + ' · <span class="stk2-sub-low">' + nLow + ' en stock faible</span> · ' + nOrd + ' à commander</div></div>';
+    if (_isResp() && _hasTaxUI()) h += '<button class="stk-btn stk-btn-ghost stx-hdr-btn" onclick="MX.Pages.StockTax.open()" aria-label="Familles et zones"><i class="fas fa-tags"></i><span>Familles et zones</span></button>';
     h += '</div>';
+    // Familles et Zones V1 : articles pas encore rattachés à une zone
+    // enregistrée → assistant de migration (responsables, aperçu obligatoire).
+    if (_isResp() && _hasTaxUI() && v === 'articles') {
+      var nPend = prods.filter(function (p) { return !_TX().isMigrated(p); }).length;
+      if (nPend) h += '<div class="stx-banner"><i class="fas fa-wand-magic-sparkles"></i><span><b>' + nPend + '</b> article' + (nPend > 1 ? 's' : '') + ' à classer par famille et zone.</span><button class="stk-btn stk-btn-primary" onclick="MX.Pages.StockTax.migrate()">Assistant</button></div>';
+    }
     var tabs = [
       { id: 'articles',   l: 'Stock',      i: 'fa-boxes-stacked' },
       { id: 'inventaire', l: 'Inventaire', i: 'fa-clipboard-check' },
@@ -230,14 +274,17 @@
   // ══════════════════════════════════════════════════════════════════════
   function _artList() {
     var q = (_artSearch || '').trim().toLowerCase();
-    var SC = _SC();
+    var SC = _SC(), TX = _TX(), fm = _famMap(), zm = _zoneMap();
+    var inZone = null;
+    if (_artLoc && _artLoc.indexOf('loc:') !== 0) { var zg = _zoneGroup(_artLoc, true); if (zg) { inZone = {}; zg.products.forEach(function (x) { inZone[x.id] = 1; }); } }
     return (MX.state.products || []).filter(function (p) {
-      if (_artLoc && (p.location || '') !== _artLoc) return false;
+      if (_artLoc && TX.zoneKey(p) !== _artLoc && !(inZone && inZone[p.id])) return false;
+      if (_artFam && (TX.familyKey(p, fm) || '__none__') !== _artFam) return false;
       if (_artFilter === 'low' && !SC.isLow(p)) return false;
       if (_artFilter === 'toorder' && !(_needMax(p) > 0)) return false;
       if (_artFilter === 'unctrl' && _controlled(p)) return false;
       if (q) {
-        var hay = [p.name, p.ref, p.location, p.category, p.supplier].map(function (x) { return String(x || '').toLowerCase(); }).join(' ');
+        var hay = [p.name, p.ref, p.location, p.category, p.supplier, TX.zoneLabel(p, zm), TX.familyOf(p, fm) ? TX.familyLabel(p, fm) : ''].map(function (x) { return String(x || '').toLowerCase(); }).join(' ');
         if (hay.indexOf(q) < 0) return false;
       }
       return true;
@@ -254,13 +301,15 @@
   function _renderArticles() {
     var esc = MX.esc, SC = _SC();
     var prods = MX.state.products || [];
+    var resp = _isResp();
+    if (!resp && _selMode) { _selMode = false; _sel.clear(); }
     // Actions principales immédiatement visibles, couleurs distinctes.
     var h = '<div class="stk2-io">';
     h += '<button class="stk2-io-btn stk2-io-btn--in" data-io="ajout" onclick="MX.Pages.Orders._openPicker(\'ajout\')"><i class="fas fa-plus"></i><span>Entrée</span></button>';
     h += '<button class="stk2-io-btn stk2-io-btn--out" data-io="retrait" onclick="MX.Pages.Orders._openPicker(\'retrait\')"><i class="fas fa-minus"></i><span>Sortie</span></button>';
     h += '</div>';
     h += '<div class="stk2-search"><i class="fas fa-magnifying-glass"></i>';
-    h += '<input id="stk2-q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Rechercher un article, une référence, un emplacement…" value="' + esc(_artSearch) + '" oninput="MX.Pages.Orders._onArtSearch(this.value)" aria-label="Rechercher un article">';
+    h += '<input id="stk2-q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Rechercher un article, une référence, une zone, une famille…" value="' + esc(_artSearch) + '" oninput="MX.Pages.Orders._onArtSearch(this.value)" aria-label="Rechercher un article">';
     if (_artSearch) h += '<button class="stk2-search-x" aria-label="Effacer la recherche" onclick="MX.Pages.Orders._onArtSearch(\'\');MX.Pages.Orders._rerender()"><i class="fas fa-xmark"></i></button>';
     h += '</div>';
 
@@ -268,49 +317,85 @@
       var on = _artFilter === key;
       return '<button class="stk2-chip' + (on ? ' on' : '') + (tone ? ' stk2-chip--' + tone : '') + '" data-filter="' + key + '" onclick="MX.Pages.Orders._setArtFilter(' + MX.jsArg(key) + ')">' + label + ' <b>' + n + '</b></button>';
     }
-    // Une seule rangée : états + emplacement (liste ouverte à la demande,
-    // au lieu d'une puce par emplacement).
+    // Une seule rangée : états + zone + famille (listes ouvertes à la
+    // demande, au lieu d'une puce par valeur).
     h += '<div class="stk2-chips">';
     h += chip('all', 'Tous', prods.length);
     h += chip('low', 'Stock faible', prods.filter(function (p) { return SC.isLow(p); }).length, 'low');
     h += chip('toorder', 'À commander', prods.filter(function (p) { return _needMax(p) > 0; }).length, 'warn');
     var nU = prods.filter(function (p) { return !_controlled(p); }).length;
     if (nU) h += chip('unctrl', 'Non contrôlés', nU);
-    if (_getLocations().length) {
+    if (prods.length) {
       if (_artLoc) {
-        h += '<button class="stk2-chip stk2-chip--loc on" onclick="MX.Pages.Orders._setArtLoc(\'\')" aria-label="Retirer le filtre d\'emplacement ' + esc(_artLoc) + '"><i class="fas fa-location-dot"></i> ' + esc(_artLoc) + ' <i class="fas fa-xmark"></i></button>';
+        var zg = _zoneGroup(_artLoc), zl = zg ? zg.label : _artLoc.replace(/^loc:/, '');
+        h += '<button class="stk2-chip stk2-chip--loc on" data-zone-filter="' + esc(_artLoc) + '" onclick="MX.Pages.Orders._setArtLoc(\'\')" aria-label="Retirer le filtre de zone ' + esc(zl) + '"><i class="fas fa-location-dot"></i> ' + esc(zl) + ' <i class="fas fa-xmark"></i></button>';
       } else {
-        h += '<button class="stk2-chip stk2-chip--locpick" onclick="MX.Pages.Orders._openLocPicker()"><i class="fas fa-location-dot"></i> Emplacement <i class="fas fa-chevron-down"></i></button>';
+        h += '<button class="stk2-chip stk2-chip--locpick" onclick="MX.Pages.Orders._openLocPicker()"><i class="fas fa-location-dot"></i> Zone <i class="fas fa-chevron-down"></i></button>';
       }
+      if (_artFam) {
+        var fg = _famGroups().find(function (g) { return g.key === _artFam; });
+        var fl = fg ? fg.label : _TX().NONE_LABEL;
+        h += '<button class="stk2-chip stk2-chip--loc on" data-fam-filter="' + esc(_artFam) + '" onclick="MX.Pages.Orders._setArtFam(\'\')" aria-label="Retirer le filtre de famille ' + esc(fl) + '">' + (fg && fg.fam ? _famDot(fg.fam) : '<i class="fas fa-tags"></i>') + ' ' + esc(fl) + ' <i class="fas fa-xmark"></i></button>';
+      } else {
+        h += '<button class="stk2-chip stk2-chip--locpick" onclick="MX.Pages.Orders._openFamPicker()"><i class="fas fa-tags"></i> Famille <i class="fas fa-chevron-down"></i></button>';
+      }
+      h += '<button class="stk2-chip' + (_artGroup ? ' on' : '') + '" aria-pressed="' + _artGroup + '" onclick="MX.Pages.Orders._toggleGroup()"><i class="fas fa-layer-group"></i> Par famille</button>';
+      if (resp && _hasTaxUI()) h += '<button class="stk2-chip' + (_selMode ? ' on' : '') + '" aria-pressed="' + _selMode + '" onclick="MX.Pages.Orders._toggleSelMode()"><i class="fas fa-list-check"></i> Sélectionner</button>';
     }
     h += '</div>';
     h += '<div id="stk2-list" class="stk2-list">' + _renderArtRows() + '</div>';
-    if (_isResp()) h += '<button class="stk2-fab" onclick="MX.Pages.Orders._openProdModal(null)" aria-label="Ajouter un article"><i class="fas fa-plus"></i></button>';
+    if (_selMode) h += '<div class="stx-selspace" aria-hidden="true"></div><div id="stx-selbar" class="stx-selbar" role="toolbar" aria-label="Sélection">' + _selBarHtml() + '</div>';
+    else if (resp) h += '<button class="stk2-fab" onclick="MX.Pages.Orders._openProdModal(null)" aria-label="Ajouter un article"><i class="fas fa-plus"></i></button>';
+    return h;
+  }
+
+  function _rowHtml(p, fm, zm) {
+    var esc = MX.esc, SC = _SC(), TX = _TX();
+    var q = SC.toQty(p.qty), tone = _artTone(p), id = esc(p.id);
+    var meta = [];
+    meta.push('<i class="fas fa-location-dot"></i> ' + esc(TX.zoneLabel(p, zm)));
+    var f = TX.familyOf(p, fm);
+    if (f && !_artGroup) meta.push(_famDot(f) + esc(f.name));
+    if (p.ref) meta.push(esc(p.ref));
+    var oo = _openOrderFor(p.id);
+    var on = _selMode && _sel.has(p.id);
+    var h = '<div class="stk2-row stk2-row--' + tone + (on ? ' stx-row-sel' : '') + '" data-pid="' + id + '">';
+    if (_selMode) {
+      h += '<button class="stk2-row-main" role="checkbox" aria-checked="' + on + '" onclick="MX.Pages.Orders._toggleArtSel(' + MX.jsArg(p.id) + ')" aria-label="Sélectionner ' + esc(p.name || 'l\'article') + '">';
+    } else {
+      h += '<button class="stk2-row-main" onclick="MX.Pages.Orders._openArticle(' + MX.jsArg(p.id) + ')" aria-label="Détail de ' + esc(p.name || 'l\'article') + '">';
+    }
+    h += '<span class="stk2-row-name">' + esc(p.name || '—') + (_controlled(p) ? '' : ' <span class="stk2-tag">non contrôlé</span>') + '</span>';
+    h += '<span class="stk2-row-meta">' + (meta.join(' · ') || '&nbsp;') + (oo ? ' <span class="stk2-tag stk2-tag--ord">en commande</span>' : '') + '</span></button>';
+    h += '<div class="stk2-ctrl">';
+    if (_selMode) {
+      h += '<span class="stx-cb' + (on ? ' on' : '') + '" aria-hidden="true"><i class="fas fa-check"></i></span>';
+      h += '<span class="stk2-qty" data-qty="' + q + '"><b>' + q + '</b><small>min ' + _min(p) + '</small></span>';
+    } else {
+      h += '<button class="stk2-step stk2-step--minus" data-act="retrait" aria-label="Sortie" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'retrait\')"' + (q <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i></button>';
+      h += '<span class="stk2-qty" data-qty="' + q + '"><b>' + q + '</b><small>min ' + _min(p) + '</small></span>';
+      h += '<button class="stk2-step stk2-step--plus" data-act="ajout" aria-label="Entrée" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'ajout\')"><i class="fas fa-plus"></i></button>';
+    }
+    h += '</div></div>';
     return h;
   }
 
   function _renderArtRows() {
-    var esc = MX.esc, SC = _SC();
     var list = _artList();
     if (!list.length) {
       return '<div class="stk-empty"><i class="fas fa-box-open" style="font-size:26px"></i><span>' + ((MX.state.products || []).length ? 'Aucun article ne correspond' : 'Aucun article en stock') + '</span></div>';
     }
-    var h = '';
-    list.forEach(function (p) {
-      var q = SC.toQty(p.qty), tone = _artTone(p), id = esc(p.id);
-      var meta = [];
-      if (p.location) meta.push('<i class="fas fa-location-dot"></i> ' + esc(p.location));
-      if (p.ref) meta.push(esc(p.ref));
-      var oo = _openOrderFor(p.id);
-      h += '<div class="stk2-row stk2-row--' + tone + '" data-pid="' + id + '">';
-      h += '<button class="stk2-row-main" onclick="MX.Pages.Orders._openArticle(' + MX.jsArg(p.id) + ')" aria-label="Détail de ' + esc(p.name || 'l\'article') + '">';
-      h += '<span class="stk2-row-name">' + esc(p.name || '—') + (_controlled(p) ? '' : ' <span class="stk2-tag">non contrôlé</span>') + '</span>';
-      h += '<span class="stk2-row-meta">' + (meta.join(' · ') || '&nbsp;') + (oo ? ' <span class="stk2-tag stk2-tag--ord">en commande</span>' : '') + '</span></button>';
-      h += '<div class="stk2-ctrl">';
-      h += '<button class="stk2-step stk2-step--minus" data-act="retrait" aria-label="Sortie" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'retrait\')"' + (q <= 0 ? ' disabled' : '') + '><i class="fas fa-minus"></i></button>';
-      h += '<span class="stk2-qty" data-qty="' + q + '"><b>' + q + '</b><small>min ' + _min(p) + '</small></span>';
-      h += '<button class="stk2-step stk2-step--plus" data-act="ajout" aria-label="Entrée" onclick="MX.Pages.Orders._openMove(' + MX.jsArg(p.id) + ',\'ajout\')"><i class="fas fa-plus"></i></button>';
-      h += '</div></div>';
+    var fm = _famMap(), zm = _zoneMap(), TX = _TX(), h = '';
+    if (!_artGroup) {
+      list.forEach(function (p) { h += _rowHtml(p, fm, zm); });
+      return h;
+    }
+    // Regroupement par famille (ordre défini, « Non classé » en dernier).
+    _famGroups().forEach(function (g) {
+      var items = list.filter(function (p) { return (TX.familyKey(p, fm) || '__none__') === g.key; });
+      if (!items.length) return;
+      h += '<div class="stx-grp" data-fam="' + MX.esc(g.key) + '">' + (g.fam ? (g.fam.icon ? '<i class="fas fa-' + MX.esc(g.fam.icon) + '" style="color:' + MX.esc(g.fam.color || 'var(--text2)') + '"></i> ' : _famDot(g.fam)) : '<i class="fas fa-tags"></i> ') + MX.esc(g.label) + ' <b>' + items.length + '</b></div>';
+      items.forEach(function (p) { h += _rowHtml(p, fm, zm); });
     });
     return h;
   }
@@ -321,19 +406,81 @@
     if (list) list.innerHTML = _renderArtRows(); else render();
   }
   function _setArtFilter(f) { _artFilter = f; render(); }
-  function _setArtLoc(l) { _artLoc = l || ''; render(); }
-  function _showLoc(l) { _artLoc = l || ''; _artFilter = 'all'; _artSearch = ''; _tab = 'articles'; render(); }
+  // Clé de zone (_zoneGroups) ; un libellé (ancien appel) est accepté et
+  // ramené à la zone du même nom, sinon à l'ancien emplacement.
+  function _zoneKeyOf(l) {
+    var s = String(l || '');
+    if (!s || s.indexOf('loc:') === 0 || _zoneGroup(s)) return s;
+    var TX = _TX(), k = TX.normKey(s);
+    var z = (MX.state.stockZones || []).find(function (x) { return TX.isActive(x) && TX.normKey(x.name) === k; });
+    return z ? z.id : 'loc:' + s;
+  }
+  function _setArtLoc(l) { _artLoc = _zoneKeyOf(l); render(); }
+  function _setArtFam(f) { _artFam = f || ''; render(); }
+  function _toggleGroup() { _artGroup = !_artGroup; try { localStorage.setItem('mx_stk_group', _artGroup ? '1' : '0'); } catch (e) {} render(); }
+  // Ancien appel par libellé d'emplacement : zone du même nom, sinon
+  // ancien emplacement non migré.
+  function _showLoc(l) {
+    var TX = _TX(), k = TX.normKey(l);
+    var z = (MX.state.stockZones || []).find(function (x) { return TX.isActive(x) && TX.normKey(x.name) === k; });
+    _artLoc = l ? (z ? z.id : _zoneKeyOf(l)) : ''; _artFilter = 'all'; _artSearch = ''; _tab = 'articles'; render();
+  }
 
-  // ── Choix d'un emplacement (fenêtre, une ligne par emplacement) ──
+  // ── Sélection multiple → déplacement groupé (responsables) ──
+  function _toggleSelMode() {
+    if (!_isResp()) return;
+    _selMode = !_selMode; _sel.clear(); render();
+  }
+  function _selBarHtml() {
+    var n = _sel.size, vis = _artList().length;
+    var h = '<span class="stx-selbar-n"><b>' + n + '</b> sél.</span>';
+    h += '<button class="stk-btn stk-btn-ghost" onclick="MX.Pages.Orders._selAll()">' + (vis && _artList().every(function (p) { return _sel.has(p.id); }) ? 'Aucun' : 'Tout (' + vis + ')') + '</button>';
+    h += '<button class="stk-btn stk-btn-primary" onclick="MX.Pages.Orders._selMove()"' + (n ? '' : ' disabled') + '><i class="fas fa-right-left"></i> Déplacer</button>';
+    h += '<button class="stk-btn stk-btn-ghost" aria-label="Terminer la sélection" onclick="MX.Pages.Orders._toggleSelMode()"><i class="fas fa-xmark"></i></button>';
+    return h;
+  }
+  function _refreshSel() {
+    var list = document.getElementById('stk2-list'), bar = document.getElementById('stx-selbar');
+    if (list && bar) { list.innerHTML = _renderArtRows(); bar.innerHTML = _selBarHtml(); } else render();
+  }
+  function _toggleArtSel(id) { if (_sel.has(id)) _sel.delete(id); else _sel.add(id); _refreshSel(); }
+  function _selAll() {
+    var vis = _artList();
+    if (vis.length && vis.every(function (p) { return _sel.has(p.id); })) vis.forEach(function (p) { _sel.delete(p.id); });
+    else vis.forEach(function (p) { _sel.add(p.id); });
+    _refreshSel();
+  }
+  function _selMove() {
+    if (!_isResp() || !_hasTaxUI() || !_sel.size) return;
+    var ids = Array.from(_sel).filter(function (id) { return !!_prodById(id); });
+    MX.Pages.StockTax.bulkMove(ids, function (done) {
+      MX.closeModal();
+      if (done) { _selMode = false; _sel.clear(); }
+      render();
+    });
+  }
+
+  // ── Choix d'une zone / d'une famille (fenêtre, une ligne par valeur) ──
   function _openLocPicker() {
     var esc = MX.esc;
     var body = '<div class="stk2-pick-list">';
-    body += '<button class="stk2-pick-row" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(\'\')"><span><b>Tous les emplacements</b></span></button>';
-    _getLocations().forEach(function (l) {
-      body += '<button class="stk2-pick-row" data-loc="' + esc(l) + '" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(' + MX.jsArg(l) + ')"><span><b>' + esc(l) + '</b></span><span class="stk2-pick-n">' + _productsAt(l).length + ' art.</span></button>';
+    body += '<button class="stk2-pick-row" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(\'\')"><span><b>Toutes les zones</b></span></button>';
+    _zoneGroups(true).forEach(function (g) {
+      if (!g.products.length && !g.zone) return;
+      body += '<button class="stk2-pick-row" data-loc="' + esc(g.label) + '" data-zone="' + esc(g.key) + '" onclick="MX.closeModal();MX.Pages.Orders._setArtLoc(' + MX.jsArg(g.key) + ')"><span><b>' + esc(g.label) + '</b>' + (g.legacy ? '<small>ancien emplacement, à classer</small>' : '') + '</span><span class="stk2-pick-n">' + g.products.length + ' art.</span></button>';
     });
     body += '</div>';
-    MX.showModal({ title: 'Emplacement', sub: '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+    MX.showModal({ title: 'Zone', sub: '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+  }
+  function _openFamPicker() {
+    var esc = MX.esc;
+    var body = '<div class="stk2-pick-list">';
+    body += '<button class="stk2-pick-row" onclick="MX.closeModal();MX.Pages.Orders._setArtFam(\'\')"><span><b>Toutes les familles</b></span></button>';
+    _famGroups().forEach(function (g) {
+      body += '<button class="stk2-pick-row" data-fam="' + esc(g.key) + '" onclick="MX.closeModal();MX.Pages.Orders._setArtFam(' + MX.jsArg(g.key) + ')"><span><b>' + (g.fam ? _famDot(g.fam) : '') + esc(g.label) + '</b></span><span class="stk2-pick-n">' + g.products.length + ' art.</span></button>';
+    });
+    body += '</div>';
+    MX.showModal({ title: 'Famille', sub: '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
   }
 
   // ── Sélecteur d'article pour ＋ Entrée / − Sortie ──
@@ -397,7 +544,9 @@
       ['Stock actuel', '<b class="stk2-big">' + SC.toQty(p.qty) + '</b>'],
       ['Minimum', _min(p)], ['Maximum', _maxQty(p)],
       ['À commander', _needMax(p) > 0 ? '<b style="color:var(--red)">' + _needMax(p) + '</b>' : '—'],
-      ['Emplacement', p.location ? esc(p.location) : '—'], ['Référence', p.ref ? esc(p.ref) : '—'],
+      ['Zone', esc(_TX().zoneLabel(p, _zoneMap())) + (_TX().isMigrated(p) ? '' : ' <span class="stk2-tag">à classer</span>')],
+      ['Famille', _TX().familyOf(p, _famMap()) ? _famDot(_TX().familyOf(p, _famMap())) + esc(_TX().familyLabel(p, _famMap())) : esc(_TX().NONE_LABEL)],
+      ['Référence', p.ref ? esc(p.ref) : '—'],
       ['Fournisseur', p.supplier ? esc(p.supplier) : '—'], ['Dernier inventaire', _controlled(p) ? _fmtDateTime(p.lastCheckAt) : 'jamais'],
     ];
     if (oo) rows.push(['Commande', '<span class="stk2-tag stk2-tag--ord">en commande · ' + esc(oo.number || '—') + '</span>']);
@@ -413,7 +562,7 @@
     body += '</div>';
     // D4 : derniers mouvements réservés aux responsables (interface seulement).
     if (resp) body += '<div class="stk2-sec-ttl">Derniers mouvements</div><div id="stk2-art-movs" class="stk2-movs"><div class="stk2-muted"><i class="fas fa-spinner fa-spin"></i> Chargement…</div></div>';
-    MX.showModal({ title: esc(p.name || 'Article'), sub: p.category ? esc(p.category) : '', body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
+    MX.showModal({ title: esc(p.name || 'Article'), sub: esc(_TX().familyLabel(p, _famMap())), body: body, actions: '<button class="modal-btn cancel" onclick="MX.closeModal()">Fermer</button>' });
     if (!resp) return;
     MX.DB.getStockMovements(id, 15).then(function (list) {
       var box = document.getElementById('stk2-art-movs');
@@ -562,8 +711,14 @@
   // ══════════════════════════════════════════════════════════════════════
   // VUE : Inventaire — zones en cartes, scanner, reprise, derniers inventaires
   // ══════════════════════════════════════════════════════════════════════
-  function _lastCheckOf(loc) {
-    var list = (MX.state.stockChecks || []).filter(function (c) { return c.status === 'done' && c.location === loc; });
+  // Dernier inventaire validé d'un groupe de zone : par identifiant (V1),
+  // ou par libellé (anciens états des lieux, anciens emplacements).
+  function _lastCheckOf(g) {
+    var list = (MX.state.stockChecks || []).filter(function (c) {
+      if (c.status !== 'done') return false;
+      if (c.zoneId) return !!g.zone && c.zoneId === g.key;
+      return c.location === (g.legacy ? g.label : (g.zone ? g.zone.name : g.label));
+    });
     return list.length ? list[0] : null; // déjà trié desc (listenStockChecks)
   }
   function _renderInventaire() {
@@ -582,16 +737,16 @@
     if (_tab === 'scan') {
       h += _renderScanTab();
     } else {
-      var locs = _getLocations();
+      var groups = _zoneGroups().filter(function (g) { return g.products.length > 0; });
       h += '<div class="stk2-card">';
       h += '<div class="stk2-card-ttl">Nouvel inventaire';
       h += '<button class="stk-btn stk-btn-ghost stk2-card-ttl-btn" onclick="MX.Pages.Orders._goTab(\'scan\')"><i class="fas fa-qrcode"></i> Scanner</button></div>';
       h += '<div class="stk2-muted" style="margin-bottom:10px">Touchez une zone et comptez ses articles : les quantités saisies remplacent le stock à la validation.</div>';
       h += '<div class="stk2-zones">';
-      locs.forEach(function (l) {
-        var last = _lastCheckOf(l);
-        h += '<button class="stk2-zone" data-zone="' + esc(l) + '" onclick="MX.Pages.Orders._startCheck(' + MX.jsArg(l) + ',\'location\')">';
-        h += '<b>' + esc(l) + '</b><small>' + _productsAt(l).length + ' art. · ' + (last ? 'dernier : ' + _fmtDate(last.updatedAt || last.createdAt) : 'jamais inventorié') + '</small></button>';
+      groups.forEach(function (g) {
+        var last = _lastCheckOf(g);
+        h += '<button class="stk2-zone' + (g.legacy ? ' stk2-zone--legacy' : '') + '" data-zone="' + esc(g.label) + '" data-zone-key="' + esc(g.key) + '" onclick="MX.Pages.Orders._startCheck(' + MX.jsArg(g.key) + ',\'location\')">';
+        h += '<b>' + esc(g.label) + '</b><small>' + g.products.length + ' art. · ' + (last ? 'dernier : ' + _fmtDate(last.updatedAt || last.createdAt) : 'jamais inventorié') + (g.legacy ? ' · à classer' : '') + '</small></button>';
       });
       h += '<button class="stk2-zone stk2-zone--all" data-zone="__all__" onclick="MX.Pages.Orders._startCheck(\'__all__\',\'all\')"><b>Tous les articles</b><small>' + (MX.state.products || []).length + ' art.</small></button>';
       h += '</div></div>';
@@ -692,11 +847,24 @@
   function _productsForCheck() {
     if (!_check) return [];
     if (_check.mode === 'all') return MX.state.products || [];
-    return _productsAt(_check.location);
+    return _productsInCheck(_check);
   }
 
-  function _startCheck(location, mode) {
-    var scope = mode === 'all' ? (MX.state.products || []) : _productsAt(location);
+  // Périmètre d'un nouvel état des lieux à partir d'une clé de zone
+  // (_zoneGroups) : zone enregistrée → zoneId (+ son nom en libellé) ;
+  // « loc:<libellé> » ou ancien libellé → périmètre par libellé (inchangé).
+  function _checkScopeOf(key) {
+    var TX = _TX(), k = String(key || '');
+    if (k.indexOf('loc:') === 0) return { location: k.slice(4) };
+    var g = _zoneGroup(k);
+    if (g && !g.legacy) return { zoneId: k, location: g.zone ? g.zone.name : g.label };
+    if (k === TX.ZONE_UNDEF_ID) return { zoneId: k, location: TX.ZONE_UNDEF_NAME };
+    return { location: k };
+  }
+
+  function _startCheck(key, mode) {
+    var sc = mode === 'all' ? { location: 'Tous les produits' } : _checkScopeOf(key);
+    var scope = mode === 'all' ? (MX.state.products || []) : _productsInCheck(sc);
     if (!scope.length) {
       if (MX.toast) MX.toast('Aucun produit rattaché à cette zone', true);
       return;
@@ -707,15 +875,16 @@
       semaine: _weekLabel(),
       userId: u.userId,
       userName: u.userName,
-      location: mode === 'all' ? 'Tous les produits' : location,
+      location: sc.location,
       totalProducts: scope.length,
       checkedProducts: 0,
       productsToOrder: 0
     };
+    if (sc.zoneId) data.zoneId = sc.zoneId;
     MX.syncStart && MX.syncStart();
     MX.DB.createStockCheck(data).then(function (id) {
       MX.syncEnd && MX.syncEnd();
-      _check = { id: id, location: data.location, mode: mode, counts: {} };
+      _check = { id: id, location: data.location, zoneId: data.zoneId || '', mode: mode, counts: {} };
       _checkErr = '';
       _tab = 'check';
       render();
@@ -725,21 +894,23 @@
     });
   }
 
-  // QR détecté : on tente de faire correspondre le texte à une zone connue
-  // (préfixe optionnel "MX-ZONE:", sinon correspondance directe/partielle).
+  // QR détecté : étiquette V1 « MX-ZONE:<identifiant de zone> », ancienne
+  // étiquette « MX-ZONE:<nom> » (zone du même nom) ou texte d'un ancien
+  // emplacement non migré (correspondance sans tenir compte de la casse).
   function _onScanResult(raw) {
-    var text = (raw || '').replace(/^MX-ZONE:/i, '').trim();
-    if (!text) { if (MX.toast) MX.toast('QR code vide ou illisible', true); return; }
-    var locs = _getLocations();
-    var exact = locs.find(function (l) { return l.toLowerCase() === text.toLowerCase(); });
-    var loc = exact || text;
-    _startCheck(loc, 'location');
+    var TX = _TX();
+    var r = TX.parseZoneQr(raw, MX.state.stockZones || []);
+    if (!r) { if (MX.toast) MX.toast('QR code vide ou illisible', true); return; }
+    if (r.zoneId) { _startCheck(r.zoneId, 'location'); return; }
+    var k = TX.normKey(r.location);
+    var g = _zoneGroups().find(function (x) { return x.legacy && TX.normKey(x.label) === k; });
+    _startCheck(g ? g.key : 'loc:' + r.location, 'location');
   }
 
   function _resumeCheck(id) {
     var c = (MX.state.stockChecks || []).find(function (x) { return x.id === id; });
     if (!c) return;
-    _check = { id: id, location: c.location, mode: c.location === 'Tous les produits' ? 'all' : 'location', counts: (c.draftCounts || {}) };
+    _check = { id: id, location: c.location, zoneId: c.zoneId || '', mode: (c.location === 'Tous les produits' && !c.zoneId) ? 'all' : 'location', counts: (c.draftCounts || {}) };
     _tab = 'check';
     render();
   }
@@ -1032,12 +1203,14 @@
   // ══════════════════════════════════════════════════════════════════════
   function _ordLines() {
     var prods = MX.state.products || [];
+    var fm = _famMap();
     var out = [];
     prods.forEach(function (p) {
       var need = _needMax(p);
       var extra = _ordExtra.has(p.id);
       if (!(need > 0) && !extra) return;
       if (_ordSupp && (p.supplier || '') !== _ordSupp) return;
+      if (_ordFam && (_TX().familyKey(p, fm) || '__none__') !== _ordFam) return;
       var raw = _ordQty[p.id];
       var qty = raw !== undefined ? _SC().toQty(raw) : (need > 0 ? need : 1);
       out.push({ p: p, need: need, qty: qty, raw: raw, extra: extra && !(need > 0), checked: !_ordExcl.has(p.id) });
@@ -1063,6 +1236,11 @@
     if (supps.length) {
       h += '<select id="stk2-ord-supp" class="fi stk2-ord-supp" onchange="MX.Pages.Orders._setOrdSupp(this.value)" aria-label="Filtrer par fournisseur"><option value="">Tous les fournisseurs</option>';
       supps.forEach(function (s) { h += '<option value="' + esc(s) + '"' + (_ordSupp === s ? ' selected' : '') + '>' + esc(s) + '</option>'; });
+      h += '</select>';
+    }
+    if ((MX.state.stockFamilies || []).length) {
+      h += '<select id="stk2-ord-fam" class="fi stk2-ord-supp" onchange="MX.Pages.Orders._setOrdFam(this.value)" aria-label="Filtrer par famille"><option value="">Toutes les familles</option>';
+      _famGroups().forEach(function (g) { h += '<option value="' + esc(g.key) + '"' + (_ordFam === g.key ? ' selected' : '') + '>' + esc(g.label) + '</option>'; });
       h += '</select>';
     }
     if (!lines.length) {
@@ -1125,6 +1303,7 @@
   function _ordAddToggle(on) { _ordAddOpen = !!on; _ordAddQ = ''; render(); if (on) setTimeout(function () { var i = document.getElementById('stk2-ord-addq'); if (i) try { i.focus(); } catch (e) {} }, 30); }
   function _ordAddSearch(v) { _ordAddQ = String(v || ''); var b = document.getElementById('stk2-ord-addlist'); if (b) b.innerHTML = _ordAddRows(); }
   function _ordAdd(id) { _ordExtra.add(id); _ordExcl.delete(id); render(); }
+  function _setOrdFam(v) { _ordFam = String(v || ''); render(); }
   function _setOrdSupp(v) { _ordSupp = String(v || ''); if (_ordSupp && !_pdfSupp) _pdfSupp = _ordSupp; render(); }
   // Quantité saisie : chiffres seulement ; pas de re-rendu (focus conservé),
   // seul le compteur et le bouton du bon sont mis à jour.
@@ -1535,6 +1714,55 @@
   // ══════════════════════════════════════════════════════════════════════
   // CRUD Produit (responsables) — champs essentiels + « Plus d'options »
   // ══════════════════════════════════════════════════════════════════════
+  // ── Formulaire article : zone et famille ──
+  function _formZoneOf(p) {
+    var TX = _TX(), zm = _zoneMap();
+    if (p && p.zoneId) return p.zoneId;
+    if (p && p.location) {
+      var k = TX.normKey(p.location);
+      var z = (MX.state.stockZones || []).find(function (x) { return TX.isActive(x) && TX.normKey(x.name) === k; });
+      if (z) return z.id;
+      // Ancien emplacement sans zone du même nom : proposé comme nouvelle
+      // zone (jamais de bascule silencieuse vers « À définir »).
+      return '__legacy__';
+    }
+    if (!p && _artLoc && zm[_artLoc] && TX.isActive(zm[_artLoc])) return _artLoc;
+    return TX.ZONE_UNDEF_ID;
+  }
+  function _formFamOf(p) {
+    var TX = _TX(), fm = _famMap();
+    if (p && p.familyId) return p.familyId;
+    if (p && p.category) {
+      var k = TX.normKey(p.category);
+      var f = (MX.state.stockFamilies || []).find(function (x) { return TX.isActive(x) && TX.normKey(x.name) === k; });
+      if (f) return f.id;
+    }
+    if (!p && _artFam && fm[_artFam] && TX.isActive(fm[_artFam])) return _artFam;
+    return '';
+  }
+  function _zoneOptionsHtml(sel, p) {
+    var TX = _TX(), esc = MX.esc, zm = _zoneMap(), act = TX.activeRefs(MX.state.stockZones || []), o = '';
+    if (sel === '__legacy__' && p && p.location) o += '<option value="__legacy__" selected>' + esc(TX.cleanName(p.location)) + ' (nouvelle zone)</option>';
+    if (!act.some(function (z) { return z.id === TX.ZONE_UNDEF_ID; })) o += '<option value="' + TX.ZONE_UNDEF_ID + '"' + (sel === TX.ZONE_UNDEF_ID ? ' selected' : '') + '>' + esc(TX.ZONE_UNDEF_NAME) + '</option>';
+    act.forEach(function (z) { o += '<option value="' + esc(z.id) + '"' + (sel === z.id ? ' selected' : '') + '>' + esc(z.name) + '</option>'; });
+    if (sel && zm[sel] && !TX.isActive(zm[sel])) o += '<option value="' + esc(sel) + '" selected>' + esc(zm[sel].name) + ' (archivée)</option>';
+    if (_isResp()) o += '<option value="__new__">+ Nouvelle zone…</option>';
+    return o;
+  }
+  function _famOptionsHtml(sel) {
+    var TX = _TX(), esc = MX.esc, fm = _famMap(), o = '<option value=""' + (sel ? '' : ' selected') + '>' + esc(TX.NONE_LABEL) + '</option>';
+    TX.activeRefs(MX.state.stockFamilies || []).forEach(function (f) { o += '<option value="' + esc(f.id) + '"' + (sel === f.id ? ' selected' : '') + '>' + esc(f.name) + '</option>'; });
+    if (sel && fm[sel] && !TX.isActive(fm[sel])) o += '<option value="' + esc(sel) + '" selected>' + esc(fm[sel].name) + ' (archivée)</option>';
+    if (_isResp()) o += '<option value="__new__">+ Nouvelle famille…</option>';
+    return o;
+  }
+  function _formNew(which, v) {
+    var inp = document.getElementById(which === 'zone' ? 'prod-zone-new' : 'prod-fam-new');
+    if (!inp) return;
+    inp.style.display = v === '__new__' ? '' : 'none';
+    if (v === '__new__') inp.focus();
+  }
+
   function _openProdModal(id) {
     var esc = MX.esc;
     var prods = MX.state.products || [];
@@ -1549,9 +1777,18 @@
     f += '<div class="stk2-form-full"><label ' + L + ' for="prod-name">Désignation</label>';
     f += '<input id="prod-name" class="fi" type="text" placeholder="Nom de l\'article" value="' + esc(p ? p.name || '' : '') + '"></div>';
 
-    f += '<div class="stk2-form-full"><label ' + L + ' for="prod-loc">Emplacement</label>';
-    f += '<input id="prod-loc" class="fi" type="text" list="prod-loc-dl" placeholder="Ex: Armoire A3, Hall B" value="' + esc(p ? p.location || '' : '') + '">';
-    f += '<datalist id="prod-loc-dl">' + _getLocations().map(function (l) { return '<option value="' + esc(l) + '">'; }).join('') + '</datalist></div>';
+    // Familles et Zones V1 : zone principale obligatoire (« À définir » par
+    // défaut), famille facultative (« Non classé »). Un ancien article non
+    // migré est proposé dans la zone / la famille de même nom.
+    var TX = _TX(), zSel = _formZoneOf(p), fSel = _formFamOf(p);
+    f += '<div><label ' + L + ' for="prod-zone">Zone</label>';
+    f += '<select id="prod-zone" class="fi" onchange="MX.Pages.Orders._formNew(\'zone\',this.value)">' + _zoneOptionsHtml(zSel, p) + '</select>';
+    f += '<input id="prod-zone-new" class="fi stx-new" type="text" maxlength="' + TX.NAME_MAX + '" placeholder="Nom de la nouvelle zone" style="display:none"></div>';
+    f += '<div><label ' + L + ' for="prod-fam">Famille</label>';
+    f += '<select id="prod-fam" class="fi" onchange="MX.Pages.Orders._formNew(\'fam\',this.value)">' + _famOptionsHtml(fSel) + '</select>';
+    f += '<input id="prod-fam-new" class="fi stx-new" type="text" maxlength="' + TX.NAME_MAX + '" placeholder="Nom de la nouvelle famille" style="display:none"></div>';
+    if (p && !TX.isMigrated(p) && p.location) f += '<div class="stk2-form-full stx-opt">Ancien emplacement : « ' + esc(p.location) + ' » (conservé dans l\'historique de l\'article).</div>';
+
 
     f += '<div><label ' + L + ' for="prod-qty">Stock actuel</label>';
     // Article existant : quantité en lecture seule — toute modification passe
@@ -1568,12 +1805,9 @@
     f += '<input id="prod-maxqty" class="fi" type="number" min="0" inputmode="numeric" placeholder="' + (p ? 'Actuel : ' + _maxQty(p) : 'Ex: 20') + '" value="' + (p && p.maxQty !== undefined && p.maxQty !== null && p.maxQty !== '' ? parseInt(p.maxQty, 10) : '') + '"></div>';
     f += '</div>';
 
-    f += '<details class="stk2-more"' + (p && (p.ref || p.category || p.supplier) ? '' : '') + '><summary>Plus d\'options</summary><div class="stk2-form">';
+    f += '<details class="stk2-more"' + (p && (p.ref || p.supplier) ? '' : '') + '><summary>Plus d\'options</summary><div class="stk2-form">';
     f += '<div><label ' + L + ' for="prod-ref">Référence</label>';
     f += '<input id="prod-ref" class="fi" type="text" placeholder="Référence" value="' + esc(p ? p.ref || '' : '') + '"></div>';
-    f += '<div><label ' + L + ' for="prod-cat">Catégorie</label>';
-    f += '<input id="prod-cat" class="fi" type="text" placeholder="Catégorie" list="prod-cat-dl" value="' + esc(p ? p.category || '' : '') + '">';
-    f += '<datalist id="prod-cat-dl">' + _CATEGORIES.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>';
     f += '<div class="stk2-form-full"><label ' + L + ' for="prod-supplier">Fournisseur</label>';
     f += '<input id="prod-supplier" class="fi" type="text" placeholder="Fournisseur" list="prod-supp-dl" value="' + esc(p ? p.supplier || '' : '') + '">';
     f += '<datalist id="prod-supp-dl">' + suppliers.map(function (s) { return '<option value="' + esc(s) + '">'; }).join('') + '</datalist></div>';
@@ -1594,7 +1828,8 @@
   function _saveProd(id) {
     var val = function (k) { var e = document.getElementById(k); return e ? e.value : ''; };
     var p = id ? _prodById(id) : null;
-    var name = val('prod-name'), ref = val('prod-ref'), cat = val('prod-cat'), loc = val('prod-loc'), supplier = val('prod-supplier');
+    var TX = _TX();
+    var name = val('prod-name'), ref = val('prod-ref'), supplier = val('prod-supplier');
     var qty      = parseInt(val('prod-qty') || '0', 10);
     var minQty   = parseInt(val('prod-minqty') || '0', 10);
     var maxRaw   = val('prod-maxqty');
@@ -1603,7 +1838,39 @@
     if (!name.trim()) { if (MX.toast) MX.toast('Le nom est obligatoire', true); return; }
     if (isNaN(qty) || qty < 0) qty = 0;
     if (isNaN(minQty) || minQty < 0) minQty = 0;
-    var data = { name: name.trim(), ref: ref.trim(), category: cat.trim(), location: loc.trim(), minQty: minQty, supplier: supplier.trim() };
+
+    // Zone (obligatoire) et famille (facultative), éventuellement créées ici.
+    var zones = MX.state.stockZones || [], fams = MX.state.stockFamilies || [];
+    var taken = TX.indexById(zones.concat(fams));
+    var zoneId = val('prod-zone') || TX.ZONE_UNDEF_ID, famId = val('prod-fam') || '';
+    var pre = [], zoneName, famName;
+    if (zoneId === '__new__' || zoneId === '__legacy__') {
+      var zn = zoneId === '__legacy__' ? String((p && p.location) || '') : val('prod-zone-new'), ze = TX.validateName(zn, zones, null, 'zone');
+      if (ze) { if (MX.toast) MX.toast('Zone : ' + ze, true); return; }
+      zoneName = TX.cleanName(zn); zoneId = TX.newId('zone', zn, taken); taken[zoneId] = 1;
+      pre.push(function () { return MX.DB.createStockRef('zone', zoneId, { name: zoneName, order: TX.nextOrder(zones), active: true }); });
+    } else {
+      var z = _zoneMap()[zoneId];
+      zoneName = z ? z.name : TX.ZONE_UNDEF_NAME;
+      if (!z && zoneId !== TX.ZONE_UNDEF_ID) zoneId = TX.ZONE_UNDEF_ID;
+      if (zoneId === TX.ZONE_UNDEF_ID && !z) pre.push(function () { return MX.DB.ensureUndefZone(); });
+    }
+    if (famId === '__new__') {
+      var fnm = val('prod-fam-new'), fe = TX.validateName(fnm, fams, null, 'family');
+      if (fe) { if (MX.toast) MX.toast('Famille : ' + fe, true); return; }
+      famName = TX.cleanName(fnm); famId = TX.newId('fam', fnm, taken);
+      pre.push(function () { return MX.DB.createStockRef('family', famId, { name: famName, order: TX.nextOrder(fams), active: true, color: TX.COLORS[fams.length % TX.COLORS.length], icon: 'tag' }); });
+    } else {
+      var fm = _famMap()[famId];
+      if (!fm) famId = '';
+      famName = fm ? fm.name : '';
+    }
+
+    var data = { name: name.trim(), ref: ref.trim(), minQty: minQty, supplier: supplier.trim(),
+                 zoneId: zoneId, location: zoneName, familyId: famId, category: famName };
+    // Ancien article : premiers libellés conservés une seule fois (jamais perdus).
+    if (p && !p.zoneId && p.location && !p.legacyLocation && TX.cleanName(p.location) !== zoneName) data.legacyLocation = TX.cleanName(p.location);
+    if (p && !p.familyId && p.category && !p.legacyCategory && TX.cleanName(p.category) !== famName) data.legacyCategory = TX.cleanName(p.category);
     data.maxQty = (maxRaw !== undefined && maxRaw !== null && maxRaw !== '') ? Math.max(0, parseInt(maxRaw, 10) || 0) : null;
     // recQty : écrit seulement s'il est saisi, ou s'il existait (donnée
     // historique jamais ajoutée ni effacée sans action explicite).
@@ -1614,9 +1881,9 @@
 
     var done = function () { MX.closeModal(); if (MX.toast) MX.toast(id ? 'Article mis à jour ✓' : 'Article ajouté ✓'); render(); };
     var fail = function (e) { if (MX.toast) MX.toast('Erreur: ' + e.message, true); };
+    var chain = pre.reduce(function (acc, fn) { return acc.then(fn); }, Promise.resolve());
     // Modification : la quantité n'est JAMAIS écrite ici (voir « Corriger »).
-    if (id) MX.DB.updateProduct(id, data).then(done).catch(fail);
-    else    MX.DB.createProductWithStock(data, qty).then(done).catch(fail);
+    chain.then(function () { return id ? MX.DB.updateProduct(id, data) : MX.DB.createProductWithStock(data, qty); }).then(done).catch(fail);
   }
 
   function _delProd(id) {
@@ -1654,9 +1921,10 @@
 
   function _export() {
     var prods = MX.state.products || [];
-    var rows = [['ID', 'Nom', 'Référence', 'Catégorie', 'Emplacement', 'Stock', 'Min', 'Max', 'À commander', 'Statut', 'Fournisseur', 'Statut commande']];
+    var TX = _TX(), fm = _famMap(), zm = _zoneMap();
+    var rows = [['ID', 'Nom', 'Référence', 'Famille', 'Zone', 'Stock', 'Min', 'Max', 'À commander', 'Statut', 'Fournisseur', 'Statut commande', 'Ancienne catégorie', 'Ancien emplacement']];
     prods.forEach(function (p) {
-      rows.push([p.id || '', p.name || '', p.ref || '', p.category || '', p.location || '', _qty(p), _min(p), _maxQty(p), _needMax(p), SM[_statusMax(p)].label, p.supplier || '', p.orderStatus || '']);
+      rows.push([p.id || '', p.name || '', p.ref || '', TX.familyLabel(p, fm), TX.zoneLabel(p, zm), _qty(p), _min(p), _maxQty(p), _needMax(p), SM[_statusMax(p)].label, p.supplier || '', p.orderStatus || '', p.legacyCategory || '', p.legacyLocation || '']);
     });
     var csv = rows.map(function (r) { return r.map(function (c) { return '"' + String(c).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
     var blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
@@ -1730,12 +1998,22 @@
     _checkLater: _checkLater,
     _scanStart: _scanStart,
     _scanCancel: _scanCancel,
+    _onScanResult: _onScanResult,
     _rerender: render,
     _onArtSearch: _onArtSearch,
     _setArtFilter: _setArtFilter,
     _setArtLoc: _setArtLoc,
     _showLoc: _showLoc,
     _openLocPicker: _openLocPicker,
+    _openFamPicker: _openFamPicker,
+    _setArtFam: _setArtFam,
+    _toggleGroup: _toggleGroup,
+    _toggleSelMode: _toggleSelMode,
+    _toggleArtSel: _toggleArtSel,
+    _selAll: _selAll,
+    _selMove: _selMove,
+    _formNew: _formNew,
+    _setOrdFam: _setOrdFam,
     _openPicker: _openPicker,
     _pickSearch: _pickSearch,
     _pickChoose: _pickChoose,

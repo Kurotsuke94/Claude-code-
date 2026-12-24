@@ -1886,6 +1886,16 @@
       if (state.currentPage === "orders") MX.Pages.Orders.render();
     });
 
+    // Stock — Familles et Zones V1 (référentiels, lecture libre).
+    if (DB.listenStockFamilies) DB.listenStockFamilies(list => {
+      state.stockFamilies = list;
+      if (state.currentPage === "orders") MX.Pages.Orders.render();
+    });
+    if (DB.listenStockZones) DB.listenStockZones(list => {
+      state.stockZones = list;
+      if (state.currentPage === "orders") MX.Pages.Orders.render();
+    });
+
     DB.listenMessages(list => {
       state.messages = list;
       if (state.currentPage === "msgs") _markMsgsSeen();
