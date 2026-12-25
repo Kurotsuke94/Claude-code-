@@ -233,6 +233,71 @@ setTimeout(() => { console.error('\nTIMEOUT GLOBAL (300s)'); process.exit(1); },
   ok('I1.7 « Revenir au comptage » : aucune validation', !committed);
   await ev(() => MX.closeModal());
 
+  // ════════ Confidentialité : auteur (updatedBy) des familles / zones ════════
+  // Jamais d'adresse e-mail : Administrateur → « Administrateur » ;
+  // responsable (PIN) → son nom d'affichage. Toutes les écritures : création,
+  // renommage, archivage / réactivation, assistant (réactivation, création),
+  // zone système. (Technicien : écritures refusées par les règles —
+  // firestore_rules_stock_taxonomy_test 1.4, stock_taxonomy_e2e_test 1.3.)
+  console.log('\n--- Auteur des familles / zones : jamais d\'adresse e-mail ---');
+  const by = (col, id) => ev(async (a) => { const d = await window.__mockDb.collection(a[0]).doc(a[1]).get(); return d.exists ? d.data().updatedBy : null; }, [col, id]);
+  const asAdmin = (fn) => ev(async (src) => {
+    const cu = MX.state.currentUser, au = MX.state.adminUser;
+    MX.state.currentUser = null; MX.state.adminUser = { uid: 'adm-1', email: 'chef.atelier@exemple.fr' };
+    try { await (0, eval)('(' + src + ')')(); } finally { MX.state.currentUser = cu; MX.state.adminUser = au; }
+  }, fn.toString());
+  await asAdmin(async () => { await MX.DB.createStockRef('family', 'fam-admin-test', { name: 'Admin test', order: 50, active: true, color: '#3B82F6', icon: 'tag' }); });
+  const byCreate = await by('stock_families', 'fam-admin-test');
+  await asAdmin(async () => { await MX.DB.updateStockRef('family', 'fam-admin-test', { name: 'Admin test 2', order: 50, active: true, color: '#3B82F6', icon: 'tag' }, []); });
+  const byRename = await by('stock_families', 'fam-admin-test');
+  await asAdmin(async () => { await MX.DB.updateStockRef('family', 'fam-admin-test', { name: 'Admin test 2', order: 50, active: false, color: '#3B82F6', icon: 'tag' }, []); });
+  const byArchive = await by('stock_families', 'fam-admin-test');
+  await asAdmin(async () => { await MX.DB.applyStockTaxonomyPlan({ ok: true, createFamilies: [{ id: 'fam-admin-plan', name: 'Plan admin', order: 60, active: true }], createZones: [], reactivate: [{ kind: 'family', id: 'fam-admin-test' }], updates: [] }); });
+  const byReact = await by('stock_families', 'fam-admin-test'), byPlan = await by('stock_families', 'fam-admin-plan');
+  await ev(async () => { await window.__mockDb.collection('stock_zones').doc('zone-a-definir').delete(); });
+  await asAdmin(async () => { await MX.DB.ensureUndefZone(); });
+  const bySys = await by('stock_zones', 'zone-a-definir');
+  const allAdmin = [byCreate, byRename, byArchive, byReact, byPlan, bySys];
+  ok('U.1 Administrateur : création, renommage, archivage, réactivation, assistant, zone système → « Administrateur », aucune adresse e-mail', allAdmin.every(v => v === 'Administrateur'), allAdmin);
+  ok('U.2 L\'adresse e-mail de l\'administrateur n\'apparaît dans AUCUNE famille ni zone', await ev(async () => {
+    for (const c of ['stock_families', 'stock_zones']) for (const d of (await window.__mockDb.collection(c).get()).docs) if (/chef\.atelier|@/.test(JSON.stringify(d.data()))) return false;
+    return true;
+  }));
+  await ev(async () => { await MX.DB.createStockRef('zone', 'zone-resp-test', { name: 'Zone resp', order: 70, active: true }); });
+  ok('U.3 Responsable (session PIN) : son nom d\'affichage (« Sophie »)', await by('stock_zones', 'zone-resp-test') === 'Sophie', await by('stock_zones', 'zone-resp-test'));
+  await ev(async () => { const cu = MX.state.currentUser; MX.state.currentUser = Object.assign({}, cu, { name: 'sophie@exemple.fr' }); try { await MX.DB.updateStockRef('zone', 'zone-resp-test', { name: 'Zone resp', order: 70, active: true }, []); } finally { MX.state.currentUser = cu; } });
+  ok('U.4 Nom d\'affichage ressemblant à une adresse e-mail : remplacé par la valeur neutre « Utilisateur »', await by('stock_zones', 'zone-resp-test') === 'Utilisateur', await by('stock_zones', 'zone-resp-test'));
+  // Nettoyage des fiches de test (données simulées).
+  await ev(async () => { for (const [c, i] of [['stock_families', 'fam-admin-test'], ['stock_families', 'fam-admin-plan'], ['stock_zones', 'zone-resp-test']]) await window.__mockDb.collection(c).doc(i).delete(); await MX.DB.ensureUndefZone(); });
+
+  // ════════ Audit final I-A : renommage partiellement refusé ════════
+  // La couche données renvoie { updated, failed, rejected, error } (couverte
+  // avec les vraies règles par stock_taxonomy_e2e_test 6.8) ; ici, chaque
+  // issue possible est rejouée dans l'interface.
+  console.log('\n--- I-A. Renommage : succès complet, partiel, refus total, interruption ---');
+  const rename = async (res) => {
+    toasts.length = 0;
+    await ev((res) => {
+      window.__rnArgs = null;
+      const o = MX.DB.updateStockRef; window.__rnOrig = window.__rnOrig || o;
+      MX.DB.updateStockRef = function (k, id, data, prods) { window.__rnArgs = [k, id, data.name]; return Promise.resolve(res); };
+      MX.closeModal(); MX.Pages.StockTax.editRef('zone', 'zone-atelier');
+      document.getElementById('stx-name').value = 'Atelier Nord'; MX.Pages.StockTax.saveRef();
+    }, res);
+    await wait(400);
+    return ev(() => ({ t: (document.getElementById('m-title') || {}).textContent || '', b: (document.getElementById('m-body') || {}).innerText || '', args: window.__rnArgs }));
+  };
+  let rn = await rename({ updated: 2, skipped: 0, failed: 0, rejected: [], error: null });
+  ok('IA.1 Succès complet : « Modifications enregistrées ✓ », pas de rapport d\'échec', toasts.some(t => /Modifications enregistrées ✓/.test(t)) && !/Renommage incomplet/.test(rn.t) && JSON.stringify(rn.args) === JSON.stringify(['zone', 'zone-atelier', 'Atelier Nord']), { toasts, rn });
+  rn = await rename({ updated: 1, skipped: 0, failed: 1, rejected: [{ id: 'm2', name: 'Contacteur', error: 'permission-denied' }], error: null });
+  ok('IA.2 Succès partiel (1 refusé, sans erreur) : JAMAIS « ✓ » ; rapport « Renommage incomplet » citant l\'article refusé',
+    !toasts.some(t => /✓/.test(t)) && /Renommage incomplet/.test(rn.t) && /Contacteur/.test(rn.b) && /1 article refusé par le serveur/.test(rn.b) && /1 article mis à jour · 1 garde l'ancien libellé/.test(rn.b) && !/Interrompu/.test(rn.b), { toasts, rn });
+  rn = await rename({ updated: 0, skipped: 0, failed: 2, rejected: [{ id: 'm1', name: 'Disjoncteur', error: 'permission-denied' }, { id: 'm2', name: 'Contacteur', error: 'permission-denied' }], error: { code: 'permission-denied', message: 'permission-denied' } });
+  ok('IA.3 Échec complet (tous refusés) : rapport, les 2 articles cités, aucun « ✓ »', !toasts.some(t => /✓/.test(t)) && /Renommage incomplet/.test(rn.t) && /Disjoncteur/.test(rn.b) && /Contacteur/.test(rn.b) && /0 article mis à jour · 2 gardent/.test(rn.b), { toasts, rn });
+  rn = await rename({ updated: 1, skipped: 0, failed: 1, rejected: [], error: { code: 'unavailable', message: 'Réseau indisponible.' } });
+  ok('IA.4 Interruption (réseau) : rapport avec reprise proposée, aucun « ✓ »', !toasts.some(t => /✓/.test(t)) && /Renommage incomplet/.test(rn.t) && /Interrompu : Réseau indisponible\./.test(rn.b) && /Enregistrez de nouveau/.test(rn.b), { toasts, rn });
+  await ev(() => { if (window.__rnOrig) MX.DB.updateStockRef = window.__rnOrig; MX.closeModal(); });
+
   ok('9.1 Aucune erreur JavaScript', errors.length === 0, errors);
   await browser.close();
   console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');

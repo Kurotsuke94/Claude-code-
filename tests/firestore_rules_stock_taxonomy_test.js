@@ -53,7 +53,19 @@ async function check(label, fn) {
   const zone = (over) => Object.assign({ name: 'Local CTA', order: 20, active: true, createdAt: serverTimestamp(), updatedAt: serverTimestamp() }, over || {});
 
   console.log('--- 1. Familles : lecture et création ---');
-  await check('1.1 Lecture sans session (écoutes avant PIN)', () => assertSucceeds(F(unauth, 'fam-plomberie').get()));
+  // m2 : lecture réservée aux sessions de l'application (isAppUser).
+  await check('1.1 Lecture sans session → refusée', () => assertFails(F(unauth, 'fam-plomberie').get()));
+  await check('1.1a Lecture en session anonyme (avant PIN) → refusée', () => assertFails(F(anon, 'fam-plomberie').get()));
+  await check('1.1b Lecture : technicien (PIN), responsable (PIN), Administrateur', async () => {
+    await assertSucceeds(F(jordan, 'fam-plomberie').get());
+    await assertSucceeds(F(kevin, 'fam-plomberie').get());
+    await assertSucceeds(F(admin, 'fam-plomberie').get());
+  });
+  await check('1.1c Liste complète (écoute de l\'application) : technicien OK, sans session refusée', async () => {
+    await assertSucceeds(jordan.firestore().collection('stock_families').get());
+    await assertFails(unauth.firestore().collection('stock_families').get());
+  });
+  await check('1.1d PIN sans fiche privée (session non vérifiable) → refusée', () => assertFails(pin('pinuser_ghost', 'technicien', 'ghost').firestore().collection('stock_families').doc('fam-plomberie').get()));
   await check('1.2 Responsable : créer une famille', () => assertSucceeds(F(kevin, 'fam-electricite').set(fam())));
   await check('1.3 Administrateur : créer une famille', () => assertSucceeds(F(admin, 'fam-epi').set(fam({ name: 'EPI', icon: 'helmet-safety' }))));
   await check('1.4 Technicien : créer une famille → refusé', () => assertFails(F(jordan, 'fam-t').set(fam({ name: 'T' }))));
@@ -105,7 +117,17 @@ async function check(label, fn) {
   await check('3.6 Zone « À définir » : archivage → refusé', () => assertFails(Z(kevin, 'zone-a-definir').update({ active: false, updatedAt: serverTimestamp() })));
   await check('3.7 Zone ordinaire : archivage accepté', () => assertSucceeds(Z(kevin, 'zone-local-cta').update({ active: false, updatedAt: serverTimestamp() })));
   await check('3.8 Suppression d\'une zone → refusée', () => assertFails(Z(admin, 'zone-reserve').delete()));
-  await check('3.9 Lecture sans session', () => assertSucceeds(Z(unauth, 'zone-reserve').get()));
+  await check('3.9 Lecture sans session ou anonyme → refusée', async () => {
+    await assertFails(Z(unauth, 'zone-reserve').get());
+    await assertFails(Z(anon, 'zone-reserve').get());
+    await assertFails(unauth.firestore().collection('stock_zones').get());
+  });
+  await check('3.9a Lecture : technicien (PIN), responsable (PIN), Administrateur (document et liste)', async () => {
+    await assertSucceeds(Z(jordan, 'zone-reserve').get());
+    await assertSucceeds(Z(kevin, 'zone-reserve').get());
+    await assertSucceeds(Z(admin, 'zone-reserve').get());
+    await assertSucceeds(jordan.firestore().collection('stock_zones').get());
+  });
   await check('3.10 Création de la zone système sans « system » → refusé', async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => { await c.firestore().doc('stock_zones/zone-a-definir').delete(); });
     await assertFails(Z(kevin, 'zone-a-definir').set(zone({ name: 'À définir' })));

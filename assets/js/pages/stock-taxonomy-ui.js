@@ -148,6 +148,22 @@
   }
   function _err(m) { var e = document.getElementById('stx-err'); if (e) { e.textContent = m || ''; e.style.display = m ? 'block' : 'none'; } }
 
+  // Résultat d'un renommage incomplet : { updated, failed, rejected, error }.
+  function _renameReport(k, name, res) {
+    // Le renommage ne transmet que des identifiants : nom de l'article
+    // retrouvé dans la liste chargée (lisible par l'utilisateur).
+    var byId = T().indexById(prods());
+    var rej = (res.rejected || []).map(function (r) { return r.name || !byId[r.id] ? r : Object.assign({}, r, { name: String(byId[r.id].name == null ? '' : byId[r.id].name) }); });
+    var up = res.updated || 0, nf = res.failed || 0;
+    var what = k === 'zone' ? 'la zone' : 'la famille';
+    var b = '<div class="stx-warn" role="alert"><i class="fas fa-triangle-exclamation"></i>Le nouveau nom « ' + esc(name) + ' » est enregistré pour ' + what + ', mais le renommage n\'a pas pu être recopié sur tous ses articles.</div>';
+    b += '<div class="stx-foot"><b>' + up + '</b> article' + (up > 1 ? 's' : '') + ' mis à jour · <b>' + nf + '</b> gard' + (nf > 1 ? 'ent' : 'e') + ' l\'ancien libellé.</div>';
+    b += rejectedHtml(rej);
+    // Arrêt avant la fin (réseau, session…) : une reprise est possible.
+    if (res.error && nf > rej.length) b += '<div class="stk2-err" style="display:block">Interrompu : ' + esc(errMsg(res.error)) + ' Enregistrez de nouveau pour reprendre.</div>';
+    MX.showModal({ title: 'Renommage incomplet', sub: esc(name), body: b,
+      actions: '<button class="modal-btn confirm" onclick="MX.Pages.StockTax.open(' + arg(k) + ')">Fermer</button>' });
+  }
   function saveRef() {
     if (!isResp() || !_edit) return denied();
     var tx = T(), k = _edit.kind, all = list(k);
@@ -163,8 +179,13 @@
     var p = cur ? MX.DB.updateStockRef(k, cur.id, data, prods())
                 : MX.DB.createStockRef(k, tx.newId(k === 'zone' ? 'zone' : 'fam', name, tx.indexById(fams().concat(zones()))), data);
     p.then(function (res) {
-      if (res && res.error) toast('Enregistré, mais ' + (res.failed || 0) + ' libellé(s) d\'articles restent à mettre à jour : enregistrez de nouveau.', true);
-      else toast(cur ? 'Modifications enregistrées ✓' : (k === 'zone' ? 'Zone créée ✓' : 'Famille créée ✓'));
+      // Audit final I-A : renommage recopié sur les articles INCOMPLET
+      // (articles refusés par le serveur, ou arrêt réseau / droits) → jamais
+      // « ✓ ». Le nouveau nom et les articles déjà mis à jour sont conservés ;
+      // les articles non mis à jour gardent leur ancien libellé et sont cités.
+      var rej = (res && res.rejected) || [];
+      if (res && (res.error || rej.length)) { refresh(); return _renameReport(k, data.name, res); }
+      toast(cur ? 'Modifications enregistrées ✓' : (k === 'zone' ? 'Zone créée ✓' : 'Famille créée ✓'));
       open(k); refresh();
     }).catch(function (e) { if (btn) btn.disabled = false; _err(errMsg(e)); });
   }

@@ -280,6 +280,57 @@ const server = http.createServer((req, res) => {
   const ck2 = (await adb.collection('stock_checks').where('status', '==', 'in_progress').get()).docs.map(d => d.data())[0];
   ok('6.7 Ancienne étiquette QR « MX-ZONE:<nom> » : zone reconnue (zoneId)', ck2 && ck2.zoneId === 'zone-armoire-a3', ck2);
 
+  // ════════ 6.8 Audit final I-A : renommage partiellement refusé (vraies règles) ════════
+  // Un ancien article invalide (nom numérique : refusé par firestore.rules)
+  // dans la zone renommée : le renommage est recopié sur les autres, l'article
+  // refusé garde son libellé et est CITÉ ; jamais « Modifications enregistrées ✓ ».
+  console.log('\n--- 6.8 Renommage partiellement refusé ---');
+  await adb.collection('products').doc('RN-OK').set({ name: 'Pince', qty: 1, minQty: 0, zoneId: 'zone-atelier', location: 'Atelier' });
+  await adb.collection('products').doc('RN-BAD').set({ name: 12345, qty: 1, minQty: 0, zoneId: 'zone-atelier', location: 'Atelier' });
+  await waitFor(() => ev(K.page, () => (MX.state.products || []).some(p => p.id === 'RN-BAD')), 15000);
+  await ev(K.page, () => { window.__t = []; const o = MX.toast; MX.toast = function (m) { window.__t.push(String(m)); return o.apply(this, arguments); }; });
+  await ev(K.page, () => { MX.closeModal(); MX.Pages.StockTax.editRef('zone', 'zone-atelier'); document.getElementById('stx-name').value = 'Atelier Sud'; MX.Pages.StockTax.saveRef(); });
+  await waitFor(() => ev(K.page, () => /Renommage incomplet|enregistrées ✓/.test(((document.getElementById('m-title') || {}).textContent || '') + (window.__t || []).join('|'))), 30000);
+  const rnB = await ev(K.page, () => ({ title: (document.getElementById('m-title') || {}).textContent || '', body: (document.getElementById('m-body') || {}).innerText || '', toasts: window.__t }));
+  const zAt = (await adb.collection('stock_zones').doc('zone-atelier').get()).data();
+  ok('6.8 Renommage partiellement refusé : rapport « Renommage incomplet » citant l\'article refusé, aucun « ✓ »',
+    /Renommage incomplet/.test(rnB.title) && /refusé par le serveur \(fiche à corriger\) : 12345\./.test(rnB.body) && !/RN-BAD/.test(rnB.body) && /1 article refusé/.test(rnB.body) && !rnB.toasts.some(x => /✓/.test(x)), rnB);
+  ok('6.9 Nouveau nom et articles valides conservés ; article refusé intact (ancien libellé, quantité)',
+    zAt.name === 'Atelier Sud' && (await prod('RN-OK')).location === 'Atelier Sud' && (await prod('RN-BAD')).location === 'Atelier' && (await prod('RN-BAD')).qty === 1, [zAt.name, (await prod('RN-OK')).location, (await prod('RN-BAD')).location]);
+  await ev(K.page, () => MX.closeModal());
+  await adb.collection('products').doc('RN-BAD').delete();   // donnée de test invalide (émulateur)
+
+  // ════════ 6.10 m2 : familles / zones lisibles par une session de l'application ════════
+  // Lecture réservée à isAppUser() : refusée en session anonyme (avant le
+  // PIN), puis écouteurs relancés à la connexion (cycle de vie des écouteurs).
+  console.log('\n--- 6.10 Lecture réservée aux sessions : relance des écouteurs ---');
+  const R = await newDevice();
+  const preCons = [];
+  R.page.on('console', m => { if (/stock_(families|zones)/.test(m.text())) preCons.push(m.type() + ' ' + m.text().split('\n')[0].slice(0, 90)); });
+  await boot(R.page);
+  await new Promise(r => setTimeout(r, 1500));
+  const pre = await ev(R.page, () => ({ zones: Array.isArray(MX.state.stockZones) ? MX.state.stockZones.length : null, fams: Array.isArray(MX.state.stockFamilies) ? MX.state.stockFamilies.length : null, prods: (MX.state.products || []).length }));
+  ok('6.10 Avant la connexion (session anonyme) : familles et zones refusées, articles toujours lus', pre.zones === null && pre.fams === null && pre.prods > 0, pre);
+  console.log('    console avant PIN : ' + (preCons.length ? preCons.join(' | ') : '(rien)'));
+  R.user = await pinLogin(R.page, 'jordan', '2222');
+  const nZ = await count('stock_zones'), nF = await count('stock_families');
+  const got = await waitFor(() => ev(R.page, (n) => (MX.state.stockZones || []).length === n[0] && (MX.state.stockFamilies || []).length === n[1], [nZ, nF]), 20000);
+  ok('6.11 Après connexion PIN (technicien) : écouteurs relancés, toutes les familles et zones reçues', R.user === 'jordan' && got, await ev(R.page, () => [(MX.state.stockZones || []).length, (MX.state.stockFamilies || []).length]));
+  await ev(R.page, () => { MX.showPage('orders'); MX.Pages.Orders._goTab('articles'); });
+  await R.page.waitForFunction((n) => (MX.state.products || []).length >= n, ALL.length, { timeout: 20000 });
+  ok('6.12 Écran Stock après connexion : familles affichées sur les articles', await ev(R.page, () => document.querySelectorAll('.stk2-row').length > 0 && document.querySelectorAll('.stk2-row-meta .stx-dot').length > 0));
+  await ev(R.page, () => MX.Pages.Orders._goTab('inventaire'));
+  ok('6.13 Inventaire après connexion : cartes de zone du référentiel', await ev(R.page, () => !!document.querySelector('.stk2-zone[data-zone-key="zone-armoire-a3"]') && !!document.querySelector('.stk2-zone[data-zone-key="zone-reserve"]')));
+  await ev(K.page, () => MX.DB.createStockRef('zone', 'zone-m2-live', { name: 'Zone M2', order: 99, active: true }));
+  ok('6.14 Mise à jour en direct reçue par le technicien connecté', await waitFor(() => ev(R.page, () => (MX.state.stockZones || []).some(z => z.id === 'zone-m2-live')), 15000));
+  ok('6.15 Aucune erreur JavaScript sur cet appareil', R.errs.length === 0, R.errs.slice(0, 3));
+  // Confidentialité : auteur des familles / zones = nom d'affichage de la
+  // session PIN (responsable Kevin), jamais une adresse e-mail.
+  const authors = [];
+  for (const c of ['stock_families', 'stock_zones']) (await adb.collection(c).get()).docs.forEach(d => authors.push(c + '/' + d.id + '=' + (d.data().updatedBy || '')));
+  ok('6.16 Familles et zones écrites par le responsable : auteur « Kevin », aucune adresse e-mail', authors.length > 10 && authors.every(x => /=Kevin$/.test(x)) && !authors.some(x => /@/.test(x)), authors.filter(x => !/=Kevin$/.test(x)).slice(0, 5));
+  await R.ctx.close();
+
   // ════════ 7. Affichage compact 375 px ════════
   console.log('\n--- 7. Affichage 375 px ---');
   const S = await device('kevin', '1111', { width: 375, height: 740 });

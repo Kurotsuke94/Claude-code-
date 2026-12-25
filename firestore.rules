@@ -1103,11 +1103,13 @@ service cloud.firestore {
           && d.get('system', false) == (id == 'zone-a-definir')
           && (id != 'zone-a-definir' || d.active == true);
     }
-    // Lecture : comme products (écoutes démarrées avant la saisie du PIN ;
-    // noms de familles et de zones, sans donnée sensible).
+    // Lecture : session de l'application uniquement (isAppUser : PIN valide
+    // ou Administrateur) — updatedBy porte le nom de l'auteur. Les écouteurs
+    // ouverts avant la saisie du PIN sont refusés puis relancés à la
+    // connexion (app.js, cycle de vie des écouteurs), comme stock_checks.
     // Écriture : responsable (rôle relu en direct) ou administrateur.
     match /stock_families/{famId} {
-      allow read: if true;
+      allow read: if isAppUser();
       allow create: if isLiveResponsableOrAdmin() && taxIdOk(famId)
                     && stockFamilyOk(request.resource.data)
                     && request.resource.data.createdAt == request.time
@@ -1119,7 +1121,7 @@ service cloud.firestore {
       allow delete: if false;
     }
     match /stock_zones/{zoneId} {
-      allow read: if true;
+      allow read: if isAppUser();
       allow create: if isLiveResponsableOrAdmin() && taxIdOk(zoneId)
                     && stockZoneOk(zoneId, request.resource.data)
                     && request.resource.data.createdAt == request.time

@@ -695,8 +695,9 @@
     const q = Math.max(0, parseInt(qty, 10) || 0);
     const batch = db.batch();
     const prod = Object.assign({}, data, { qty: q });
-    // Familles et Zones V1 : zone principale obligatoire (règles) — « À
-    // définir » si aucune n'est choisie ; zone système créée si absente.
+    // Familles et Zones V1 : l'application pose toujours une zone principale
+    // — « À définir » si aucune n'est choisie ; zone système créée si
+    // absente. (Les règles tolèrent une création sans zone : anciens clients.)
     const T = window.MX && window.MX.StockTaxonomy;
     if (T && !prod.zoneId) { prod.zoneId = T.ZONE_UNDEF_ID; if (!prod.location) prod.location = T.ZONE_UNDEF_NAME; }
     if (T && prod.zoneId === T.ZONE_UNDEF_ID) await ensureUndefZone();
@@ -885,7 +886,16 @@
     if (!T) throw new Error('Module familles et zones indisponible.');
     return T;
   }
-  function _taxActorName() { return String(_stockActor().name || '').slice(0, 120); }
+  // Auteur enregistré sur les familles / zones (updatedBy, lisible par toute
+  // session de l'application) : JAMAIS d'adresse e-mail. Session PIN → nom
+  // d'affichage (« Utilisateur » s'il ressemble à une adresse e-mail) ;
+  // Administrateur (connexion par e-mail) → « Administrateur ».
+  // (_stockActor, utilisé par les mouvements / commandes, est inchangé.)
+  function _taxActorName() {
+    const st = (window.MX && window.MX.state) || {};
+    const n = st.currentUser ? String(st.currentUser.name || '') : (st.adminUser ? 'Administrateur' : '');
+    return (/@/.test(n) ? 'Utilisateur' : n).slice(0, 120);
+  }
   function _listenTax(kind, cb) {
     const col = _TAXC[kind];
     _unsub[col] = db.collection(col).onSnapshot(snap => {
