@@ -1007,25 +1007,153 @@ service cloud.firestore {
     // sans mouvement).
     function productFieldsOk(d) {
       return d.keys().hasOnly(['name','ref','category','location','qty','minQty','maxQty','recQty','supplier',
-                               'orderStatus','controller','lastCheckAt','lastCheckId','lastMovementId','lastMovementAt'])
+                               'orderStatus','controller','lastCheckAt','lastCheckId','lastMovementId','lastMovementAt',
+                               'familyId','zoneId','legacyCategory','legacyLocation','taxAt'])
           && d.name is string && d.name.size() > 0 && d.name.size() <= 120
           && stockQtyOk(d.get('qty', 0));
+    }
+
+    // ── STOCK — FAMILLES ET ZONES (Stock Familles et Zones V1) ──────────────
+    // Référentiels stock_families / stock_zones : identifiants stables
+    // (voir assets/js/utils/stock-taxonomy.js), jamais supprimés (archivage
+    // active:false). Article : familyId facultatif ('' = « Non classé »),
+    // zoneId = zone principale, jamais retirée une fois posée (zone système
+    // « zone-a-definir » par défaut côté application). Création SANS zoneId
+    // tolérée : ancien client encore ouvert pendant la mise à jour — l'article
+    // apparaît « à classer » (même lecture qu'un ancien article). Les anciens
+    // libellés sauvegardés (legacyCategory / legacyLocation) sont écrits une
+    // seule fois, tels quels, jamais modifiés ni effacés.
+    // Identifiant de référentiel : même motif que la fonction serveur
+    // (ID_RE de functions/stock-check.js — ni point ni deux-points).
+    function taxIdOk(v) {
+      return v is string && v.matches('^[A-Za-z0-9_-]{1,120}$');
+    }
+    function taxRefOk(v) {
+      return v == '' || taxIdOk(v);
+    }
+    function legacyLabelOk(v) {
+      return v is string && v.size() <= 500;
+    }
+    function productTaxOk(d) {
+      return taxRefOk(d.get('familyId', ''))
+          && taxRefOk(d.get('zoneId', ''))
+          && legacyLabelOk(d.get('legacyCategory', ''))
+          && legacyLabelOk(d.get('legacyLocation', ''));
+    }
+    // Mise à jour d'une fiche : zone jamais retirée une fois posée ; anciens
+    // libellés sauvegardés immuables.
+    function productTaxUpdateOk() {
+      let before = resource.data;
+      let after = request.resource.data;
+      return productTaxOk(after)
+          && (before.get('zoneId', '') == '' || after.get('zoneId', '') != '')
+          && (before.get('legacyCategory', '') == '' || after.get('legacyCategory', '') == before.get('legacyCategory', ''))
+          && (before.get('legacyLocation', '') == '' || after.get('legacyLocation', '') == before.get('legacyLocation', ''));
+    }
+    // taxAt — MARQUEUR DE COMPATIBILITÉ (revue I6), PAS un contrôle d'accès.
+    // Règle : sur un article DÉJÀ CLASSÉ (zoneId ou familyId non vide), une
+    // écriture qui modifie familyId, zoneId, category ou location doit poser
+    // taxAt == request.time (FieldValue.serverTimestamp() du client à jour :
+    // db.js updateProduct et _applyProductTaxUpdates).
+    // Ce que cela GARANTIT :
+    //   • un ancien client (code antérieur à Familles et Zones V1, qui ne
+    //     connaît pas taxAt) ne peut plus réécrire en texte libre la zone ou
+    //     la catégorie d'un article classé : son écriture est REFUSÉE, jamais
+    //     appliquée en silence ; ses autres modifications (nom, minimum,
+    //     fournisseur… avec les mêmes libellés) restent acceptées ;
+    //   • un taxAt recopié d'une écriture précédente est refusé.
+    // Ce que cela NE garantit PAS :
+    //   • l'identité ou les droits : ils viennent de isLiveResponsableOrAdmin()
+    //     (branche 1). Tout client d'un responsable peut poser taxAt ; un
+    //     client qui fournirait sa propre heure « maintenant » peut être
+    //     accepté (constaté sur l'émulateur) — sans enjeu, l'auteur ayant de
+    //     toute façon le droit de classer ;
+    //   • rien pour un article PAS ENCORE CLASSÉ : un ancien client peut
+    //     encore y écrire catégorie / emplacement en texte libre (repris tel
+    //     quel par l'assistant de migration) ;
+    //   • rien pour les écritures du serveur (Admin SDK, hors règles :
+    //     commitStockCheck n'écrit jamais le classement).
+    // Les techniciens ne sont pas concernés : la branche 2 ne leur permet
+    // que qty / lastMovementId / lastMovementAt (ni classement, ni taxAt).
+    // L'application ne lit jamais taxAt pour décider quoi que ce soit.
+    function productTaxStampOk() {
+      let classified = resource.data.get('zoneId', '') != '' || resource.data.get('familyId', '') != '';
+      return !classified
+          || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['familyId','zoneId','category','location'])
+          || request.resource.data.get('taxAt', null) == request.time;
+    }
+    function stockRefCommonOk(d) {
+      return d.name is string && d.name.size() > 0 && d.name.size() <= 60
+          && d.order is int && d.order >= 0 && d.order <= 100000
+          && d.active is bool
+          && d.get('updatedBy', '') is string && d.get('updatedBy', '').size() <= 120;
+    }
+    function stockFamilyOk(d) {
+      return d.keys().hasOnly(['name','color','icon','order','active','createdAt','updatedAt','updatedBy'])
+          && stockRefCommonOk(d)
+          && (!('color' in d) || (d.color is string && d.color.matches('^#[0-9A-Fa-f]{6}$')))
+          && (!('icon' in d) || (d.icon is string && d.icon.matches('^[a-z0-9-]{1,40}$')));
+    }
+    // La zone système « À définir » est la seule marquée system et reste
+    // toujours active (elle ne peut pas être archivée).
+    function stockZoneOk(id, d) {
+      return d.keys().hasOnly(['name','description','order','active','system','createdAt','updatedAt','updatedBy'])
+          && stockRefCommonOk(d)
+          && d.get('description', '') is string && d.get('description', '').size() <= 200
+          && d.get('system', false) == (id == 'zone-a-definir')
+          && (id != 'zone-a-definir' || d.active == true);
+    }
+    // Lecture : session de l'application uniquement (isAppUser : PIN valide
+    // ou Administrateur) — updatedBy porte le nom de l'auteur. Les écouteurs
+    // ouverts avant la saisie du PIN sont refusés puis relancés à la
+    // connexion (app.js, cycle de vie des écouteurs), comme stock_checks.
+    // Écriture : responsable (rôle relu en direct) ou administrateur.
+    match /stock_families/{famId} {
+      allow read: if isAppUser();
+      allow create: if isLiveResponsableOrAdmin() && taxIdOk(famId)
+                    && stockFamilyOk(request.resource.data)
+                    && request.resource.data.createdAt == request.time
+                    && request.resource.data.updatedAt == request.time;
+      allow update: if isLiveResponsableOrAdmin()
+                    && stockFamilyOk(request.resource.data)
+                    && request.resource.data.createdAt == resource.data.createdAt
+                    && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+    match /stock_zones/{zoneId} {
+      allow read: if isAppUser();
+      allow create: if isLiveResponsableOrAdmin() && taxIdOk(zoneId)
+                    && stockZoneOk(zoneId, request.resource.data)
+                    && request.resource.data.createdAt == request.time
+                    && request.resource.data.updatedAt == request.time;
+      allow update: if isLiveResponsableOrAdmin()
+                    && stockZoneOk(zoneId, request.resource.data)
+                    && request.resource.data.createdAt == resource.data.createdAt
+                    && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
     }
 
     match /products/{docId} {
       allow read: if true;
       // Création (responsable) : quantité 0, ou quantité initiale adossée à
-      // un mouvement « correction » écrit dans le même lot.
+      // un mouvement « correction » écrit dans le même lot. Famille / zone
+      // facultatives mais valides (Familles et Zones V1 : l'application pose
+      // toujours une zone ; un ancien client peut encore créer sans).
       allow create: if isLiveResponsableOrAdmin()
                     && productFieldsOk(request.resource.data)
+                    && productTaxOk(request.resource.data)
                     && (request.resource.data.get('qty', 0) == 0 || qtyBackedByMovement(docId));
       allow delete: if isLiveResponsableOrAdmin();
       allow update: if
           // 1. Responsable : fiche (hors quantité) — quantité inchangée.
           //    (Pas de liste blanche sur le document entier : d'anciens
           //    produits peuvent porter des champs historiques inconnus.)
+          //    Famille / zone : classement, déplacement groupé, assistant de
+          //    migration (productTaxUpdateOk).
           (isLiveResponsableOrAdmin()
             && request.resource.data.get('name', '') is string
+            && productTaxUpdateOk()
+            && productTaxStampOk()
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['qty','lastMovementId','lastMovementAt','lastCheckAt','lastCheckId']))
           // 2. Mouvement (ajout/retrait/correction) : quantité + référence au
           //    mouvement, rien d'autre ; type et auteur contrôlés par la règle
@@ -1043,7 +1171,8 @@ service cloud.firestore {
     match /stock_movements/{movId} {
       allow read: if isTokenUser();
       allow create: if docIdOk(movId) && isTokenUser()
-        && request.resource.data.keys().hasOnly(['productId','productName','location','type','qtyBefore','qtyAfter','delta','reason','checkId','byName','byUserId','at'])
+        && request.resource.data.keys().hasOnly(['productId','productName','location','zoneId','type','qtyBefore','qtyAfter','delta','reason','checkId','byName','byUserId','at'])
+        && taxRefOk(request.resource.data.get('zoneId', ''))
         && request.resource.data.keys().hasAll(['productId','type','qtyBefore','qtyAfter','delta','byName','byUserId','at'])
         && request.resource.data.productId is string
         && stockQtyOk(request.resource.data.qtyBefore)
@@ -1101,10 +1230,13 @@ service cloud.firestore {
     match /stock_checks/{checkId} {
       allow read: if isAppUser();
       allow create: if isAppUser()
-        && request.resource.data.keys().hasOnly(['date','semaine','userId','userName','location','totalProducts',
+        && request.resource.data.keys().hasOnly(['date','semaine','userId','userName','location','zoneId','totalProducts',
                                                  'checkedProducts','productsToOrder','status','createdAt','updatedAt'])
         && request.resource.data.status == 'in_progress'
         && request.resource.data.location is string && request.resource.data.location.size() <= 200
+        // Familles et Zones V1 : périmètre par identifiant de zone (facultatif ;
+        // les états des lieux par libellé restent acceptés).
+        && (!('zoneId' in request.resource.data) || taxIdOk(request.resource.data.zoneId))
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
         && (isAdmin() || request.resource.data.userId == request.auth.token.userId);

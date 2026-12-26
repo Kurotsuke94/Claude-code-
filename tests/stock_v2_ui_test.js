@@ -441,12 +441,16 @@ const txt = (page, sel) => page.evaluate((s) => { const e = document.querySelect
   await page.waitForTimeout(400);
   p1 = await prod(page, 'p1');
   ok('7.7 Fiche enregistrée sans toucher la quantité (5)', p1.name === 'Ampoule E27 LED' && p1.minQty === 3 && p1.qty === 5 && p1.ref === 'AMP-1', p1);
+  ok('7.7b Ancien article modifié sans toucher aux menus : AUCUN classement écrit (reste « à classer », libellé intact — revue I3)', !p1.zoneId && !('familyId' in p1) && p1.location === 'Armoire A' && !p1.legacyLocation && !('taxAt' in p1), p1);
   await page.evaluate(() => MX.Pages.Orders._openProdModal(null));
-  await page.evaluate(() => { document.getElementById('prod-name').value = 'Joint torique'; document.getElementById('prod-qty').value = '4'; document.getElementById('prod-loc').value = 'Réserve'; MX.Pages.Orders._saveProd(null); });
-  await page.waitForTimeout(400);
+  // Familles et Zones V1 : zone principale choisie dans une liste (ici,
+  // création d'une nouvelle zone « Réserve » depuis la fiche).
+  await page.evaluate(() => { document.getElementById('prod-name').value = 'Joint torique'; document.getElementById('prod-qty').value = '4'; const z = document.getElementById('prod-zone'); z.value = '__new__'; z.dispatchEvent(new Event('change')); document.getElementById('prod-zone-new').value = 'Réserve'; MX.Pages.Orders._saveProd(null); });
+  await page.waitForTimeout(600);
   const created = await page.evaluate(async () => (await window.__mockDb.collection('products').get()).docs.map(d => Object.assign({ id: d.id }, d.data())).find(p => p.name === 'Joint torique'));
   m = await movs(page);
   ok('7.8 Création à 4 : article + mouvement « Création de l\'article » 0 → 4', created && created.qty === 4 && m.some(x => x.productId === created.id && x.type === 'correction' && x.qtyBefore === 0 && x.qtyAfter === 4), created);
+  ok('7.8b Zone principale enregistrée (zoneId + libellé) et reprise dans le mouvement', created && created.zoneId === 'zone-reserve' && created.location === 'Réserve' && m.some(x => x.productId === created.id && x.zoneId === 'zone-reserve'), created);
   await page.evaluate(() => MX.showOrdersTab('movements'));
   await page.waitForTimeout(500);
   ok('7.9 Gérer › Mouvements : historique global', (await page.evaluate(() => document.querySelectorAll('.stk2-movs .stk2-mov').length)) >= 2);

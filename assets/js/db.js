@@ -89,10 +89,10 @@
     // (deux démarrages simultanés créent les mêmes documents, sans doublon).
     if ((await R.products().limit(1).get()).empty) {
       const prods = [
-        { name: "Ampoule E27",   ref: "REF-AMP-E27",  qty: 8,  minQty: 10, controller: "" },
-        { name: "Gants latex M", ref: "REF-GANT-M",   qty: 25, minQty: 10, controller: "" },
-        { name: "Papier A4",     ref: "REF-PAP-A4",   qty: 3,  minQty: 5,  controller: "" },
-        { name: "Désinfectant",  ref: "REF-DES-1L",   qty: 7,  minQty: 4,  controller: "" }
+        { name: "Ampoule E27",   ref: "REF-AMP-E27",  qty: 8,  minQty: 10, controller: "", zoneId: "zone-a-definir", location: "À définir" },
+        { name: "Gants latex M", ref: "REF-GANT-M",   qty: 25, minQty: 10, controller: "", zoneId: "zone-a-definir", location: "À définir" },
+        { name: "Papier A4",     ref: "REF-PAP-A4",   qty: 3,  minQty: 5,  controller: "", zoneId: "zone-a-definir", location: "À définir" },
+        { name: "Désinfectant",  ref: "REF-DES-1L",   qty: 7,  minQty: 4,  controller: "", zoneId: "zone-a-definir", location: "À définir" }
       ];
       await _createIfAbsent(prods.map((p, i) => [R.products().doc('seed-product-' + (i + 1)), p]));
     }
@@ -212,7 +212,15 @@
   async function newWeek(label, num)  { await R.week().set({ label, num }); await resetChecks(); }
 
   async function addProduct(p)        { await R.products().add(p); }
-  async function updateProduct(id, p) { await R.products().doc(id).update(p); }
+  // Familles et Zones V1 : toute modification du classement (famille, zone
+  // ou leurs libellés) porte taxAt = heure serveur ; les règles l'exigent
+  // pour un article déjà classé (un ancien client, qui ne connaît pas
+  // taxAt, ne peut plus réécrire en texte libre la zone d'un article classé).
+  async function updateProduct(id, p) {
+    const d = Object.assign({}, p);
+    if (['familyId', 'category', 'zoneId', 'location'].some(k => k in d)) d.taxAt = FV.serverTimestamp();
+    await R.products().doc(id).update(d);
+  }
   async function deleteProduct(id)    { await R.products().doc(id).delete(); }
 
   async function uploadMessageImage(file) {
@@ -687,13 +695,20 @@
     const q = Math.max(0, parseInt(qty, 10) || 0);
     const batch = db.batch();
     const prod = Object.assign({}, data, { qty: q });
+    // Familles et Zones V1 : l'application pose toujours une zone principale
+    // — « À définir » si aucune n'est choisie ; zone système créée si
+    // absente. (Les règles tolèrent une création sans zone : anciens clients.)
+    const T = window.MX && window.MX.StockTaxonomy;
+    if (T && !prod.zoneId) { prod.zoneId = T.ZONE_UNDEF_ID; if (!prod.location) prod.location = T.ZONE_UNDEF_NAME; }
+    if (T && prod.zoneId === T.ZONE_UNDEF_ID) await ensureUndefZone();
     if (q > 0) {
       const mRef = db.collection("stock_movements").doc();
       const actor = _stockActor();
       prod.lastMovementId = mRef.id;
       prod.lastMovementAt = FV.serverTimestamp();
       batch.set(mRef, {
-        productId: pRef.id, productName: String(data.name || ''), location: String(data.location || ''),
+        productId: pRef.id, productName: String(prod.name || ''), location: String(prod.location || ''),
+        ...(prod.zoneId ? { zoneId: String(prod.zoneId) } : {}),
         type: 'correction', qtyBefore: 0, qtyAfter: q, delta: q, reason: "Création de l'article",
         byName: actor.name, byUserId: actor.userId, at: FV.serverTimestamp()
       });
@@ -857,6 +872,240 @@
   function getStockCheckItems(id) {
     return db.collection("stock_checks").doc(id).collection("items").get()
       .then(snap => snap.docs.map(d => ({ id: d.id, ...d.data() })));
+  }
+
+  // ── STOCK — FAMILLES ET ZONES (V1) ──
+  // Référentiels stock_families / stock_zones (lecture libre comme products,
+  // écriture responsable / administrateur — firestore.rules). Logique pure et
+  // identifiants : assets/js/utils/stock-taxonomy.js (MX.StockTaxonomy).
+  // AUCUNE fonction ci-dessous n'écrit une quantité : seuls les champs
+  // PRODUCT_TAX_FIELDS des articles sont modifiés.
+  const _TAXC = { family: "stock_families", zone: "stock_zones" };
+  function _tax() {
+    const T = window.MX && window.MX.StockTaxonomy;
+    if (!T) throw new Error('Module familles et zones indisponible.');
+    return T;
+  }
+  // Auteur enregistré sur les familles / zones (updatedBy, lisible par toute
+  // session de l'application) : JAMAIS d'adresse e-mail. Session PIN → nom
+  // d'affichage (« Utilisateur » s'il ressemble à une adresse e-mail) ;
+  // Administrateur (connexion par e-mail) → « Administrateur ».
+  // (_stockActor, utilisé par les mouvements / commandes, est inchangé.)
+  function _taxActorName() {
+    const st = (window.MX && window.MX.state) || {};
+    const n = st.currentUser ? String(st.currentUser.name || '') : (st.adminUser ? 'Administrateur' : '');
+    return (/@/.test(n) ? 'Utilisateur' : n).slice(0, 120);
+  }
+  function _listenTax(kind, cb) {
+    const col = _TAXC[kind];
+    _unsub[col] = db.collection(col).onSnapshot(snap => {
+      cb(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    }, _fsError(col));
+    return _unsub[col];
+  }
+  function listenStockFamilies(cb) { return _listenTax('family', cb); }
+  function listenStockZones(cb)    { return _listenTax('zone', cb); }
+  function _taxDoc(kind, id, data) {
+    const T = _tax();
+    return kind === 'zone' ? T.zoneDoc(data, id) : T.familyDoc(data);
+  }
+  // Champs d'article filtrés (liste blanche) : jamais qty ni autre champ.
+  function _taxSet(set) {
+    const T = _tax(), out = {};
+    Object.keys(set || {}).forEach(k => { if (T.PRODUCT_TAX_FIELDS.indexOf(k) >= 0) out[k] = set[k]; });
+    return out;
+  }
+  // Création : identifiant fourni (stock-taxonomy.newId). Transaction : une
+  // fiche existante n'est jamais écrasée.
+  async function createStockRef(kind, id, data) {
+    const T = _tax();
+    if (!_TAXC[kind] || !T.idOk(id)) throw new Error('Identifiant invalide.');
+    const ref = db.collection(_TAXC[kind]).doc(id);
+    await db.runTransaction(async tx => {
+      const s = await tx.get(ref);
+      if (s.exists) throw Object.assign(new Error('Cette fiche existe déjà.'), { code: 'stock/exists' });
+      tx.set(ref, Object.assign(_taxDoc(kind, id, data), { createdAt: FV.serverTimestamp(), updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
+    });
+    return id;
+  }
+  // Inventaires en cours (lecture SERVEUR, sans cache ni limite de liste) :
+  // leur périmètre ne doit jamais bouger pendant le comptage (revue I1).
+  async function _activeStockChecks() {
+    const T = _tax();
+    const snap = await db.collection("stock_checks").where("status", "in", T.ACTIVE_CHECK_STATUSES).get({ source: "server" });
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  }
+  // Conflits avec un inventaire en cours pour des mises à jour [{ id, set }]
+  // (articles de l'état local). [] = aucun.
+  async function checkTaxConflicts(updates) {
+    const T = _tax();
+    if (!(updates || []).length) return [];
+    const prods = (window.MX && window.MX.state && window.MX.state.products) || [];
+    return T.checkConflicts(await _activeStockChecks(), prods, updates);
+  }
+  function _checkConflictError(conf) {
+    return Object.assign(new Error(_tax().checkConflictMessage(conf)), { code: 'stock/check-in-progress', conflicts: conf });
+  }
+  // Erreurs « réseau / session » : on s'arrête (reprise plus tard) ; toute
+  // autre erreur d'un lot → le lot est coupé en deux jusqu'à isoler le ou
+  // les articles refusés, signalés par leur nom, sans bloquer les autres.
+  const _TAX_STOP = ['unavailable', 'deadline-exceeded', 'cancelled', 'resource-exhausted', 'unauthenticated', 'failed-precondition', 'stock/check-in-progress'];
+  // Applique des mises à jour d'articles [{ id, name?, set }] par
+  // transactions de `size` articles. Chaque article est RELU (lectures en
+  // parallèle), sauté s'il a été supprimé ; `guard(p, set)` (facultatif)
+  // réduit ou annule l'écriture d'après l'état actuel. Avant chaque lot,
+  // les inventaires en cours sont relus sur le serveur : un lot qui ferait
+  // entrer ou sortir un article d'un inventaire en cours est refusé
+  // (code stock/check-in-progress) — rien n'est écrit pour ce lot.
+  // Seuls les champs PRODUCT_TAX_FIELDS (+ taxAt) sont écrits : jamais une
+  // quantité. onProgress(fait, total).
+  // Retour { updated, skipped, failed (non écrits), rejected [{ id, name,
+  // error }], error (arrêt) }.
+  async function _applyProductTaxUpdates(updates, opts) {
+    const T = _tax(), o = opts || {};
+    const list = updates || [], total = list.length;
+    let updated = 0, skipped = 0, done = 0;
+    const rejected = [];
+    const runPart = (part, checks) => db.runTransaction(async tx => {
+      const refs = part.map(u => db.collection("products").doc(u.id));
+      const snaps = await Promise.all(refs.map(r => tx.get(r)));
+      const plans = [];
+      let sk = 0;
+      snaps.forEach((s, i) => {
+        if (!s.exists) { sk++; return; }
+        let set = _taxSet(part[i].set);
+        if (o.guard) set = o.guard(s.data() || {}, set) || {};
+        if (!Object.keys(set).length) { sk++; return; }
+        plans.push({ ref: refs[i], id: part[i].id, before: Object.assign({ id: part[i].id }, s.data()), set });
+      });
+      if (checks && checks.length) {
+        const conf = T.checkConflicts(checks, plans.map(x => x.before), plans.map(x => ({ id: x.id, set: x.set })));
+        if (conf.length) throw _checkConflictError(conf);
+      }
+      plans.forEach(x => tx.update(x.ref, Object.assign({}, x.set, { taxAt: FV.serverTimestamp() })));
+      return { up: plans.length, sk };
+    });
+    let streak = 0;   // refus consécutifs sans aucun succès (erreur générale)
+    const attempt = async (part, checks) => {
+      try {
+        const r = await runPart(part, checks);
+        updated += r.up; skipped += r.sk; streak = 0;
+        return null;
+      } catch (e) {
+        const code = String((e && e.code) || '');
+        if (_TAX_STOP.indexOf(code) >= 0) return e;
+        if (part.length === 1) {
+          rejected.push({ id: part[0].id, name: String(part[0].name || ''), error: code || String((e && e.message) || e) });
+          streak++;
+          return streak >= 8 && !updated ? e : null;
+        }
+        const mid = Math.ceil(part.length / 2);
+        const e1 = await attempt(part.slice(0, mid), checks);
+        if (e1) return e1;
+        return attempt(part.slice(mid), checks);
+      }
+    };
+    for (const part of T.chunk(list, o.size || 150)) {
+      let checks = null, err = null;
+      if (o.checkGuard !== false) {
+        try { checks = await _activeStockChecks(); } catch (e) { err = e; }
+      }
+      if (!err) err = await attempt(part, checks);
+      if (err) return { updated, skipped, failed: total - updated - skipped, rejected, error: err };
+      done += part.length;
+      if (o.onProgress) o.onProgress(done, total);
+    }
+    // Tous refusés (ex. droits insuffisants) : c'est une erreur, pas un succès.
+    const error = (!updated && rejected.length && rejected.length === total - skipped)
+      ? Object.assign(new Error(rejected[0].error), { code: rejected[0].error }) : null;
+    return { updated, skipped, failed: total - updated - skipped, rejected, error };
+  }
+  // Modification d'une fiche (nom, couleur, ordre, archivage…). Renommage :
+  // le nouveau nom est recopié sur les articles rattachés (libellé affiché
+  // par l'historique, les bons et l'export) — la fiche d'abord, puis les
+  // articles ; une interruption ne laisse que des libellés à rafraîchir
+  // (relancer la même modification les termine).
+  // `data` = fiche COMPLÈTE (fiche actuelle + modifications) : ordre, état
+  // et nom sont toujours réécrits.
+  async function updateStockRef(kind, id, data, products) {
+    const T = _tax();
+    if (!_TAXC[kind] || !T.idOk(id)) throw new Error('Identifiant invalide.');
+    const ref = db.collection(_TAXC[kind]).doc(id);
+    const doc = _taxDoc(kind, id, data);
+    if (kind === 'zone' && !doc.description) doc.description = FV.delete();
+    if (kind === 'family') { if (!doc.color) doc.color = FV.delete(); if (!doc.icon) doc.icon = FV.delete(); }
+    const ups = T.renameUpdates(products || [], kind, id, data.name);
+    // Renommage : refusé AVANT toute écriture si un inventaire en cours
+    // compte encore ces articles par leur ancien libellé (revue I1).
+    if (ups.length) { const conf = await checkTaxConflicts(ups); if (conf.length) throw _checkConflictError(conf); }
+    await ref.update(Object.assign(doc, { updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
+    if (!ups.length) return { updated: 0, skipped: 0, failed: 0, rejected: [], error: null };
+    const label = kind === 'zone' ? 'location' : 'category', idField = kind === 'zone' ? 'zoneId' : 'familyId';
+    return _applyProductTaxUpdates(ups, { guard: (p, set) => (p[idField] === id ? set : (delete set[label], set)) });
+  }
+  // Déplacement groupé (famille et/ou zone) : updates de
+  // stock-taxonomy.bulkMoveUpdates. Quantités jamais touchées.
+  async function moveProductsTax(updates, onProgress) {
+    return _applyProductTaxUpdates(updates, { onProgress });
+  }
+  // Zone système « À définir » créée si absente (transaction, sans écraser).
+  async function ensureUndefZone() {
+    const T = _tax();
+    const ref = db.collection("stock_zones").doc(T.ZONE_UNDEF_ID);
+    await db.runTransaction(async tx => {
+      const s = await tx.get(ref);
+      if (s.exists) return;
+      tx.set(ref, Object.assign(T.zoneDoc(T.undefZone(), T.ZONE_UNDEF_ID), { createdAt: FV.serverTimestamp(), updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
+    });
+  }
+  // Assistant de migration : applique le plan VALIDÉ dans l'aperçu
+  // (stock-taxonomy.buildPlan). 1. Référentiels manquants (transaction :
+  // jamais d'écrasement) ; 2. articles par lots de 150, chacun relu : un
+  // article classé entre-temps garde son classement, un ancien libellé déjà
+  // sauvegardé n'est jamais remplacé. Rejouable sans effet en double.
+  async function applyStockTaxonomyPlan(plan, onProgress) {
+    const T = _tax();
+    if (!plan || !plan.ok) throw new Error('Plan de migration invalide.');
+    // Inventaire en cours touché : refus AVANT toute écriture (revue I1).
+    const conf0 = await checkTaxConflicts(plan.updates || []);
+    if (conf0.length) throw _checkConflictError(conf0);
+    const refs = []
+      .concat((plan.createFamilies || []).map(f => ({ kind: 'family', id: f.id, data: f })))
+      .concat((plan.createZones || []).map(z => ({ kind: 'zone', id: z.id, data: z })))
+      .concat((plan.reactivate || []).map(r => ({ kind: r.kind, id: r.id, reactivate: true })));
+    let created = 0, reactivated = 0;
+    for (const part of T.chunk(refs, 100)) {
+      created += await db.runTransaction(async tx => {
+        const items = part.map(r => ({ r, ref: db.collection(_TAXC[r.kind]).doc(r.id) }));
+        const snaps = await Promise.all(items.map(it => tx.get(it.ref)));
+        let n = 0, ra = 0;
+        items.forEach((it, i) => {
+          if (it.r.reactivate) {
+            // Fiche archivée choisie dans l'aperçu : réactivée (rien d'autre).
+            if (snaps[i].exists && (snaps[i].data() || {}).active === false) { tx.update(it.ref, { active: true, updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }); ra++; }
+            return;
+          }
+          if (snaps[i].exists) return;
+          tx.set(it.ref, Object.assign(_taxDoc(it.r.kind, it.r.id, it.r.data), { createdAt: FV.serverTimestamp(), updatedAt: FV.serverTimestamp(), updatedBy: _taxActorName() }));
+          n++;
+        });
+        reactivated += ra;
+        return n;
+      });
+    }
+    if (onProgress) onProgress(0, (plan.updates || []).length);
+    const res = await _applyProductTaxUpdates(plan.updates || [], {
+      onProgress,
+      guard: (p, set) => {
+        const s = Object.assign({}, set);
+        if (p.familyId) { delete s.familyId; delete s.category; delete s.legacyCategory; }
+        if (p.zoneId)   { delete s.zoneId; delete s.location; delete s.legacyLocation; }
+        if (p.legacyCategory) delete s.legacyCategory;
+        if (p.legacyLocation) delete s.legacyLocation;
+        return s;
+      },
+    });
+    return Object.assign({ created, reactivated }, res);
   }
 
   // ── REWARDS ──
@@ -4317,6 +4566,7 @@
     startOrderReceipt, finishOrderReceipt, receiveOrder, closeOrderWithoutStock,
     listenStockChecks, createStockCheck, saveStockCheckDraft, cancelStockCheck,
     commitStockCheck, resumeStockCheck, getStockCheckItems, applyStockMovement, listenStockMovements, getStockMovements, createProductWithStock,
+    listenStockFamilies, listenStockZones, createStockRef, updateStockRef, moveProductsTax, checkTaxConflicts, ensureUndefZone, applyStockTaxonomyPlan,
     listenPlanningShifts, loadPlanningMonth, listenPlanningEntries, setPlanningEntry, deletePlanningEntry, savePlanningShifts,
     listenShiftTemplates, addShiftTemplate, updateShiftTemplate, deleteShiftTemplate, duplicateShiftTemplate, initShiftTemplateDefaults,
     listenWeekSlots, getWeekSlots, ensureWeekSlots, loadTemplateIntoWeekDay,
