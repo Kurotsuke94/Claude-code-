@@ -192,7 +192,31 @@
     return max + 1;
   }
 
-  return { TYPES: TYPES, MAX_QTY: MAX_QTY, toQty: toQty, parseInput: parseInput, canUse: canUse, compute: compute, movementDoc: movementDoc, maxQty: maxQty, isLow: isLow,
+  // Nom d'auteur ENREGISTRÉ pour une session Administrateur (mouvements,
+  // réceptions, commandes, états des lieux) : jamais d'adresse e-mail — ces
+  // documents sont lisibles par toute session (commandes : par tous).
+  // displayName Firebase s'il est renseigné et ne ressemble pas à une adresse
+  // e-mail ; sinon « Administrateur ».
+  function adminDisplayName(adminUser) {
+    var d = String((adminUser && adminUser.displayName) || '').trim();
+    return (d && !/@/.test(d) ? d : 'Administrateur').slice(0, 120);
+  }
+  // Cellule CSV : guillemets doublés, cellule entre guillemets (séparateurs
+  // et retours à la ligne conservés) ; texte pouvant être interprété comme
+  // une FORMULE par un tableur (=, +, -, @, tabulation, retour chariot, y
+  // compris précédés d'espaces ou de caractères de contrôle) préfixé d'une
+  // apostrophe. Nombres (et texte purement numérique) inchangés. Idempotent :
+  // une valeur déjà préfixée commence par « ' » et n'est plus dangereuse.
+  var CSV_DANGER = /^[\s\u0000-\u001f\u007f\u00a0\u2000-\u200b\u3000\ufeff]*[=+\-@\uff1d\uff0b\uff0d\uff20]|^[\t\r\n]/;
+  var CSV_NUMBER = /^[+-]?\d+(?:[.,]\d+)?$/;
+  function csvSafeText(v) {
+    if (typeof v === 'number') return String(v);
+    var s = String(v == null ? '' : v);
+    return CSV_DANGER.test(s) && !CSV_NUMBER.test(s.trim()) ? "'" + s : s;
+  }
+  function csvCell(v) { return '"' + csvSafeText(v).replace(/"/g, '""') + '"'; }
+
+  return { adminDisplayName: adminDisplayName, csvSafeText: csvSafeText, csvCell: csvCell, TYPES: TYPES, MAX_QTY: MAX_QTY, toQty: toQty, parseInput: parseInput, canUse: canUse, compute: compute, movementDoc: movementDoc, maxQty: maxQty, isLow: isLow,
            needQty: needQty, REASONS: REASONS, reasonText: reasonText, orderNumber: orderNumber, receiptMovementId: receiptMovementId,
            orderLines: orderLines, receivedByProduct: receivedByProduct, remainingByProduct: remainingByProduct, nextReceiptNo: nextReceiptNo };
 });

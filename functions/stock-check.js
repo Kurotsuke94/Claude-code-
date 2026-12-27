@@ -297,7 +297,9 @@ async function _runChunks(db, actor, checkRef, runId, leaseId, clock, opts, resu
 // ou session PIN validée par assertPinSession (pin-auth.js : moins de 30
 // jours, non révoquée, appareil enregistré, fiche existante) ; compte actif.
 async function resolveActor(db, ctx, assertPinSession) {
-  if (ctx && ctx.kind === "admin") return { name: ctx.email || "Administrateur", userId: "" };
+  // Administrateur : jamais d'adresse e-mail dans byName / validatedBy /
+  // commitBy (lisibles par toute session de l'application).
+  if (ctx && ctx.kind === "admin") return { name: "Administrateur", userId: "" };
   if (!ctx || ctx.kind !== "pin") fail("unauthenticated", "Session PIN requise.");
   const s = await assertPinSession(db, ctx);   // lève HttpsError si la session est invalide
   const u = (s && s.userDoc) || {};

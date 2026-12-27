@@ -64,7 +64,8 @@ async function partA() {
   await seedBase();
   const a1 = await SC.resolveActor(db, ctx(), pinAuth.shared._assertPinSession);
   ok('A1.1 Session PIN technicien valide → auteur Jordan', a1.name === 'Jordan' && a1.userId === 'jordan', a1);
-  ok('A1.2 Administrateur → accepté', (await SC.resolveActor(db, { kind: 'admin', email: 'a@x' }, pinAuth.shared._assertPinSession)).name === 'a@x');
+  const adm = await SC.resolveActor(db, { kind: 'admin', email: 'chef.atelier@exemple.fr' }, pinAuth.shared._assertPinSession);
+  ok('A1.2 Administrateur → accepté, auteur « Administrateur » (jamais l\'adresse e-mail : byName / validatedBy / commitBy)', adm.name === 'Administrateur' && adm.userId === '' && !/@|chef/.test(JSON.stringify(adm)), adm);
   await rejects('A1.3 Session anonyme → refusée', SC.resolveActor(db, { kind: 'anonymous', uid: 'x' }, pinAuth.shared._assertPinSession), 'unauthenticated');
   await rejects('A1.4 Compte e-mail ordinaire → refusé', SC.resolveActor(db, { kind: 'ordinary', uid: 'x' }, pinAuth.shared._assertPinSession), 'unauthenticated');
   await rejects('A1.5 Appareil non enregistré → refusé', SC.resolveActor(db, ctx({ uid: 'pinuser_autre' }), pinAuth.shared._assertPinSession), 'unauthenticated');

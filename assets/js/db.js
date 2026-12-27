@@ -635,11 +635,15 @@
   // ── STOCK — MOUVEMENTS (ajout / retrait / correction) ──
   // Auteur du mouvement : userId = identifiant de la fiche users (= claim
   // userId de la session PIN, vérifié par firestore.rules) ; administrateur
-  // e-mail → userId vide.
+  // e-mail → userId vide et nom d'affichage sans adresse e-mail
+  // (StockCore.adminDisplayName : displayName ou « Administrateur »).
   function _stockActor() {
     const st = (window.MX && window.MX.state) || {};
     if (st.currentUser) return { name: st.currentUser.name || '', userId: st.currentUser.id || '' };
-    if (st.adminUser)   return { name: st.adminUser.email || 'Administrateur', userId: '' };
+    if (st.adminUser) {
+      const SC = window.MX && window.MX.StockCore;
+      return { name: SC && SC.adminDisplayName ? SC.adminDisplayName(st.adminUser) : 'Administrateur', userId: '' };
+    }
     return { name: '', userId: '' };
   }
   // Transaction : relit la quantité ACTUELLE du produit, recalcule le

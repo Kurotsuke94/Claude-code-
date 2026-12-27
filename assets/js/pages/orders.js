@@ -139,7 +139,7 @@
   function _stkUser() {
     var cu = MX.state.currentUser, ad = MX.state.adminUser;
     if (cu) return { userId: cu.id || null, userName: cu.name || 'Utilisateur' };
-    if (ad) return { userId: ad.uid || null, userName: (ad.email || 'Admin').split('@')[0] };
+    if (ad) return { userId: ad.uid || null, userName: _SC().adminDisplayName(ad) };   // jamais d'adresse e-mail
     return { userId: null, userName: 'Anonyme' };
   }
 
@@ -1410,7 +1410,8 @@
     var SC = _SC();
     var id = (MX.DB && MX.DB.newOrderId) ? MX.DB.newOrderId() : ('local' + Date.now());
     var cmdNum = SC.orderNumber(new Date(), id) || ('CMD-' + Date.now());
-    var user = MX.state.currentUser ? MX.state.currentUser.name : (MX.state.adminUser ? (MX.state.adminUser.email || 'Admin').split('@')[0] : 'Utilisateur');
+    // PIN : nom de la fiche (exigé par firestore.rules) ; Administrateur : jamais d'adresse e-mail.
+    var user = MX.state.currentUser ? MX.state.currentUser.name : (MX.state.adminUser ? SC.adminDisplayName(MX.state.adminUser) : 'Utilisateur');
     var now = new Date();
     var dateStr = now.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' });
     var timeStr = now.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
@@ -2032,7 +2033,9 @@
       var zl = TX.zoneLabel(p, zm) + (!TX.isMigrated(p) && String(p.location || '').trim() ? ' (à classer)' : '');
       rows.push([p.id || '', p.name || '', p.ref || '', TX.familyDisplay(p, fm), zl, _qty(p), _min(p), _maxQty(p), _needMax(p), SM[_statusMax(p)].label, p.supplier || '', p.orderStatus || '', TX.legacyCategoryOf(p), TX.legacyLocationOf(p)]);
     });
-    var csv = rows.map(function (r) { return r.map(function (c) { return '"' + String(c).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
+    // Cellules neutralisées contre l'injection de formules (StockCore.csvCell).
+    var cell = _SC().csvCell;
+    var csv = rows.map(function (r) { return r.map(cell).join(','); }).join('\r\n');
     var blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
