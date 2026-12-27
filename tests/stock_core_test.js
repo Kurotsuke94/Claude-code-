@@ -105,5 +105,20 @@ ok('I.9 Clôture administrative : n\'ajoute aucune quantité reçue', JSON.strin
 ok('I.10 Numéro de réception : 1, puis suivant, et réception en cours conservée', SC.nextReceiptNo({}) === 1 && SC.nextReceiptNo(over) === 3 && SC.nextReceiptNo(Object.assign({}, over, { receiving: { n: 2 } })) === 2);
 ok('I.11 L\'objet bon n\'est jamais modifié par ces calculs', JSON.stringify(oldOrder.items[0]) === '{"id":"p1","name":"A","qty":1,"minQty":2,"recQty":8,"need":7}');
 
+console.log('--- J. Export CSV : injection de formules (m-B) ---');
+const dangerous = ['=SUM(A1)', '+1+1', '-2+3', '@cmd', ' =1', '   +A1', '\t=1', '\r=1', '\n=1', '\u0000=1', '\u001f@x', '\u00a0=1', '\u200b=1', '\ufeff=1', '\uff1d1', '\tTexte', '-A1', '+ 5 x'];
+ok('J.1 Préfixes dangereux (=, +, -, @, tabulation, CR, LF, espaces / contrôles / espaces Unicode avant, variantes pleine chasse) : apostrophe ajoutée', dangerous.every(v => SC.csvSafeText(v) === "'" + v), dangerous.filter(v => SC.csvSafeText(v) !== "'" + v));
+const normal = ['Vis M6', 'a=b', "l'atelier", 'Câble 3G1,5', 'Réserve (à classer)', '', 'x@y.fr', 'Tuyau -PER-'];
+ok('J.2 Valeurs normales inchangées (y compris « = » ou « @ » au milieu)', normal.every(v => SC.csvSafeText(v) === v), normal.filter(v => SC.csvSafeText(v) !== v));
+ok('J.3 Nombres et texte purement numérique inchangés (-5, -5,5, +3, 12, 0, 1.25)', [-5, 0, 42, 1.25].every(v => SC.csvSafeText(v) === String(v)) && ['-5', '-5,5', '+3', '12', ' -7 '].every(v => SC.csvSafeText(v) === v));
+ok('J.4 Idempotent : aucune double neutralisation', dangerous.concat(normal).every(v => SC.csvSafeText(SC.csvSafeText(v)) === SC.csvSafeText(v)));
+ok('J.5 Cellule : guillemets doublés, virgule et retour à la ligne conservés entre guillemets', SC.csvCell('Tuyau "PER", 16\nmm') === '"Tuyau ""PER"", 16\nmm"' && SC.csvCell('=1,"a"') === '"\'=1,""a"""');
+ok('J.6 Cellule : null / undefined → vide ; nombre → texte', SC.csvCell(null) === '""' && SC.csvCell(undefined) === '""' && SC.csvCell(7) === '"7"');
+console.log('--- K. Auteur Administrateur sans adresse e-mail (m-D) ---');
+ok('K.1 Sans nom d\'affichage : « Administrateur » (jamais l\'adresse e-mail)', SC.adminDisplayName({ uid: 'a', email: 'chef@exemple.fr' }) === 'Administrateur');
+ok('K.2 Nom d\'affichage renseigné : conservé (espaces retirés)', SC.adminDisplayName({ email: 'chef@exemple.fr', displayName: '  Chef Atelier ' }) === 'Chef Atelier');
+ok('K.3 Nom d\'affichage qui ressemble à une adresse e-mail : « Administrateur »', SC.adminDisplayName({ displayName: 'chef@exemple.fr' }) === 'Administrateur');
+ok('K.4 Absent / vide / null : « Administrateur » ; limité à 120 caractères', SC.adminDisplayName(null) === 'Administrateur' && SC.adminDisplayName({ displayName: '   ' }) === 'Administrateur' && SC.adminDisplayName({ displayName: 'x'.repeat(200) }).length === 120);
+
 console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');
 process.exit(failures ? 1 : 0);

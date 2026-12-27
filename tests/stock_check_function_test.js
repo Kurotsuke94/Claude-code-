@@ -64,7 +64,8 @@ async function partA() {
   await seedBase();
   const a1 = await SC.resolveActor(db, ctx(), pinAuth.shared._assertPinSession);
   ok('A1.1 Session PIN technicien valide → auteur Jordan', a1.name === 'Jordan' && a1.userId === 'jordan', a1);
-  ok('A1.2 Administrateur → accepté', (await SC.resolveActor(db, { kind: 'admin', email: 'a@x' }, pinAuth.shared._assertPinSession)).name === 'a@x');
+  const adm = await SC.resolveActor(db, { kind: 'admin', email: 'chef.atelier@exemple.fr' }, pinAuth.shared._assertPinSession);
+  ok('A1.2 Administrateur → accepté, auteur « Administrateur » (jamais l\'adresse e-mail : byName / validatedBy / commitBy)', adm.name === 'Administrateur' && adm.userId === '' && !/@|chef/.test(JSON.stringify(adm)), adm);
   await rejects('A1.3 Session anonyme → refusée', SC.resolveActor(db, { kind: 'anonymous', uid: 'x' }, pinAuth.shared._assertPinSession), 'unauthenticated');
   await rejects('A1.4 Compte e-mail ordinaire → refusé', SC.resolveActor(db, { kind: 'ordinary', uid: 'x' }, pinAuth.shared._assertPinSession), 'unauthenticated');
   await rejects('A1.5 Appareil non enregistré → refusé', SC.resolveActor(db, ctx({ uid: 'pinuser_autre' }), pinAuth.shared._assertPinSession), 'unauthenticated');
@@ -130,6 +131,23 @@ async function partA() {
   ok('A6.2 [12] Saisie enregistrée côté serveur (stock_checks/ref/commit/{runId})', (await db.collection('stock_checks').doc('ref').collection('commit').get()).size === 1);
   await rejects('A6.3 [13] Nouvelle validation après clôture → refusée', SC.commit(db, JORDAN, { checkId: 'ref', counts: countsFor('Z250', 250) }), 'already-exists');
   await rejects('A6.4 [13] Reprise après clôture → refusée', SC.commit(db, JORDAN, { checkId: 'ref', resumeRunId: (await check('ref')).commitRunId }), 'already-exists');
+
+  console.log('\n--- A6b. Validation par un Administrateur (m-D) : aucun e-mail enregistré ---');
+  // Auteur obtenu comme en production : resolveActor sur un contexte
+  // « admin » portant une adresse e-mail (pin-auth._caller), puis commit réel.
+  const ADMIN = await SC.resolveActor(db, { kind: 'admin', uid: 'adm-1', email: 'chef.atelier@exemple.fr' }, pinAuth.shared._assertPinSession);
+  await seedZone('Z150', 150, 'adm-small');
+  const rAs = await SC.commit(db, ADMIN, { checkId: 'adm-small', counts: countsFor('Z150', 150, 3) });
+  const cAs = await check('adm-small'), mAs = (await movs()).filter(x => x.checkId === 'adm-small');
+  ok('A6b.1 Petit inventaire (1 transaction) validé par l\'Administrateur : validatedBy « Administrateur », userId vide', rAs.ok && rAs.chunks === 1 && cAs.status === 'done' && cAs.validatedBy === 'Administrateur' && cAs.validatedByUserId === '', cAs);
+  ok('A6b.2 Mouvements d\'inventaire : byName « Administrateur » sur chacun', mAs.length === rAs.movements && mAs.length > 0 && mAs.every(x => x.byName === 'Administrateur' && x.byUserId === ''), mAs.slice(0, 2));
+  await seedZone('Z250', 250, 'adm-big');
+  const rAb = await SC.commit(db, ADMIN, { checkId: 'adm-big', counts: countsFor('Z250', 250, 5) });
+  const cAb = await check('adm-big'), mAb = (await movs()).filter(x => x.checkId === 'adm-big');
+  const inAb = (await db.collection('stock_checks').doc('adm-big').collection('commit').get()).docs.map(d => d.data());
+  ok('A6b.3 Grand inventaire (2 paquets) : commitBy et validatedBy « Administrateur », saisie enregistrée avec byName « Administrateur »', rAb.ok && rAb.chunks === 2 && cAb.status === 'done' && cAb.commitBy === 'Administrateur' && cAb.validatedBy === 'Administrateur' && inAb.length === 1 && inAb[0].byName === 'Administrateur', { commitBy: cAb.commitBy, validatedBy: cAb.validatedBy, input: inAb.map(x => x.byName) });
+  ok('A6b.4 Grand inventaire : tous les mouvements byName « Administrateur »', mAb.length === rAb.movements && mAb.length > 0 && mAb.every(x => x.byName === 'Administrateur'));
+  ok('A6b.5 Aucune adresse e-mail (ni « chef.atelier ») dans les états des lieux, saisies et mouvements de l\'Administrateur', ![cAs, cAb].concat(inAb, mAs, mAb).some(x => /@|chef\.atelier/.test(JSON.stringify(x))));
 
   console.log('\n--- A7. Coupure après le premier paquet, reprise (même / autre appareil) ---');
   await seedZone('Z250', 250, 'cut');
