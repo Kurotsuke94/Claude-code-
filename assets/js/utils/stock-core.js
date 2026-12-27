@@ -87,6 +87,8 @@
       byUserId: String((actor && actor.userId) || ''),
     };
     if (extra && extra.checkId) d.checkId = String(extra.checkId);
+    // Familles et Zones V1 : zone de l'article au moment du mouvement.
+    if (product.zoneId) d.zoneId = String(product.zoneId);
     return d;
   }
 

@@ -112,12 +112,12 @@ async function check(label, fn) {
   await check('5.3 Responsable : renommer + qty dans la même écriture : refusé', () => assertFails(P(kevin).update({ name: 'Y', qty: 1 })));
   await check('5.4 Responsable : statut de commande', () => assertSucceeds(P(kevin).update({ orderStatus: 'ordered' })));
   await check('5.5 Technicien : statut de commande : refusé', () => assertFails(P(jordan).update({ orderStatus: 'received' })));
-  await check('5.6 Responsable : créer un article à 0', () => assertSucceeds(P(kevin, 'p3').set({ name: 'Filtre', ref: 'F1', category: '', location: 'Local', qty: 0, minQty: 1, recQty: 0, supplier: '', maxQty: null })));
+  await check('5.6 Responsable : créer un article à 0 (zone principale obligatoire)', () => assertSucceeds(P(kevin, 'p3').set({ name: 'Filtre', ref: 'F1', category: '', location: 'Local', qty: 0, minQty: 1, recQty: 0, supplier: '', maxQty: null, zoneId: 'zone-a-definir' })));
   await check('5.7 Responsable : créer un article à 5 SANS mouvement : refusé', () => assertFails(P(kevin, 'p4').set({ name: 'Filtre', qty: 5, minQty: 1 })));
   await check('5.8 Responsable : créer à 5 avec mouvement « correction » 0 → 5 (lot)', async () => {
     const f = kevin.firestore(); const b = f.batch(); const mRef = f.collection('stock_movements').doc();
     b.set(mRef, { productId: 'p5', productName: 'Filtre', location: '', type: 'correction', qtyBefore: 0, qtyAfter: 5, delta: 5, reason: "Création de l'article", byName: 'Kevin', byUserId: 'kevin', at: serverTimestamp() });
-    b.set(f.collection('products').doc('p5'), { name: 'Filtre', qty: 5, minQty: 1, lastMovementId: mRef.id, lastMovementAt: serverTimestamp() });
+    b.set(f.collection('products').doc('p5'), { name: 'Filtre', qty: 5, minQty: 1, lastMovementId: mRef.id, lastMovementAt: serverTimestamp(), zoneId: 'zone-a-definir' });
     await assertSucceeds(b.commit());
   });
   await check('5.9 Technicien : créer un article : refusé', () => assertFails(P(jordan, 'p6').set({ name: 'X', qty: 0 })));

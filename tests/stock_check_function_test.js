@@ -235,6 +235,35 @@ async function partA() {
   const allMov = await movs();
   const dupKeys = {}; allMov.forEach(m => { const k = m.checkId + '|' + m.productId; dupKeys[k] = (dupKeys[k] || 0) + 1; });
   ok('A12.10 Sur TOUS les inventaires du test : au plus un mouvement par (état des lieux, produit)', Object.values(dupKeys).every(n => n === 1), Object.entries(dupKeys).filter(e => e[1] > 1).slice(0, 3));
+
+  console.log('\n--- A13. Familles et Zones V1 : périmètre par identifiant de zone ---');
+  const TX = require(path.join(__dirname, '..', 'assets', 'js', 'utils', 'stock-taxonomy.js'));
+  const pz = [{ zoneId: 'zone-r', location: 'Réserve' }, { zoneId: 'zone-r', location: 'Ancien nom' }, { location: 'Réserve' }, {}, { location: '' },
+              { zoneId: 'zone-a-definir', location: 'À définir' }, { zoneId: '', location: 'Réserve' }, { location: 'Tous les produits' }];
+  const cz = [{ zoneId: 'zone-r', location: 'Réserve' }, { location: 'Réserve' }, { location: SC.ALL_LOCATIONS }, { zoneId: 'zone-a-definir', location: 'À définir' }, { zoneId: '', location: 'Réserve' }];
+  ok('A13.1 Périmètre serveur IDENTIQUE au client (stock-taxonomy.js) sur toutes les combinaisons',
+    cz.every(c => pz.every(p => SC.inScope(c, p) === TX.inCheckScope(c, p))) && SC.ZONE_UNDEF_ID === TX.ZONE_UNDEF_ID);
+  await db.collection('products').doc('z1').set({ name: 'Joint', qty: 4, minQty: 1, maxQty: 10, zoneId: 'zone-r', location: 'Réserve', familyId: 'fam-plomberie' });
+  await db.collection('products').doc('z2').set({ name: 'Raccord', qty: 2, minQty: 1, zoneId: 'zone-r', location: 'Ancien nom' });   // libellé périmé (renommage en cours)
+  await db.collection('products').doc('z3').set({ name: 'Câble', qty: 7, minQty: 1, zoneId: 'zone-x', location: 'Réserve' });     // même libellé, AUTRE zone
+  await db.collection('products').doc('z4').set({ name: 'Ancien', qty: 1, minQty: 1, location: 'Réserve' });                       // non migré
+  await db.collection('products').doc('z5').set({ name: 'Sans zone', qty: 3, minQty: 1 });
+  await db.collection('stock_checks').doc('cz').set({ status: 'in_progress', location: 'Réserve', zoneId: 'zone-r', userId: 'jordan', userName: 'Jordan' });
+  await rejects('A13.2 Article d\'une autre zone portant le même libellé → refusé', SC.commit(db, JORDAN, { checkId: 'cz', counts: { z1: 3, z3: 0 } }), 'permission-denied');
+  await rejects('A13.3 Ancien article non migré (libellé identique, sans zoneId) → refusé', SC.commit(db, JORDAN, { checkId: 'cz', counts: { z1: 3, z4: 0 } }), 'permission-denied');
+  const rz13 = await SC.commit(db, JORDAN, { checkId: 'cz', counts: { z1: 3, z2: 2 } });
+  ok('A13.4 Articles de la zone (même avec un libellé périmé) : validé', rz13.ok && (await check('cz')).status === 'done', rz13);
+  const mz1 = (await movs()).find(m => m.checkId === 'cz' && m.productId === 'z1');
+  ok('A13.5 Mouvement « inventaire » : zoneId recopié', mz1 && mz1.zoneId === 'zone-r' && mz1.qtyBefore === 4 && mz1.qtyAfter === 3, mz1);
+  const iz = await db.collection('stock_checks').doc('cz').collection('items').doc('z1').get();
+  ok('A13.6 Ligne d\'inventaire : zoneId recopié', iz.exists && iz.data().zoneId === 'zone-r');
+  ok('A13.7 Quantité inchangée = aucun mouvement (z2 compté 2)', !(await movs()).some(m => m.checkId === 'cz' && m.productId === 'z2'));
+  ok('A13.8 Famille de l\'article jamais modifiée par un inventaire', (await prod('z1')).familyId === 'fam-plomberie');
+  await db.collection('stock_checks').doc('cu').set({ status: 'in_progress', location: 'À définir', zoneId: 'zone-a-definir', userId: 'jordan', userName: 'Jordan' });
+  const ru13 = await SC.commit(db, JORDAN, { checkId: 'cu', counts: { z5: 5 } });
+  ok('A13.9 Zone « À définir » : article sans zone ni emplacement inclus', ru13.ok && (await prod('z5')).qty === 5);
+  const mz5 = (await movs()).find(m => m.checkId === 'cu' && m.productId === 'z5');
+  ok('A13.10 Article sans zoneId : pas de champ zoneId dans le mouvement (aucune donnée inventée)', mz5 && !('zoneId' in mz5));
 }
 
 // ── Aides des sections A5 à A11 ──

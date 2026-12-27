@@ -50,6 +50,9 @@ const MAX_LINES = 2000;
 const MAX_QTY = 1000000;
 const LEASE_MS = 120000;
 const ALL_LOCATIONS = "Tous les produits";
+// Familles et Zones V1 : zone système des articles sans emplacement
+// (= ZONE_UNDEF_ID de assets/js/utils/stock-taxonomy.js).
+const ZONE_UNDEF_ID = "zone-a-definir";
 
 class StockCheckError extends Error {
   constructor(code, message, details) { super(message); this.code = code; this.details = details; }
@@ -80,7 +83,18 @@ function parseCounts(counts) {
   }).sort((a, b) => (a.productId < b.productId ? -1 : a.productId > b.productId ? 1 : 0));
 }
 
+// Zone EFFECTIVE d'un article — MÊME règle que stock-taxonomy.js
+// (effectiveZoneId) : zoneId renseigné → cette zone ; sinon, sans
+// emplacement → « À définir » ; sinon (ancien article non migré) → aucune.
+function effectiveZoneId(product) {
+  if (product && typeof product.zoneId === "string" && product.zoneId) return product.zoneId;
+  return String((product && product.location) || "").trim() ? null : ZONE_UNDEF_ID;
+}
+// Périmètre : état des lieux par identifiant de zone (Familles et Zones V1 :
+// renommer une zone ne sort aucun article du périmètre) ; sinon ancien
+// périmètre par libellé, et « Tous les produits ».
 function inScope(check, product) {
+  if (typeof check.zoneId === "string" && check.zoneId) return effectiveZoneId(product) === check.zoneId;
   if (check.location === ALL_LOCATIONS) return true;
   return String(product.location || "") === String(check.location || "");
 }
@@ -111,6 +125,7 @@ async function _writeLines(db, tx, checkRef, check, lines, actor, now) {
     if (need > 0) toOrder++;
     tx.set(checkRef.collection("items").doc(line.productId), {
       productId: line.productId, productName: p.name || "", reference: p.ref || "", location: p.location || "",
+      ...(p.zoneId ? { zoneId: String(p.zoneId) } : {}),
       countedQty: counted, minQty: toQty(p.minQty), maxQty: max, qtyToOrder: need,
       status: need > 0 ? (counted <= 0 ? "rupture" : "a_commander") : "optimal",
     });
@@ -119,6 +134,7 @@ async function _writeLines(db, tx, checkRef, check, lines, actor, now) {
       movements++;
       tx.set(db.collection("stock_movements").doc(checkRef.id + "_" + line.productId), {
         productId: line.productId, productName: p.name || "", location: p.location || "",
+        ...(p.zoneId ? { zoneId: String(p.zoneId) } : {}),
         type: "inventaire", qtyBefore: before, qtyAfter: counted, delta: counted - before, reason: "",
         checkId: checkRef.id, byName: actor.name, byUserId: actor.userId, at: now,
       });
@@ -291,6 +307,7 @@ async function resolveActor(db, ctx, assertPinSession) {
 
 module.exports = {
   commit, resolveActor, parseCounts, StockCheckError, CHUNK, MAX_LINES, LEASE_MS, ALL_LOCATIONS,
+  ZONE_UNDEF_ID, inScope, effectiveZoneId,
   // Tests uniquement : rejouer une exécution avec un ancien verrou (exécution expirée).
   _internals: { runChunks: _runChunks },
 };
