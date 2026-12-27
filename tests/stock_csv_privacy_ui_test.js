@@ -152,8 +152,10 @@ function parseCsv(t) {
 
   // Réception physique puis clôture sans stock, par l'Administrateur.
   if (newOrder) {
+    // Commande retrouvée par son identifiant (indépendant de l'auteur enregistré).
+    await ev((id) => { window.__admOrderId = id; }, newOrder.id);
     await asAdmin(async () => {
-      const o = (await window.__mockDb.collection('orders').get()).docs.map(d => Object.assign({ id: d.id }, d.data())).find(x => x.user === 'Administrateur');
+      const o = (await window.__mockDb.collection('orders').get()).docs.map(d => Object.assign({ id: d.id }, d.data())).find(x => x.id === window.__admOrderId);
       const pid = o.items[0].id;
       const lines = {}; lines[pid] = 1;
       await MX.DB.receiveOrder(o.id, lines, false, o.number);
@@ -165,7 +167,7 @@ function parseCsv(t) {
     ok('D.7 Réception physique : reçu « by » = « Administrateur », réception en cours effacée', r1.by === 'Administrateur' && r1.kind === 'physical' && !o2.receiving, { r1, receiving: o2.receiving });
     ok('D.8 Mouvement de réception : byName « Administrateur »', rm.length === 1 && rm[0] === 'Administrateur', rm);
     await asAdmin(async () => {
-      const o = (await window.__mockDb.collection('orders').get()).docs.map(d => Object.assign({ id: d.id }, d.data())).find(x => x.user === 'Administrateur');
+      const o = (await window.__mockDb.collection('orders').get()).docs.map(d => Object.assign({ id: d.id }, d.data())).find(x => x.id === window.__admOrderId);
       await MX.DB.closeOrderWithoutStock(o.id);
     });
     await wait(300);
