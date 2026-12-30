@@ -12,6 +12,8 @@
 //   F. doute = question : aucune réponse précochée (suppression faite avec une
 //      ancienne version, copie sans identité), contrôles par défaut arrêtés
 //      durablement et rétablis ;
+//   G. « Dupliquer » : contrôles en double jamais fusionnés, occurrences de
+//      tâches récurrentes ni copiées ni effacées, nombre annoncé exact ;
 //   B. changement de compte : la vue choisie, le filtre et les états
 //      temporaires de la vue simplifiée ne passent jamais d'un compte à l'autre.
 // tests/mock-firebase.js (aucun réseau, aucune donnée réelle).
@@ -782,7 +784,71 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   await Promise.all([e6(), e7(), e8(), e9()]);
   await Promise.all([f1(), f2(), f3()]);
   await Promise.all([f4(), f5(), f6()]);
-  ok('E.37 Aucune erreur JavaScript (sections E et F)', allErrs.every(e => e.length === 0), allErrs.flat().slice(0, 3));
+
+  // ════════ G. CONTRÔLES EN DOUBLE, OCCURRENCES RÉCURRENTES ════════
+  const EPI = 'Contrôle stock EPI';
+  const epi = w => named(w, EPI).map(d => (d.dayId || '-') + ':' + String(d.assignedTo || '-')).sort().join(' ');
+  const g1 = async () => { // Doubles DIFFÉRENTS : deux tâches
+    const p = await scene(Object.assign({ K: hebdo(EPI, N[0], { category: 'stock', isDefault: true, dayId: 'mardi', assignedTo: ['Kevin'] }), B: hebdo(EPI, N[0], { category: 'stock', isDefault: true, assignedTo: ['Bryan'] }) }, defauts(N[0])));
+    const src = JSON.stringify((await weekDocs(p, N[0])).docs);
+    await toasts(p); await dupl(p, { 'or-wdup-assign': true });
+    let w = await weekDocs(p, N[1]), t = await toasts(p);
+    ok('G.1 Même contrôle trois fois, affectations différentes : tous copiés, affectations et jours conservés', (await carryDlg(p)) === null && w.n === 8 && epi(w) === '-:- -:Bryan mardi:Kevin', epi(w));
+    ok('G.2 Nombre annoncé = nombre copié', t.length === 1 && /✓ — 8 tâches copiées$/.test(t[0][0]), t);
+    ok('G.3 Identités distinctes, semaine copiée intacte', new Set(named(w, EPI).map(d => d.seedRoot || 'd' + d.defaultKey)).size === 3 && JSON.stringify((await weekDocs(p, N[0])).docs) === src);
+    await dupl(p, { 'or-wdup-assign': true }); t = await toasts(p);
+    ok('G.4 Dupliquer de nouveau : aucun ajout, « 8 déjà présentes »', (await weekDocs(p, N[1])).n === 8 && t.length === 1 && !/✓/.test(t[0][0]) && /8 déjà présentes/.test(t[0][0]), t);
+    await go(p, N[1]); await dupl(p, { 'or-wdup-assign': true });
+    ok('G.5 Copie de la copie : toujours les trois', epi(await weekDocs(p, N[2])) === '-:- -:Bryan mardi:Kevin', epi(await weekDocs(p, N[2])));
+  };
+  const g2 = async () => { // Doubles IDENTIQUES : question
+    const p = await scene(Object.assign({ K: hebdo(EPI, N[0], { category: 'stock', isDefault: true, assignedTo: null }) }, defauts(N[0])));
+    const before = await snapshot(p);
+    await dupl(p); let dlg = await carryDlg(p);
+    ok('G.6 Double strictement identique : question, rien d\'écrit', !!dlg && dlg.items.length === 1 && !dlg.items[0].on && /à l'identique/.test(dlg.items[0].label) && sameSnap(before, await snapshot(p)), dlg);
+    await toasts(p); await answer(p, '*'); await clickModal(p, 'Dupliquer');
+    let t = await toasts(p);
+    ok('G.7 « Ne pas ajouter » : 6 copies, refus annoncé', (await weekDocs(p, N[1])).n === 6 && /6 tâches copiées \(1 non copiée selon votre choix\)/.test(t[0][0]), t);
+    await dupl(p); await answer(p); await clickModal(p, 'Dupliquer'); t = await toasts(p);
+    ok('G.8 « Ajouter » ensuite : le double est copié, les autres pas recopiées', (await weekDocs(p, N[1])).n === 7 && /1 tâche copiée \(6 déjà présentes\)/.test(t[0][0]), t);
+  };
+  const g3 = async () => { // Initialisation depuis une semaine contenant un double
+    const p = await scene(Object.assign({ K: hebdo(EPI, N[0], { category: 'stock', isDefault: true, dayId: 'mardi', assignedTo: ['Kevin'] }) }, defauts(N[0])));
+    await launch(p); const dlg = await carryDlg(p);
+    ok('G.9 Lancer : le double affecté est demandé, jamais ignoré en silence', !!dlg && dlg.items.length === 1 && /plusieurs fois/.test(dlg.items[0].label) && /Kevin/.test(dlg.items[0].label), dlg);
+    await answer(p); await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[1]);
+    ok('G.10 « Ajouter » : contrôle créé ET tâche de Kevin reportée', w.n === 7 && named(w, EPI).some(d => String(d.assignedTo) === 'Kevin'), titles(w));
+  };
+  const g4 = async () => { // Occurrences d'une tâche récurrente
+    const days = await page.evaluate(() => { const d = new Date(); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return [0, 1, 2, 3, 7, 8].map(i => { const x = new Date(d); x.setDate(d.getDate() + i); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); }); });
+    const serie = hebdo('Tour quotidien', N[0], { type: 'unique', dayId: 'lundi', recurrence: 'daily', recurDays: null, recurMonthly: null, recurStart: null, recurEnd: null });
+    const p = await scene(Object.assign({ O: serie, FIN: hebdo('Série terminée', N[0], { type: 'unique', dayId: 'mardi', recurrence: 'daily', recurStart: null, recurEnd: days[2] }), V: hebdo('Visite', N[0], { type: 'unique', dayId: 'lundi' }), H: hebdo('Ronde', N[0]) }, defauts(N[0])));
+    const cards = () => p.evaluate(() => MX.Pages.OrgResp._simpleApi().allPlanItems().filter(t => t.title === 'Tour quotidien').map(t => t.dayId).sort().join());
+    await dupl(p); let w = await weekDocs(p, N[1]);
+    const avant = titles(w);
+    ok('G.11 Avant validation : hebdomadaires, ponctuelle et série terminée copiées ; série active non copiée en plus de ses occurrences', w.n === 9 && named(w, 'Tour quotidien').length === 0 && named(w, 'Visite')[0].type === 'unique' && named(w, 'Ronde')[0].type === 'hebdomadaire' && named(w, 'Série terminée').length === 1, avant);
+    await p.evaluate(async wk => { for (const d of (await db.collection('org_tasks').where('weekKey', '==', wk).get()).docs) await db.collection('org_tasks').doc(d.id).delete(); }, N[1]);
+    await p.evaluate(async d => { await MX.Pages.OrgResp._quickValidate('O__occ_' + d[1]); await MX.Pages.OrgResp._quickValidate('O__occ_' + d[0]); }, days);
+    await p.evaluate(async ({ d, wk }) => {
+      await db.collection('org_tasks').doc('O_occ_' + d[2]).set({ seriesId: 'O', occurrenceDate: d[2], weekKey: wk, isException: true, deleted: false, title: 'Tour modifié', description: '', assignedTo: ['Kevin'], dayId: 'mercredi' });
+      await db.collection('org_tasks').doc('O_occ_' + d[3]).set({ seriesId: 'O', occurrenceDate: d[3], weekKey: wk, isException: true, deleted: true });
+    }, { d: days, wk: N[0] });
+    await wait(p, 300);
+    const src = JSON.stringify((await weekDocs(p, N[0])).docs);
+    await toasts(p); await dupl(p); w = await weekDocs(p, N[1]); const t = await toasts(p);
+    ok('G.12 Occurrences validées, modifiée et supprimée : duplication réussie, même résultat qu\'avant validation', JSON.stringify(titles(w)) === JSON.stringify(avant) && w.docs.every(d => !d.isException) && named(w, 'Tour modifié').length === 0, { t, w: titles(w) });
+    ok('G.13 Message exact : 9 copiées, 1 récurrente déjà générée', t.length === 1 && !t[0][1] && /9 tâches copiées \(1 récurrente, déjà générée automatiquement\)/.test(t[0][0]), t);
+    ok('G.14 Historique de validation et série strictement inchangés', JSON.stringify((await weekDocs(p, N[0])).docs) === src && (await weekDocs(p, N[0])).docs.filter(d => d.isException && d.done).length === 2);
+    await go(p, N[1]);
+    ok('G.15 Semaine suivante : une seule carte par jour pour la série', (await cards()).split(',').length === 7 && new Set((await cards()).split(',')).size === 7, await cards());
+    await p.evaluate(d => MX.Pages.OrgResp._quickValidate('O__occ_' + d), days[5]); await wait(p, 200);
+    await p.evaluate(async wk => { await db.collection('org_tasks').doc('O2').set({ title: 'Autre série', type: 'unique', isDefault: false, weekKey: wk, dayId: 'jeudi', recurrence: 'weekly', recurDays: ['jeudi'], done: false, status: 'todo', order: 3 }); }, N[1]);
+    await go(p, N[0]); await dupl(p, { 'or-wdup-replace': true }); w = await weekDocs(p, N[1]);
+    ok('G.16 « Remplacer » : validations d\'occurrences et séries récurrentes de la destination conservées', w.docs.filter(d => d.isException && d.done && d.occurrenceDate === days[5]).length === 1 && w.docs.some(d => d._id === 'O2') && w.n === 11, titles(w));
+  };
+  await Promise.all([g1(), g2(), g3(), g4()]);
+  ok('E.37 Aucune erreur JavaScript (sections E à G)', allErrs.every(e => e.length === 0), allErrs.flat().slice(0, 3));
 
   const real = errors.filter(e => !/INTERNAL ASSERTION FAILED/.test(e));
   ok('Z.1 Aucune erreur JavaScript de la page', real.length === 0, real.slice(0, 3));

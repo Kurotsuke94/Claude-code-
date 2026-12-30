@@ -83,6 +83,7 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
       }
       if (u.hostname.endsWith('googleapis.com')) return route.abort();
       if (u.host === '127.0.0.1:' + PORT && u.pathname === '/assets/js/firebase-config.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: fs.readFileSync(path.join(ROOT, 'assets/js/firebase-config.js'), 'utf8').split('maintix-c9dbd').join(PROJECT) });
+      if (p.mute && u.port === '8090') { p.mute.push(route); return; }
       if (p.net && isWrite(req)) return p.net(route);
       return route.continue();
     });
@@ -167,7 +168,7 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
       ok('5.1 Double clic sur « Dupliquer » (' + ROUNDS + ' fois) : 7 tâches', n.length === 0, n);
       await show(P[0], S0); await openDup(P[0]); await btn(P[0], 'Dupliquer');
       const t = await toasts(P[0]);
-      ok('5.2 Dupliquer de nouveau : rien ajouté, aucun faux succès', (await week(S1)).length === 7 && good(t) && !success(t) && /déjà présentes/.test(t[0][0]), t);
+      ok('5.2 Dupliquer de nouveau : rien ajouté, aucun faux succès', (await week(S1)).length === 7 && good(t) && !success(t) && /7 déjà présentes/.test(t[0][0]), t);
     },
     6: async () => {
       const p = P[0], before = async () => { await setAll(MIXED()); await show(p, S0); await openDup(p); };
@@ -232,6 +233,55 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
       const t = await toasts(P[0]); free(P);
       ok('10.3 Clôturée par un autre appareil PENDANT la duplication : aucune écriture', (await week(S1)).length === 0 && JSON.stringify(await cfg(S1)) === JSON.stringify(closed[S1]) && !success(t), { n: (await week(S1)).length, t });
     },
+  };
+  // Contrôle présent deux fois (affectations différentes) : 7 tâches, dont deux « EPI ».
+  const TWICE = () => { const d = MIXED(); delete d.V2; d.K = task(DEF[2].split('|')[0], { category: 'stock', isDefault: true, dayId: 'mardi', assignedTo: ['Kevin'] }); return d; };
+  T[11] = async () => {
+    await race('11.1 Contrôle en double, deux « Dupliquer » en même temps', P.slice(0, 2), TWICE, [S0, S0], ['dup', 'dup'], want(TWICE()), async () => { const k = (await week(S1)).filter(d => d.dayId === 'mardi'); return k.length === 1 && String(k[0].assignedTo) === 'Kevin' ? null : k; });
+    await race('11.2 … trois en même temps', P, TWICE, [S0, S0, S0], ['dup', 'dup', 'dup'], want(TWICE()));
+    const same = {}; for (let i = 0; i < 500; i++) same['b' + i] = task('Ronde', { type: 'unique', dayId: 'lundi', order: i });
+    await setAll(same); await show(P[0], S0); await openDup(P[0]); await btn(P[0], 'Dupliquer'); const t = await toasts(P[0], 60000);
+    ok('11.3 500 tâches de même titre : toutes copiées, sans question en cours de route, nombre exact', (await week(S1)).length === 500 && /500 tâches copiées/.test(JSON.stringify(t)), { n: (await week(S1)).length, t });
+  };
+  T[12] = async () => { // Réseau MUET : ni réponse, ni erreur
+    const p = P[0]; let held = [];
+    for (const late of [false, true]) {
+      await setAll(MIXED()); await show(p, S0); await openDup(p); held = []; p.net = r => { held.push(r); };
+      const t0 = Date.now(); await btn(p, 'Dupliquer'); const t = await toasts(p, 40000); const s = Math.round((Date.now() - t0) / 1000);
+      ok('12.' + (late ? 4 : 1) + ' Réseau muet : abandon annoncé en moins de 30 s, aucun succès', t.length === 1 && t[0][1] && /pas de réponse du réseau/.test(t[0][0]) && s < 30 && (await week(S1)).length === 0, { s, t });
+      free(P);
+      if (!late) {
+        await openDup(p); await btn(p, 'Dupliquer'); const u = await toasts(p, 40000);
+        ok('12.2 Relance SANS recharger la page : 7 tâches copiées', (await week(S1)).length === 7 && success(u) && /7 tâches copiées/.test(u[0][0]), u);
+        const pre = canon(await week(S1)); const st = await Promise.all(held.map(r => r.fetch().then(x => x.status(), e => e.message))); await p.waitForTimeout(500);
+        ok('12.3 Première écriture arrivant au serveur APRÈS la relance : refusée, rien en double ni réécrit', st.length >= 1 && st.every(x => x >= 400) && (await week(S1)).length === 7 && canon(await week(S1)) === pre, { st });
+      } else {
+        const st = await Promise.all(held.map(r => r.fetch().then(x => x.status(), e => e.message))); const n = (await week(S1)).length;
+        await p.evaluate(() => { window.__t = []; }); await openDup(p); await btn(p, 'Dupliquer'); const u = await toasts(p, 40000);
+        ok('12.5 Première écriture aboutie tardivement, puis relance : toujours 7, message exact', st.every(x => x === 200) && n === 7 && (await week(S1)).length === 7 && good(u) && /7 déjà présentes/.test(u[0][0]), { st, n, u });
+      }
+    }
+    // TOUT le trafic Firestore muet (lectures comprises), puis réseau rétabli.
+    await setAll(MIXED()); await show(p, S0); await openDup(p); p.mute = []; await btn(p, 'Dupliquer');
+    const m = await toasts(p, 40000); const lost = p.mute; p.mute = null; await Promise.all(lost.map(r => r.abort('connectionreset').catch(() => {})));
+    ok('12.8 Trafic entièrement muet : erreur annoncée, rien d\'écrit', m.some(x => x[1] && /pas de réponse/.test(x[0])) && !success(m) && (await week(S1)).length === 0, m);
+    await p.evaluate(() => { window.__t = []; }); await openDup(p); await btn(p, 'Dupliquer'); const v = await toasts(p, 45000);
+    ok('12.9 … retour du réseau et relance sans recharger : 7 tâches', (await week(S1)).length === 7 && success(v), v);
+    await setAll(WEEKLY()); await show(p, S1); p.net = () => {}; await init(p); const t = await toasts(p, 40000); free(P);
+    ok('12.6 « Initialiser », réseau muet : erreur annoncée, bouton de nouveau actif', t.some(x => x[1] && /pas de réponse/.test(x[0])) && await p.evaluate(() => { const b = document.querySelector('.or-init-btn'); return !!b && !b.disabled; }), t);
+    await init(p); const u = await toasts(p, 40000);
+    ok('12.7 … relance sans recharger : 7 tâches', (await week(S1)).length === 7 && success(u), u);
+  };
+  T[13] = async () => { // Occurrence récurrente validée, vraies écritures
+    const make = () => Object.assign(MIXED(), { O: task('Tour quotidien', { type: 'unique', dayId: 'lundi', recurrence: 'daily', recurDays: null, recurMonthly: null, recurStart: null, recurEnd: null }) });
+    await setAll(make()); await show(P[0], S0); await P[0].waitForTimeout(500);
+    const id = await P[0].evaluate(() => MX.Pages.OrgResp._simpleApi().allPlanItems().find(t => t._recurOccurrence && t.dayId === 'mercredi').id);
+    await P[0].evaluate(i => MX.Pages.OrgResp._quickValidate(i), id); await toasts(P[0]);
+    const occ = (await week(S0)).filter(d => d.isException); const src = canon(await week(S0));
+    await Promise.all([show(P[0], S0), show(P[1], S0)]); await Promise.all(P.slice(0, 2).map(p => openDup(p))); barrier(P.slice(0, 2));
+    await Promise.all(P.slice(0, 2).map(p => btn(p, 'Dupliquer'))); const t = await Promise.all(P.slice(0, 2).map(p => toasts(p))); free(P);
+    ok('13.1 Occurrence validée, puis deux « Dupliquer » en même temps : 7 tâches, aucune erreur', occ.length === 1 && occ[0].done === true && JSON.stringify(names(await week(S1))) === JSON.stringify(want(MIXED())) && t.every(good), { occ: occ.length, n: (await week(S1)).length, t });
+    ok('13.2 Validation et série strictement inchangées', canon(await week(S0)) === src);
   };
   for (const k of Object.keys(T)) if (!ONLY.length || ONLY.includes(k)) await T[k]();
   ok('Z.1 Aucune erreur JavaScript', errs.length === 0, errs.slice(0, 3));
