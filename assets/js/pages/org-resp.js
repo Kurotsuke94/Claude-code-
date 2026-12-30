@@ -665,6 +665,25 @@
     return i >= 0 ? i : null;
   }
   function _taskKey(t) { const d = _defaultKey(t); return d === null ? 'c:' + _carryRoot(t) : 'd:' + d; }
+  // Racines des tâches hebdomadaires d'UNE semaine (id → racine). Même racine deux
+  // fois dans la semaine : deux tâches, la seconde (ordre des identifiants) reçoit
+  // une racine propre. Calcul commun à « Initialiser » et « Dupliquer » : deux
+  // appareils aboutissent toujours aux mêmes identifiants.
+  const _isWeekly = t => (t.type || 'hebdomadaire') === 'hebdomadaire';
+  function _weeklyRoots(docs) {
+    const roots = new Map(), used = new Set();
+    docs.filter(t => _isWeekly(t) && _defaultKey(t) === null).sort((a, b) => (a.id < b.id ? -1 : 1)).forEach(t => {
+      let root = _carryRoot(t);
+      if (used.has(root)) root += '__' + t.id;
+      used.add(root); roots.set(t.id, root);
+    });
+    return roots;
+  }
+  // État d'une semaine dont dépendent les décisions déjà prises : s'il a changé au
+  // moment d'écrire (autre appareil), tout est relu et recalculé.
+  // copyRev : incrémenté par chaque duplication vers la semaine.
+  const _weekStamp = cfg => JSON.stringify([cfg.copyRev || 0, !!cfg.seed, Object.keys(cfg.removed || {}).filter(k => cfg.removed[k]).sort()]);
+  const _MAX_RETRY = 20;
   // Copies des anciennes versions : aucun marqueur d'origine. Leur identité est
   // INCERTAINE : jamais fusionnées ni écartées d'office, la question est posée.
   function _isUnmarked(t) { return t.type === 'hebdomadaire' && !t.seedRoot && _defaultKey(t) === null; }
@@ -720,12 +739,10 @@
       ]);
       const docs = snap.docs.map(d => ({ ...d.data(), id: d.id }));
       const f    = _weekFacts(docs, cfgSnap.exists ? (cfgSnap.data() || {}) : {});
-      const here = new Set();
+      const roots = _weeklyRoots(docs);
       f.weekly.filter(t => t.isDefault === false && _defaultKey(t) === null).forEach(t => {
-        let root = _carryRoot(t);
-        if (seen.has('c:' + root)) return;
-        if (here.has(root)) root += '__' + t.id; // même racine deux fois dans la semaine : deux tâches
-        here.add(root);
+        const root = roots.get(t.id);
+        if (seen.has('c:' + _carryRoot(t)) || seen.has('c:' + root)) return;
         list.push({ t, root, key: 'c:' + root, from: wk, far: i > 0, twin: newer.find(n => _maybeSame(n.t, t)) || null });
       });
       defs.forEach((d, k) => {
@@ -748,14 +765,14 @@
   // decision (réponses du responsable à _askCarry) : { shown, keep, limitOk } —
   // identités demandées, identités à ajouter, limite acceptée. Tant qu'une
   // question reste sans réponse, rien n'est écrit et « confirm » est rendu.
-  async function _seedWeekOnce(weekKey, decision) {
+  async function _seedWeekOnce(weekKey, decision, tries) {
     if (!weekKey || _isPastWeek(weekKey)) return { status: 'closed', added: 0 };
     try {
       const cfgRef = db.collection('org_config').doc(weekKey);
-      const [weekSnap, cfg0Snap] = await Promise.all([
-        db.collection('org_tasks').where('weekKey', '==', weekKey).get({ source: 'server' }),
-        cfgRef.get({ source: 'server' }),
-      ]);
+      // Configuration AVANT les tâches : une duplication intercalée change
+      // forcément l'état relu dans la transaction.
+      const cfg0Snap = await cfgRef.get({ source: 'server' });
+      const weekSnap = await db.collection('org_tasks').where('weekKey', '==', weekKey).get({ source: 'server' });
       const existing = weekSnap.docs.map(d => ({ ...d.data(), id: d.id }));
       const cfg0     = cfg0Snap.exists ? (cfg0Snap.data() || {}) : {};
       if (_isWeekClosedCfg(cfg0)) return { status: 'closed', added: 0 };
@@ -818,13 +835,14 @@
         } });
       });
       const skipped0 = DEFAULT_ORG_TASKS.length + carry.list.length - plan.length;
-      return await db.runTransaction(async tx => {
+      const res = await db.runTransaction(async tx => {
         // Toutes les lectures AVANT toute écriture.
         const cfgSnap = await tx.get(cfgRef);
         const snaps   = await Promise.all(plan.map(p => tx.get(db.collection('org_tasks').doc(p.id))));
         const cfg = cfgSnap.exists ? (cfgSnap.data() || {}) : {};
         if (_isWeekClosedCfg(cfg)) return { status: 'closed', added: 0 };
         if (cfg.seed) return { status: 'already', added: 0 };
+        if (_weekStamp(cfg) !== _weekStamp(cfg0)) return { status: 'stale' };
         const todo = plan.filter((p, i) => !snaps[i].exists && !(cfg.removed || {})[p.key]);
         const removed = {};
         stopped.forEach(i => { removed['d:' + i] = { title: DEFAULT_ORG_TASKS[i].title, legacy: false, stopped: true, by: name }; });
@@ -838,6 +856,9 @@
         todo.forEach(p => tx.set(db.collection('org_tasks').doc(p.id), p.data));
         return { status: 'seeded', added: todo.length, stopped: stopped.length };
       });
+      if (res.status !== 'stale') return res;
+      if ((tries || 0) >= _MAX_RETRY) throw new Error('semaine modifiée en même temps par un autre appareil, réessayez');
+      return await _seedWeekOnce(weekKey, decision, (tries || 0) + 1);
     } catch(e) { console.warn('[OrgResp] seed:', e.message); return { status: 'error', added: 0, error: e.message }; }
   }
   function _defaultDoc(i, weekKey, name) {
@@ -2497,99 +2518,148 @@
     });
   }
 
+  // Une duplication à la fois par semaine de destination sur l'appareil (double
+  // clic). La garantie entre appareils vient de _duplicateWeek, pas d'ici.
+  const _dupRuns = {};
   // decision : { opts, shown, keep } — réponses aux tâches d'identité incertaine.
   async function _doDuplicateWeek(nextKey, decision) {
+    if (_dupRuns[nextKey]) return;
     const on   = id => !!document.getElementById(id)?.checked;
     const opts = decision ? decision.opts : { srcKey: _weekKey, copyTasks: on('or-wdup-tasks'), copyKanban: on('or-wdup-kanban'), copyAssign: on('or-wdup-assign'), replace: on('or-wdup-replace') };
-    const { srcKey, copyTasks, copyKanban, copyAssign, replace } = opts;
-    if (_weekKey !== srcKey) return MX.toast('Semaine affichée modifiée : duplication annulée', true);
+    const label = _weekLabel(nextKey);
     MX.closeModal();
+    _dupRuns[nextKey] = true;
     MX.syncStart();
     try {
-      const name = _currentUserName();
-
-      // Fetch next week existing
-      const [nextSnap, nextCfg] = await Promise.all([
-        db.collection('org_tasks').where('weekKey', '==', nextKey).get(),
-        db.collection('org_config').doc(nextKey).get(),
-      ]);
-      const nextExisting = nextSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-      const nextGone     = replace || !nextCfg.exists ? {} : ((nextCfg.data() || {}).removed || {});
-
-      const toDelete = replace ? nextExisting : [];
-      const toCopy   = _tasks.filter(t => {
-        if (t.archivedFromActive) return false;
-        if (t.dayId && copyTasks) return true;
-        if (!t.dayId && copyKanban) return true;
-        return false;
-      });
-
-      // Déjà présente ? Seule une identité CERTAINE évite la copie : même tâche
-      // hebdomadaire (_taskKey) ou ponctuelle déjà copiée (copiedFrom). Même titre
-      // sans identité certaine, ou tâche supprimée de la destination : le
-      // responsable décide, rien n'est écarté ni recréé d'office.
-      const isWeekly  = t => (t.type || 'hebdomadaire') === 'hebdomadaire';
-      const kept      = replace ? [] : nextExisting;
-      const existKeys = new Set(kept.map(_taskKey));
-      const already   = t => isWeekly(t) ? existKeys.has(_taskKey(t)) : kept.some(k => k.copiedFrom === t.id);
-      const wasGone   = t => isWeekly(t) && !!nextGone[_taskKey(t)];
-      const unsure    = t => !already(t) && (wasGone(t) || kept.some(k => isWeekly(k) === isWeekly(t) && (isWeekly(t) ? _maybeSame(k, t) : _normTitle(k.title) === _normTitle(t.title))));
-      const asks      = toCopy.filter(unsure);
-      if (asks.some(t => !decision || !decision.shown.includes(t.id))) {
-        MX.syncEnd();
+      const r = await _duplicateWeek(nextKey, opts, decision);
+      MX.syncEnd();
+      if (r.status === 'closed') return MX.toast('Semaine clôturée : aucune tâche copiée vers ' + label, true);
+      if (r.status === 'confirm') {
         return _askTasks({
-          title: 'Tâches à confirmer avant duplication', sub: _weekLabel(nextKey), okLabel: 'Dupliquer',
-          items: asks.map(t => ({ key: t.id, t, why: wasGone(t) ? 'Supprimée de la semaine de destination. L\'ajouter de nouveau ?'
+          title: 'Tâches à confirmer avant duplication', sub: label, okLabel: 'Dupliquer',
+          items: r.asks.map(x => ({ key: x.t.id, t: x.t, why: x.gone ? 'Supprimée de la semaine de destination. L\'ajouter de nouveau ?'
               : 'Une tâche de même titre existe déjà dans la semaine de destination : la même tâche, ou une autre ?',
-            info: [(MX.DAYS.find(d => d.id === t.dayId) || {}).l].concat(t.assignedTo || []).filter(Boolean).join(' · ') })),
+            info: [(MX.DAYS.find(d => d.id === x.t.dayId) || {}).l].concat(x.t.assignedTo || []).filter(Boolean).join(' · ') })),
           onOk: (shown, keep) => _doDuplicateWeek(nextKey, { opts, shown, keep }),
           onCancel: () => MX.toast('Duplication annulée : aucune tâche copiée', true),
         });
       }
-      const refused = new Set(decision ? decision.shown.filter(id => !decision.keep.includes(id)) : []);
-
-      // Batch (split at 499)
-      const ops = [...toDelete.map(t => ({ type: 'del', id: t.id })),
-                   ...toCopy.map((t, i) => ({ type: 'set', t, i }))];
-
-      for (let chunk = 0; chunk < ops.length; chunk += 490) {
-        const batch = db.batch();
-        if (chunk === 0) _traceRemoved(batch, nextKey, toDelete);
-        ops.slice(chunk, chunk + 490).forEach(op => {
-          if (op.type === 'del') {
-            batch.delete(db.collection('org_tasks').doc(op.id));
-          } else {
-            const t = op.t;
-            if (already(t) || refused.has(t.id)) return;
-            const dk = _defaultKey(t);
-            batch.set(db.collection('org_tasks').doc(), {
-              title: t.title, description: t.description || '',
-              category: t.category || 'autre', type: t.type || 'hebdomadaire',
-              priority: t.priority || 'normale',
-              assignedTo: copyAssign ? (t.assignedTo || null) : null,
-              weekKey: nextKey,
-              dayId:  t.dayId || null,
-              slot:   t.slot  || null,
-              done: false, status: 'todo',
-              doneBy: null, doneAt: null, comment: null,
-              archivedFromActive: false, isDefault: false,
-              createdBy: name, createdAt: FV.serverTimestamp(),
-              order: (nextExisting.length + op.i),
-              ...(!isWeekly(t) ? { copiedFrom: t.id } : dk !== null ? { defaultKey: dk }
-                : { seedRoot: _carryRoot(t), ...(_lookalike(t) !== null ? { idUnsure: true } : {}) }),
-            });
-          }
-        });
-        await batch.commit();
-      }
-
+      if (!r.copied && !r.deleted) return MX.toast('Aucune tâche ajoutée vers ' + label + (r.refused ? ', selon vos choix' : r.source ? ' : tâches déjà présentes' : ' : aucune tâche à copier'));
       db.collection('admin_journal').add({
-        action: 'duplicate_week', by: name, at: FV.serverTimestamp(),
-        from: _weekKey, to: nextKey, count: toCopy.length,
+        action: 'duplicate_week', by: _currentUserName(), at: FV.serverTimestamp(),
+        from: opts.srcKey, to: nextKey, count: r.copied,
       }).catch(() => {});
-      MX.syncEnd();
-      MX.toast('Semaine dupliquée vers ' + _weekLabel(nextKey) + ' ✓');
+      MX.toast('Semaine dupliquée vers ' + label + ' ✓');
     } catch(e) { MX.syncFail(); MX.toast('Erreur: ' + e.message, true); }
+    finally { delete _dupRuns[nextKey]; }
+  }
+  // Copie ATOMIQUE et idempotente, quel que soit le nombre d'appareils :
+  //   • identifiants déterministes, communs avec l'initialisation pour les tâches
+  //     hebdomadaires (seed_{semaine}_…) ; ponctuelles : dup_{semaine}_{origine} ;
+  //   • chaque identifiant est relu DANS la transaction : une tâche présente n'est
+  //     jamais réécrite (sauf « Remplacer », demandé explicitement) ;
+  //   • la configuration de la semaine est lue ET écrite (copyRev) dans la même
+  //     transaction : une duplication ou une initialisation simultanée oblige à
+  //     tout relire et recalculer, questions comprises ;
+  //   • semaine clôturée : aucune écriture.
+  // Au-delà de DUP_CHUNK opérations, plusieurs transactions successives : une
+  // interruption se reprend en relançant, sans doublon.
+  const DUP_CHUNK = 450;
+  async function _duplicateWeek(nextKey, opts, decision) {
+    const { srcKey, copyTasks, copyKanban, copyAssign, replace } = opts;
+    const col = db.collection('org_tasks'), cfgRef = db.collection('org_config').doc(nextKey);
+    const name = _currentUserName(), written = new Set();
+    let copied = 0, deleted = 0, stale = 0;
+    const read = async wk => (await col.where('weekKey', '==', wk).get({ source: 'server' })).docs.map(d => ({ ...d.data(), id: d.id }));
+    for (;;) {
+      // Configuration AVANT les tâches (voir _seedWeekOnce).
+      const cfg0Snap = await cfgRef.get({ source: 'server' });
+      const cfg0 = cfg0Snap.exists ? (cfg0Snap.data() || {}) : {};
+      if (_isWeekClosedCfg(cfg0)) return { status: 'closed' };
+      const [source, nextExisting] = await Promise.all([read(srcKey), read(nextKey)]);
+      source.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || (a.id < b.id ? -1 : 1));
+
+      const roots = _weeklyRoots(source), ids = new Set();
+      const plan = source.filter(t => !t.archivedFromActive && (t.dayId ? copyTasks : copyKanban)).map((t, i) => {
+        const weekly = _isWeekly(t), dk = weekly ? _defaultKey(t) : null, root = roots.get(t.id);
+        const key = dk !== null ? 'd:' + dk : weekly ? 'c:' + root : null;
+        const id  = dk !== null ? `seed_${nextKey}_d${dk}` : weekly ? `seed_${nextKey}_c_${root}`
+          : `dup_${nextKey}_${String(t.id).replace(/^(?:dup_\d{4}_W\d{2}_)+/, '')}`;
+        return { t, i, dk, weekly, root, key, id };
+      }).filter(x => !ids.has(x.id) && ids.add(x.id)); // même contrôle par défaut deux fois : une copie
+
+      // Déjà présente ? Seule une identité CERTAINE évite la copie : même tâche
+      // hebdomadaire (key) ou ponctuelle déjà copiée (copiedFrom). Même titre
+      // sans identité certaine, ou tâche supprimée de la destination : le
+      // responsable décide, rien n'est écarté ni recréé d'office.
+      const kept      = replace ? [] : nextExisting;
+      const gone      = replace ? {} : (cfg0.removed || {});
+      const existKeys = new Set(kept.map(_taskKey)), existIds = new Set(kept.map(k => k.id));
+      const already   = x => x.weekly ? existKeys.has(x.key) : existIds.has(x.id) || kept.some(k => k.copiedFrom === x.t.id);
+      const wasGone   = x => x.weekly && !!gone[x.key];
+      const unsure    = x => !written.has(x.id) && !already(x) && (wasGone(x) || kept.some(k => _isWeekly(k) === x.weekly && (x.weekly ? _maybeSame(k, x.t) : _normTitle(k.title) === _normTitle(x.t.title))));
+      const asks      = plan.filter(unsure);
+      const dec       = decision || { shown: [], keep: [] };
+      if (asks.some(x => !dec.shown.includes(x.t.id))) return { status: 'confirm', asks: asks.map(x => ({ t: x.t, gone: wasGone(x) })) };
+      const refused = x => dec.shown.includes(x.t.id) && !dec.keep.includes(x.t.id);
+
+      const keys = new Set(plan.map(x => x.key));
+      const dels = (replace ? nextExisting.filter(t => !ids.has(t.id) && !written.has(t.id)) : []).slice(0, DUP_CHUNK);
+      const sets = plan.filter(x => !written.has(x.id) && !already(x) && !refused(x)).slice(0, DUP_CHUNK - dels.length);
+      const end  = { status: 'done', copied, deleted, source: plan.length, refused: plan.some(refused) };
+      if (!dels.length && !sets.length) return end;
+
+      const res = await db.runTransaction(async tx => {
+        // Toutes les lectures AVANT toute écriture.
+        const cfgSnap = await tx.get(cfgRef);
+        const cfg = cfgSnap.exists ? (cfgSnap.data() || {}) : {};
+        if (_isWeekClosedCfg(cfg)) return { status: 'closed' };
+        if (_weekStamp(cfg) !== _weekStamp(cfg0)) return { status: 'stale' };
+        // Identifiant libre, ou null si la tâche est déjà là. Occupé par une AUTRE
+        // tâche : jamais écrasée, identifiant voisin (lui aussi déterministe).
+        const slot = async x => {
+          for (let id = x.id; ; id += '_b') {
+            const snap = await tx.get(col.doc(id));
+            if (!snap.exists) return id;
+            const cur = { ...snap.data(), id };
+            if (cur.weekKey === nextKey && replace) return id;
+            if (cur.weekKey === nextKey && (x.weekly ? _taskKey(cur) === x.key : !!cur.copiedFrom)) return null;
+          }
+        };
+        const free = await Promise.all(sets.map(slot));
+        dels.forEach(t => tx.delete(col.doc(t.id)));
+        _traceRemoved(tx, nextKey, dels.filter(t => !keys.has(_taskKey(t))));
+        sets.forEach((x, n) => {
+          if (!free[n]) return;
+          const t = x.t;
+          tx.set(col.doc(free[n]), {
+            title: t.title, description: t.description || '',
+            category: t.category || 'autre', type: t.type || 'hebdomadaire',
+            priority: t.priority || 'normale',
+            assignedTo: copyAssign ? (t.assignedTo || null) : null,
+            weekKey: nextKey,
+            dayId:  t.dayId || null,
+            slot:   t.slot  || null,
+            done: false, status: 'todo',
+            doneBy: null, doneAt: null, comment: null,
+            archivedFromActive: false, isDefault: false,
+            createdBy: name, createdAt: FV.serverTimestamp(),
+            order: (nextExisting.length + x.i),
+            ...(!x.weekly ? { copiedFrom: t.id } : x.dk !== null ? { defaultKey: x.dk }
+              : { seedRoot: x.root, ...(_lookalike(t) !== null ? { idUnsure: true } : {}) }),
+          });
+        });
+        tx.set(cfgRef, { copyRev: (cfg.copyRev || 0) + 1 }, { merge: true });
+        return { status: 'done', copied: free.filter(Boolean).length };
+      });
+      if (res.status === 'closed') return res;
+      if (res.status === 'stale') {
+        if (++stale > _MAX_RETRY) throw new Error('semaine modifiée en même temps par un autre appareil, réessayez');
+        continue;
+      }
+      copied += res.copied; deleted += dels.length;
+      sets.forEach(x => written.add(x.id));
+    }
   }
 
   // ═══════════════════════════════════════════════════════
