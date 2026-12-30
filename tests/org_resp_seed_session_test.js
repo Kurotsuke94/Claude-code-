@@ -4,6 +4,8 @@
 //      initialisation explicite (« Initialiser la semaine », Lancer, Passer à
 //      la semaine suivante), idempotente, sans écraser ni dupliquer ; semaines
 //      passées / marquées intactes ; aucun affichage hors du module ;
+//   D. report hebdomadaire : semaines sautées, identifiants de longueur
+//      constante, aucun succès annoncé en cas d'échec ;
 //   B. changement de compte : la vue choisie, le filtre et les états
 //      temporaires de la vue simplifiée ne passent jamais d'un compte à l'autre.
 // tests/mock-firebase.js (aucun réseau, aucune donnée réelle).
@@ -221,7 +223,10 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const w2 = await weekDocs(page, K.p2);
   const p2After = w2.docs.filter(d => ['manP2a', 'manP2b', 'seed_' + K.p2 + '_d0'].indexOf(d._id) !== -1).map(d => JSON.stringify(d, Object.keys(d).sort())).sort();
   ok('A.19 Semaine préparée : tâches manuelles et affectations intactes, document homonyme NON écrasé', JSON.stringify(p2Before) === JSON.stringify(p2After), { avant: p2Before.length, apres: p2After.length });
-  const addedP2 = w2.ids.filter(id => ['manP2a', 'manP2b'].indexOf(id) === -1 && id !== 'seed_' + K.p2 + '_d0');
+  // S+1 n'a été que consultée : la tâche hebdomadaire vient de S, sans rupture.
+  const carriedP2 = 'seed_' + K.p2 + '_c_prevHebdo';
+  ok('A.20b Semaine intermédiaire non initialisée : report depuis la dernière semaine initialisée', w2.ids.indexOf(carriedP2) !== -1 && w2.cfg.seed.carried === 1 && w2.cfg.seed.from === K.c, w2.cfg && w2.cfg.seed);
+  const addedP2 = w2.ids.filter(id => id !== carriedP2).filter(id => ['manP2a', 'manP2b'].indexOf(id) === -1 && id !== 'seed_' + K.p2 + '_d0');
   ok('A.20 Semaine préparée : seules les tâches par défaut manquantes sont ajoutées (titre déjà présent et identifiant occupé ignorés)', addedP2.length === 4 && w2.defaults === 4 && addedP2.every(id => /^seed_.*_d[1-5]$/.test(id)) && w2.docs.filter(d => /stock epi/i.test(d.title)).length === 1, { ids: w2.ids, seed: w2.cfg && w2.cfg.seed });
   ok('A.21 Marqueur : tâches conservées et ignorées tracées', !!(w2.cfg && w2.cfg.seed && w2.cfg.seed.kept === 3 && w2.cfg.seed.skipped === 2 && w2.cfg.seed.defaults === 4), w2.cfg && w2.cfg.seed);
   await modalAction(page, '_doLaunchWeek', 'Lancer');                                       // → S+3 (marqueur présent)
@@ -336,6 +341,146 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     return { on, w: document.documentElement.scrollWidth };
   });
   ok('C.1 Mobile : après changement de compte, colonne À FAIRE seule visible, pas de débordement', JSON.stringify(mob.on) === '["todo"]' && mob.w <= 390, mob);
+
+  // ════════ D. REPORT HEBDOMADAIRE ET ÉCHECS ════════
+  const newPage = async () => {
+    const p = await (await browser.newContext({ serviceWorkers: 'block' })).newPage();
+    const errs = await boot(p, { width: 1280, height: 900 });
+    await p.evaluate(async wk => {
+      const hebdo = { type: 'hebdomadaire', isDefault: false, dayId: null, done: true, status: 'done', doneBy: 'Alban', createdBy: 'Alban' };
+      await db.collection('org_tasks').doc('H').set(Object.assign({}, hebdo, { title: 'Ronde hebdo', weekKey: wk, order: 1, assignedTo: ['Alban', 'Jordan'], priority: 'haute' }));
+      // Messages et état de synchronisation réellement émis.
+      window.__toasts = []; window.__sync = [];
+      const toast = MX.toast; MX.toast = function (m, e) { window.__toasts.push([String(m), !!e]); return toast.apply(this, arguments); };
+      ['syncStart', 'syncEnd', 'syncFail'].forEach(k => { const o = MX[k]; MX[k] = function () { window.__sync.push(k); return o.apply(this, arguments); }; });
+    }, K.m1);
+    await pinLogin(p, 'sophie', '9999');
+    await openOrgResp(p);
+    return { p, errs };
+  };
+  const weekly = (w, title) => w.docs.filter(d => d.isDefault === false && d.type === 'hebdomadaire' && (!title || d.title === title));
+  const go = async (p, wk) => { for (let i = 0; i < 80 && (await curWeek(p)) !== wk; i++) { await p.evaluate(t => MX.Pages.OrgResp[MX.Pages.OrgResp._simpleApi().weekKey < t ? '_nextWeek' : '_prevWeek'](), wk); await wait(p, 60); } await wait(p, 250); };
+  const resetLog = p => p.evaluate(() => { window.__toasts = []; window.__sync = []; });
+  const log = p => p.evaluate(() => ({ t: window.__toasts, s: window.__sync }));
+
+  const chain = async () => {
+    const { p, errs } = await newPage();
+    const src = await snapshot(p);
+    // Semaine en cours NON initialisée, puis Lancer.
+    await modalAction(p, '_doLaunchWeek', 'Lancer');
+    let w1 = await weekDocs(p, K.p1);
+    ok('D.1 Lancer depuis une semaine non initialisée : tâche hebdomadaire reportée, affectations et priorité conservées', w1.defaults === 6 && w1.n === 7 && weekly(w1).length === 1 && JSON.stringify(weekly(w1)[0].assignedTo) === '["Alban","Jordan"]' && weekly(w1)[0].priority === 'haute' && weekly(w1)[0].done === false && w1.cfg.seed.from === K.m1, w1.cfg && w1.cfg.seed);
+    ok('D.2 La semaine sautée n\'est pas initialisée à l\'insu du responsable', (await weekDocs(p, K.c)).n === 0);
+    const p1Snap = JSON.stringify(w1);
+    await go(p, K.c);
+    await p.evaluate(() => MX.Pages.OrgResp._initWeek()); await wait(p, 500);
+    const wc = await weekDocs(p, K.c); w1 = await weekDocs(p, K.p1);
+    ok('D.3 Semaine sautée initialisée ensuite : reportée une seule fois, semaine suivante inchangée', wc.n === 7 && weekly(wc).length === 1 && JSON.stringify(w1) === p1Snap, { n: wc.n });
+    // Trois semaines consécutives sautées (S+2 à S+4).
+    await go(p, K.p4);
+    await modalAction(p, '_doCloseWeek', 'Passer');
+    let w5b = await weekDocs(p, K.p5);
+    ok('D.4 Plusieurs semaines consécutives sautées : la chaîne reprend depuis S+1', weekly(w5b, 'Ronde hebdo').length === 1 && w5b.n === 7 && w5b.cfg.seed.from === K.p1, w5b.cfg && w5b.cfg.seed);
+    // Semaine sautée S+6 : tâches propres + même titre qu'en S+5.
+    await p.evaluate(async k => {
+      const h = { type: 'hebdomadaire', isDefault: false, dayId: null, done: false, status: 'todo', order: 2, createdBy: 'Kevin', priority: 'basse' };
+      await db.collection('org_tasks').doc('loc').set(Object.assign({}, h, { title: 'Hebdo locale', weekKey: k.p6, assignedTo: null }));
+      await db.collection('org_tasks').doc('newer').set(Object.assign({}, h, { title: 'Ronde hebdo', weekKey: k.p6, assignedTo: ['Kevin'] }));
+    }, K);
+    await go(p, K.p6);
+    await modalAction(p, '_doLaunchWeek', 'Lancer');
+    const w7b = await weekDocs(p, K.p7);
+    ok('D.5 Semaine sautée avec ses propres tâches : reportées, sans doublon, la version la plus récente l\'emporte', w7b.n === 8 && weekly(w7b, 'Hebdo locale').length === 1 && weekly(w7b, 'Ronde hebdo').length === 1 && JSON.stringify(weekly(w7b, 'Ronde hebdo')[0].assignedTo) === '["Kevin"]', w7b.ids);
+    // Suppression volontaire dans une semaine initialisée : respectée.
+    await p.evaluate(async id => { await db.collection('org_tasks').doc(id).delete(); }, weekly(w7b, 'Ronde hebdo')[0]._id);
+    await modalAction(p, '_doLaunchWeek', 'Lancer');
+    const w8b = await weekDocs(p, K.p8);
+    ok('D.6 Tâche supprimée d\'une semaine initialisée : ne réapparaît pas', weekly(w8b, 'Ronde hebdo').length === 0 && weekly(w8b, 'Hebdo locale').length === 1, w8b.ids);
+    const end = (await snapshot(p)).org_tasks;
+    ok('D.7 Tâche historique d\'origine strictement inchangée', src.org_tasks.every(x => end.indexOf(x) !== -1));
+    ok('D.8 Aucune erreur JavaScript (report)', errs.length === 0, errs);
+  };
+
+  const longRun = async () => {
+    const { p, errs } = await newPage();
+    const r = await p.evaluate(async () => {
+      await MX.Pages.OrgResp._initWeek();
+      const out = [];
+      for (let i = 0; i < 60; i++) {
+        await MX.Pages.OrgResp._nextWeek({ initialize: true });
+        const wk = MX.Pages.OrgResp._simpleApi().weekKey;
+        let docs = [];
+        for (let j = 0; j < 100; j++) {
+          docs = (await db.collection('org_tasks').where('weekKey', '==', wk).get()).docs;
+          if (docs.length) break;
+          await new Promise(res => setTimeout(res, 20));
+        }
+        const c = docs.filter(d => d.data().isDefault === false);
+        out.push({ wk, n: docs.length, c: c.map(d => d.id), root: c.map(d => d.data().seedRoot) });
+      }
+      return out;
+    });
+    ok('D.9 60 semaines consécutives : 7 tâches chacune, la tâche hebdomadaire toujours reportée une fois', r.length === 60 && new Set(r.map(x => x.wk)).size === 60 && r.every(x => x.n === 7 && x.c.length === 1), r.find(x => x.n !== 7 || x.c.length !== 1));
+    ok('D.10 Identifiants déterministes et de longueur constante sur 60 reports', r.every(x => x.c[0] === 'seed_' + x.wk + '_c_H' && x.root[0] === 'H'), { premier: r[0].c, dernier: r[59].c });
+    // Ancien identifiant imbriqué, sans champ seedRoot : ramené à sa racine.
+    const last = r[59].wk;
+    const nested = await p.evaluate(async ({ last, id }) => {
+      const d = (await db.collection('org_tasks').doc(id).get()).data(); delete d.seedRoot; d.title = 'Ancienne imbriquée';
+      await db.collection('org_tasks').doc('seed_2027_W02_c_seed_2027_W01_c_ORIG').set(d);
+      await MX.Pages.OrgResp._nextWeek({ initialize: true });
+      await new Promise(res => setTimeout(res, 500));
+      const wk = MX.Pages.OrgResp._simpleApi().weekKey;
+      return { wk, ok: wk !== last && (await db.collection('org_tasks').doc('seed_' + wk + '_c_ORIG').get()).exists };
+    }, { last, id: r[59].c[0] });
+    ok('D.11 Ancien identifiant imbriqué : ramené à la tâche d\'origine', nested.ok, nested);
+    ok('D.12 Aucune erreur JavaScript (60 semaines)', errs.length === 0, errs);
+  };
+
+  const failures3 = async () => {
+    const { p, errs } = await newPage();
+    const before = await snapshot(p);
+    const noSuccess = l => l.t.length === 1 && l.t[0][1] === true && !/✓/.test(l.t[0][0]) && l.s.indexOf('syncFail') !== -1 && l.s.indexOf('syncEnd') === -1;
+    // Écriture refusée (réseau coupé pendant la transaction).
+    await p.evaluate(() => { window.__tx = db.runTransaction; db.runTransaction = () => Promise.reject(new Error('client is offline')); });
+    await resetLog(p); await modalAction(p, '_doLaunchWeek', 'Lancer');
+    let l = await log(p);
+    ok('D.13 Lancer, écriture en échec : message d\'erreur, aucun succès annoncé', noSuccess(l) && /NON initialisée/.test(l.t[0][0]), l);
+    ok('D.14 … rien d\'écrit (ni tâche, ni marqueur), bandeau toujours proposé', sameSnap(before, await snapshot(p)) && (await p.evaluate(() => !!document.querySelector('.or-init-btn'))));
+    await resetLog(p); await modalAction(p, '_doCloseWeek', 'Passer');
+    l = await log(p);
+    ok('D.15 Passer, écriture en échec : message d\'erreur, aucun succès annoncé', noSuccess(l) && sameSnap(before, await snapshot(p)), l);
+    await p.evaluate(() => { db.runTransaction = window.__tx; });
+    // Lecture du report en échec : rien ne doit être marqué comme initialisé.
+    await p.evaluate(prev => {
+      const col = db.collection; window.__col = col;
+      db.collection = function (n) {
+        const c = col.apply(this, arguments);
+        if (n !== 'org_tasks') return c;
+        const where = c.where;
+        c.where = function (f, o, v) { const q = where.apply(this, arguments); if (f === 'weekKey' && v === prev) q.get = () => Promise.reject(new Error('réseau indisponible')); return q; };
+        return c;
+      };
+    }, K.m1);
+    await resetLog(p); await modalAction(p, '_doLaunchWeek', 'Lancer');
+    l = await log(p);
+    ok('D.16 Lecture du report en échec : erreur annoncée, rien d\'écrit', noSuccess(l) && sameSnap(before, await snapshot(p)), l);
+    await resetLog(p); await p.evaluate(() => MX.Pages.OrgResp._initWeek()); await wait(p, 400);
+    l = await log(p);
+    ok('D.17 Même échec depuis « Initialiser la semaine » : erreur annoncée, rien d\'écrit', noSuccess(l) && sameSnap(before, await snapshot(p)), l);
+    // Réseau rétabli : reprise par le bandeau.
+    await p.evaluate(() => { db.collection = window.__col; });
+    const wk = await curWeek(p);
+    await resetLog(p); await p.evaluate(() => document.querySelector('.or-init-btn').click()); await wait(p, 600);
+    l = await log(p); const w = await weekDocs(p, wk);
+    ok('D.18 Réseau rétabli : la reprise crée toutes les tâches, report compris', w.n === 7 && weekly(w, 'Ronde hebdo').length === 1 && l.t.length === 1 && /initialisée ✓/.test(l.t[0][0]), l);
+    // Écriture lente : aucun succès avant la fin.
+    await p.evaluate(() => { const o = db.runTransaction; db.runTransaction = function () { const a = arguments; return new Promise(r => setTimeout(r, 1500)).then(() => o.apply(db, a)); }; });
+    await resetLog(p); await modalAction(p, '_doLaunchWeek', 'Lancer');
+    const during = await log(p); await wait(p, 1500); const after = await log(p);
+    ok('D.19 Écriture lente : le succès n\'est annoncé qu\'une fois terminée', during.t.length === 0 && after.t.length === 1 && /ouverte ✓/.test(after.t[0][0]) && after.t[0][1] === false, { during, after });
+    ok('D.20 Aucune erreur JavaScript (échecs réseau)', errs.length === 0, errs);
+  };
+  await Promise.all([chain(), longRun(), failures3()]);
 
   const real = errors.filter(e => !/INTERNAL ASSERTION FAILED/.test(e));
   ok('Z.1 Aucune erreur JavaScript de la page', real.length === 0, real.slice(0, 3));

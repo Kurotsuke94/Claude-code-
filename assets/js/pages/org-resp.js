@@ -609,7 +609,7 @@
   // tâche par défaut (isDefault : semaines initialisées avant ce correctif).
   // Une semaine préparée à l'avance (tâches manuelles) peut être initialisée :
   // les tâches par défaut et reportées sont AJOUTÉES, jamais substituées :
-  //   • identifiants déterministes seed_{semaine}_d{i} / seed_{semaine}_c_{source},
+  //   • identifiants déterministes seed_{semaine}_d{i} / seed_{semaine}_c_{racine},
   //     chacun relu dans la transaction — un document existant n'est jamais
   //     réécrit ;
   //   • un titre déjà présent dans la semaine n'est pas ajouté une 2ᵉ fois ;
@@ -618,8 +618,13 @@
   // Idempotence : une exécution à la fois par semaine sur l'appareil
   // (_seedRuns) + marqueur lu et écrit dans la MÊME transaction que les tâches.
   // Semaine passée (ou marquée closed / closedAt) : jamais initialisée.
-  // Le report Kanban part de la semaine PRÉCÉDANT la semaine initialisée.
+  // Report Kanban : depuis la dernière semaine INITIALISÉE avant la cible, plus
+  // les semaines non initialisées traversées (voir _collectCarryOver) — une
+  // semaine sautée ne rompt donc jamais la chaîne.
+  // {racine} = identifiant de la tâche d'ORIGINE de la chaîne (champ seedRoot,
+  // recopié à chaque report) : la longueur de l'identifiant reste constante.
   const SEED_VERSION = 2;
+  const CARRY_LOOKBACK = 26; // semaines remontées au maximum
   const _seedRuns = {};
   let _weekSeed   = null;   // org_config/{semaine affichée}.seed
   let _tasksReady = false;  // 1er instantané des tâches de la semaine reçu
@@ -638,17 +643,40 @@
     }
     return _seedRuns[weekKey];
   }
+  // Racine de la chaîne de report ; un ancien identifiant imbriqué
+  // (seed_A_c_seed_B_c_x) est ramené à x.
+  function _carryRoot(t) { return String(t.seedRoot || t.id).replace(/^(?:seed_\d{4}_W\d{2}_c_)+/, ''); }
+  // Tâches hebdomadaires (sans jour) à reporter dans weekKey. Remonte semaine
+  // par semaine et s'arrête à la première semaine initialisée (incluse) : une
+  // tâche supprimée dans une semaine initialisée ne réapparaît donc pas. Entre
+  // deux semaines, la version la plus récente (même racine ou même titre)
+  // l'emporte. Lectures SERVEUR uniquement : hors ligne, l'initialisation
+  // échoue au lieu de partir d'un cache incomplet.
+  async function _collectCarryOver(weekKey) {
+    const list = [], roots = new Set(), titles = new Set();
+    let from = null, wk = weekKey;
+    for (let i = 0; i < CARRY_LOOKBACK; i++) {
+      wk = _offsetWeekKey(wk, -1);
+      const snap = await db.collection('org_tasks').where('weekKey', '==', wk).get({ source: 'server' });
+      const docs = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+      const add  = docs.filter(t => t.isDefault === false && t.type === 'hebdomadaire'
+        && !roots.has(_carryRoot(t)) && !titles.has(_normTitle(t.title)));
+      add.forEach(t => { roots.add(_carryRoot(t)); titles.add(_normTitle(t.title)); list.push(t); });
+      if (add.length && !from) from = wk;
+      if (docs.some(t => t.isDefault === true)) break;
+      const cfg = await db.collection('org_config').doc(wk).get({ source: 'server' });
+      if (cfg.exists && (cfg.data() || {}).seed) break;
+    }
+    return { list, from: from || _offsetWeekKey(weekKey, -1) };
+  }
   async function _seedWeekOnce(weekKey) {
     if (!weekKey || _isPastWeek(weekKey)) return { status: 'closed', added: 0 };
     try {
-      const weekSnap = await db.collection('org_tasks').where('weekKey', '==', weekKey).get();
+      const weekSnap = await db.collection('org_tasks').where('weekKey', '==', weekKey).get({ source: 'server' });
       const existing = weekSnap.docs.map(d => d.data());
       if (existing.some(t => t.isDefault === true)) return { status: 'existing', added: 0 };
       const titles   = new Set(existing.map(t => _normTitle(t.title)));
-      const prevKey  = _offsetWeekKey(weekKey, -1);
-      const prevSnap = await db.collection('org_tasks')
-        .where('weekKey', '==', prevKey).where('isDefault', '==', false).get();
-      const recurring = prevSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(t => t.type === 'hebdomadaire');
+      const { list: recurring, from } = await _collectCarryOver(weekKey);
       const name = _currentUserName();
       const plan = [];
       DEFAULT_ORG_TASKS.forEach((t, i) => {
@@ -662,13 +690,14 @@
       });
       recurring.forEach((t, i) => {
         if (titles.has(_normTitle(t.title))) return;
-        plan.push({ kind: 'c', id: `seed_${weekKey}_c_${t.id}`, data: {
+        const seedRoot = _carryRoot(t);
+        plan.push({ kind: 'c', id: `seed_${weekKey}_c_${seedRoot}`, data: {
           title: t.title, description: t.description || '', category: t.category || 'autre',
           type: 'hebdomadaire', weekKey, done: false, status: 'todo',
           doneBy: null, doneAt: null, comment: null,
           assignedTo: t.assignedTo || null, priority: t.priority || 'normale',
           createdBy: t.createdBy || name, createdAt: FV.serverTimestamp(),
-          order: DEFAULT_ORG_TASKS.length + i, isDefault: false,
+          order: DEFAULT_ORG_TASKS.length + i, isDefault: false, seedRoot,
         } });
       });
       const skippedTitles = DEFAULT_ORG_TASKS.length + recurring.length - plan.length;
@@ -682,7 +711,7 @@
         if (cfg.seed) return { status: 'already', added: 0 };
         const todo = plan.filter((p, i) => !snaps[i].exists);
         tx.set(cfgRef, { seed: {
-          v: SEED_VERSION, at: FV.serverTimestamp(), by: name, from: prevKey,
+          v: SEED_VERSION, at: FV.serverTimestamp(), by: name, from,
           defaults: todo.filter(p => p.kind === 'd').length,
           carried:  todo.filter(p => p.kind === 'c').length,
           skipped:  skippedTitles + (plan.length - todo.length),
@@ -692,6 +721,21 @@
         return { status: 'seeded', added: todo.length };
       });
     } catch(e) { console.warn('[OrgResp] seed:', e.message); return { status: 'error', added: 0, error: e.message }; }
+  }
+  // « Lancer » / « Passer à la semaine suivante » : affiche la semaine suivante
+  // puis annonce le résultat RÉEL de son initialisation (jamais de succès avant
+  // la fin de l'écriture, ni en cas d'échec).
+  async function _openNextWeek(okMsg) {
+    MX.closeModal();
+    MX.syncStart();
+    const r = await _nextWeek({ initialize: true });
+    if (r.status === 'error') {
+      MX.syncFail();
+      return MX.toast('Semaine suivante NON initialisée : ' + (r.error || 'erreur') + ' — réessayez avec « Initialiser la semaine »', true);
+    }
+    MX.syncEnd();
+    if (r.status === 'closed') return MX.toast('Semaine passée ou clôturée : affichée sans aucun ajout');
+    MX.toast(okMsg);
   }
   // Bouton « Initialiser la semaine » (semaine affichée).
   async function _initWeek(btn) {
@@ -842,8 +886,9 @@
       .catch(e => console.warn('[OrgResp] templates:', e.message));
 
     // Consultation : AUCUNE écriture. Seule une création explicite
-    // (opts.initialize, boutons Lancer / Passer) initialise la semaine.
-    if (_shouldInitWeek(weekKey, opts)) _seedWeek(weekKey);
+    // (opts.initialize, boutons Lancer / Passer) initialise la semaine ; le
+    // résultat est rendu à l'appelant, qui l'annonce (_openNextWeek).
+    return _shouldInitWeek(weekKey, opts) ? _seedWeek(weekKey) : null;
   }
 
   // ── ENTRY POINT ──
@@ -1487,7 +1532,7 @@
         <p>Passer à la semaine suivante et commencer la planification ? Si elle n'est pas encore initialisée, ses tâches par défaut seront ajoutées.</p>
       </div>`,
       actions: [
-        { label: 'Lancer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek({ initialize: true }); MX.toast('Semaine suivante ouverte ✓'); } },
+        { label: 'Lancer', cls: 'primary-btn', fn: () => _openNextWeek('Semaine suivante ouverte ✓') },
         { label: 'Annuler', cls: 'cancel' }
       ]
     });
@@ -1508,7 +1553,7 @@
         <p>Passer à la semaine suivante ? Si elle n'est pas encore initialisée, ses tâches par défaut seront ajoutées. Aucune clôture n'est enregistrée : la semaine actuelle reste modifiable.</p>
       </div>`,
       actions: [
-        { label: 'Passer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek({ initialize: true }); MX.toast('Semaine suivante affichée ✓'); } },
+        { label: 'Passer', cls: 'primary-btn', fn: () => _openNextWeek('Semaine suivante affichée ✓') },
         { label: 'Annuler', cls: 'cancel' }
       ]
     });
@@ -1606,7 +1651,7 @@
   function _nextWeek(opts) {
     _weekKey = _offsetWeekKey(_weekKey || _getWeekKey(new Date()), 1);
     _weekOffset = _weekDiff(_weekKey);
-    _subscribe(_weekKey, { initialize: !!(opts && opts.initialize === true) });
+    return _subscribe(_weekKey, { initialize: !!(opts && opts.initialize === true) });
   }
   function _goToCurrentWeek() {
     _weekOffset = 0;
