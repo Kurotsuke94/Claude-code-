@@ -612,21 +612,28 @@
   //   • identifiants déterministes seed_{semaine}_d{i} / seed_{semaine}_c_{racine},
   //     chacun relu dans la transaction — un document existant n'est jamais
   //     réécrit ;
-  //   • un titre déjà présent dans la semaine n'est pas ajouté une 2ᵉ fois ;
+  //   • une tâche déjà présente est reconnue par son IDENTITÉ (_taskKey), jamais
+  //     par son seul titre : une tâche ponctuelle homonyme ne bloque rien ;
+  //   • une tâche supprimée (trace org_config/{semaine}.removed) n'est pas recréée ;
   //   • aucune tâche existante n'est modifiée (affectations, validations,
   //     historiques intacts) ; les séries récurrentes ne sont pas touchées.
   // Idempotence : une exécution à la fois par semaine sur l'appareil
   // (_seedRuns) + marqueur lu et écrit dans la MÊME transaction que les tâches.
   // Semaine passée (ou marquée closed / closedAt) : jamais initialisée.
   // Report Kanban : depuis la dernière semaine INITIALISÉE avant la cible, plus
-  // les semaines non initialisées traversées (voir _collectCarryOver) — une
-  // semaine sautée ne rompt donc jamais la chaîne.
+  // les semaines non initialisées traversées (voir _collectCarryOver).
+  // Ajout automatique seulement quand il est CERTAIN ; dans le doute (suppression
+  // possible par une ancienne version, copie sans identité, contrôle par défaut
+  // supprimé), le responsable répond tâche par tâche, sans réponse précochée
+  // (_askCarry). Un contrôle par défaut arrêté le reste les semaines suivantes
+  // (trace .stopped, bouton « Rétablir »).
   // {racine} = identifiant de la tâche d'ORIGINE de la chaîne (champ seedRoot,
   // recopié à chaque report) : la longueur de l'identifiant reste constante.
   const SEED_VERSION = 2;
-  const CARRY_LOOKBACK = 26; // semaines remontées au maximum
+  const CARRY_LOOKBACK = 26; // semaines remontées au maximum (au-delà : _askCarry)
   const _seedRuns = {};
   let _weekSeed   = null;   // org_config/{semaine affichée}.seed
+  let _weekRemoved = {};    // org_config/{semaine affichée}.removed
   let _tasksReady = false;  // 1er instantané des tâches de la semaine reçu
   let _cfgReady   = false;  // 1er instantané de org_config/{semaine} reçu
   function _isPastWeek(weekKey) { return String(weekKey) < _getWeekKey(new Date()); }
@@ -637,61 +644,171 @@
     return !!weekKey && !_isPastWeek(weekKey) && _tasksReady && _cfgReady && !_isWeekInitialized();
   }
   function _shouldInitWeek(weekKey, opts) { return !!(opts && opts.initialize === true); }
-  function _seedWeek(weekKey) {
+  function _seedWeek(weekKey, decision) {
     if (!_seedRuns[weekKey]) {
-      _seedRuns[weekKey] = _seedWeekOnce(weekKey).finally(() => { delete _seedRuns[weekKey]; });
+      _seedRuns[weekKey] = _seedWeekOnce(weekKey, decision).finally(() => { delete _seedRuns[weekKey]; });
     }
     return _seedRuns[weekKey];
   }
   // Racine de la chaîne de report ; un ancien identifiant imbriqué
   // (seed_A_c_seed_B_c_x) est ramené à x.
   function _carryRoot(t) { return String(t.seedRoot || t.id).replace(/^(?:seed_\d{4}_W\d{2}_c_)+/, ''); }
-  // Tâches hebdomadaires (sans jour) à reporter dans weekKey. Remonte semaine
-  // par semaine et s'arrête à la première semaine initialisée (incluse) : une
-  // tâche supprimée dans une semaine initialisée ne réapparaît donc pas. Entre
-  // deux semaines, la version la plus récente (même racine ou même titre)
-  // l'emporte. Lectures SERVEUR uniquement : hors ligne, l'initialisation
-  // échoue au lieu de partir d'un cache incomplet.
+  // ── Identité d'une tâche (indépendante de son titre) ──
+  // Tâche par défaut : index dans DEFAULT_ORG_TASKS (isDefault, ou defaultKey
+  // posé par « Dupliquer la semaine »).
+  const _defaultIndex = t => DEFAULT_ORG_TASKS.findIndex(d => _normTitle(d.title) === _normTitle(t.title) && d.category === t.category);
+  function _defaultKey(t) {
+    if (Number.isInteger(t.defaultKey)) return t.defaultKey;
+    if (t.isDefault !== true) return null;
+    const m = /^seed_\d{4}_W\d{2}_d(\d+)$/.exec(String(t.id));
+    const i = m ? parseInt(m[1]) : _defaultIndex(t);
+    return i >= 0 ? i : null;
+  }
+  function _taskKey(t) { const d = _defaultKey(t); return d === null ? 'c:' + _carryRoot(t) : 'd:' + d; }
+  // Copies des anciennes versions : aucun marqueur d'origine. Leur identité est
+  // INCERTAINE : jamais fusionnées ni écartées d'office, la question est posée.
+  function _isUnmarked(t) { return t.type === 'hebdomadaire' && !t.seedRoot && _defaultKey(t) === null; }
+  // Sosie d'un contrôle par défaut : copie du contrôle, ou tâche distincte ?
+  function _lookalike(t) {
+    if (t.type !== 'hebdomadaire' || t.dayId || _defaultKey(t) !== null || (t.seedRoot && !t.idUnsure) || String(t.description || '').trim()) return null;
+    const i = _defaultIndex(t);
+    return i >= 0 ? i : null;
+  }
+  const _isUnsure  = t => _isUnmarked(t) || _lookalike(t) !== null;
+  // Même titre et au moins une des deux sans identité : peut-être la même tâche.
+  const _maybeSame = (a, b) => _normTitle(a.title) === _normTitle(b.title) && (a.legacy || b.legacy || _isUnsure(a) || _isUnsure(b));
+  // Ce qu'une semaine permet d'affirmer. inUse : semaine préparée ou initialisée,
+  // une tâche qui y manque a PU être supprimée sans laisser de trace.
+  function _weekFacts(docs, cfg) {
+    const keys = new Set(docs.map(_taskKey)), gone = {};
+    Object.entries(cfg.removed || {}).forEach(([k, r]) => { if (r && !keys.has(k)) gone[k] = r; });
+    const init = !!cfg.seed || docs.some(t => t.isDefault === true);
+    return { keys, gone, init, weekly: docs.filter(t => t.type === 'hebdomadaire'),
+      inUse: init || docs.some(t => _isUnmarked(t) && !t.dayId) };
+  }
+  // Trace des suppressions : org_config/{semaine}.removed[identité], écrite dans
+  // le MÊME lot que la suppression. Tâches ponctuelles : aucune trace (elles ne
+  // sont jamais reportées).
+  function _traceRemoved(batch, weekKey, tasks) {
+    const removed = {};
+    tasks.filter(t => t.isDefault === true || t.type === 'hebdomadaire' || t.seedRoot).forEach(t => {
+      removed[_taskKey(t)] = {
+        title: t.title || '', category: t.category || 'autre', description: t.description || '',
+        type: t.type || null, dayId: t.dayId || null, assignedTo: t.assignedTo || null, legacy: _isUnsure(t), stopped: false,
+      };
+    });
+    if (Object.keys(removed).length) batch.set(db.collection('org_config').doc(weekKey), { removed }, { merge: true });
+  }
+  // Tâches hebdomadaires à reporter dans weekKey. Remonte semaine par semaine et
+  // s'arrête à la première semaine initialisée (incluse). Une tâche présente OU
+  // supprimée dans une semaine plus récente masque ses versions plus anciennes.
+  // far : provient d'au-delà d'une semaine non initialisée. twin : tâche de même
+  // titre et d'identité incertaine dans une semaine plus récente.
+  // defs[i] : dernier état connu du contrôle par défaut i — on (présent), stopped
+  // (arrêt confirmé), deleted (supprimé, trace) ou absent (manquant sans trace).
+  // limit : aucune semaine initialisée en CARRY_LOOKBACK semaines alors que des
+  // tâches plus anciennes existent. Lectures SERVEUR uniquement : hors ligne,
+  // l'initialisation échoue au lieu de partir d'un cache incomplet.
   async function _collectCarryOver(weekKey) {
-    const list = [], roots = new Set(), titles = new Set();
-    let from = null, wk = weekKey;
+    const list = [], seen = new Set(), newer = [], defs = DEFAULT_ORG_TASKS.map(() => null);
+    let wk = weekKey;
     for (let i = 0; i < CARRY_LOOKBACK; i++) {
       wk = _offsetWeekKey(wk, -1);
-      const snap = await db.collection('org_tasks').where('weekKey', '==', wk).get({ source: 'server' });
+      const [snap, cfgSnap] = await Promise.all([
+        db.collection('org_tasks').where('weekKey', '==', wk).get({ source: 'server' }),
+        db.collection('org_config').doc(wk).get({ source: 'server' }),
+      ]);
       const docs = snap.docs.map(d => ({ ...d.data(), id: d.id }));
-      const add  = docs.filter(t => t.isDefault === false && t.type === 'hebdomadaire'
-        && !roots.has(_carryRoot(t)) && !titles.has(_normTitle(t.title)));
-      add.forEach(t => { roots.add(_carryRoot(t)); titles.add(_normTitle(t.title)); list.push(t); });
-      if (add.length && !from) from = wk;
-      if (docs.some(t => t.isDefault === true)) break;
-      const cfg = await db.collection('org_config').doc(wk).get({ source: 'server' });
-      if (cfg.exists && (cfg.data() || {}).seed) break;
+      const f    = _weekFacts(docs, cfgSnap.exists ? (cfgSnap.data() || {}) : {});
+      const here = new Set();
+      f.weekly.filter(t => t.isDefault === false && _defaultKey(t) === null).forEach(t => {
+        let root = _carryRoot(t);
+        if (seen.has('c:' + root)) return;
+        if (here.has(root)) root += '__' + t.id; // même racine deux fois dans la semaine : deux tâches
+        here.add(root);
+        list.push({ t, root, key: 'c:' + root, from: wk, far: i > 0, twin: newer.find(n => _maybeSame(n.t, t)) || null });
+      });
+      defs.forEach((d, k) => {
+        if (d) return;
+        const r = f.gone['d:' + k];
+        const state = f.keys.has('d:' + k) || docs.some(t => _lookalike(t) === k) ? 'on'
+          : r ? (r.stopped ? 'stopped' : 'deleted')
+          : f.inUse || Object.values(f.gone).some(x => x.legacy && _lookalike(x) === k) ? 'absent' : null;
+        if (state) defs[k] = { state, wk };
+      });
+      f.keys.forEach(k => seen.add(k));
+      Object.keys(f.gone).forEach(k => seen.add(k));
+      newer.push(...f.weekly.map(t => ({ t, wk })), ...Object.values(f.gone).filter(r => r.legacy).map(t => ({ t, wk, gone: true })));
+      if (f.init) return { list, defs, limit: null };
     }
-    return { list, from: from || _offsetWeekKey(weekKey, -1) };
+    const older = await db.collection('org_tasks').where('weekKey', '<', wk).orderBy('weekKey', 'desc').limit(1).get({ source: 'server' });
+    return { list, defs, limit: older.empty ? null : older.docs[0].data().weekKey };
   }
-  async function _seedWeekOnce(weekKey) {
+  const _shortWeek = wk => _weekLabel(wk).split('—')[0].trim();
+  // decision (réponses du responsable à _askCarry) : { shown, keep, limitOk } —
+  // identités demandées, identités à ajouter, limite acceptée. Tant qu'une
+  // question reste sans réponse, rien n'est écrit et « confirm » est rendu.
+  async function _seedWeekOnce(weekKey, decision) {
     if (!weekKey || _isPastWeek(weekKey)) return { status: 'closed', added: 0 };
     try {
-      const weekSnap = await db.collection('org_tasks').where('weekKey', '==', weekKey).get({ source: 'server' });
-      const existing = weekSnap.docs.map(d => d.data());
+      const cfgRef = db.collection('org_config').doc(weekKey);
+      const [weekSnap, cfg0Snap] = await Promise.all([
+        db.collection('org_tasks').where('weekKey', '==', weekKey).get({ source: 'server' }),
+        cfgRef.get({ source: 'server' }),
+      ]);
+      const existing = weekSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+      const cfg0     = cfg0Snap.exists ? (cfg0Snap.data() || {}) : {};
+      if (_isWeekClosedCfg(cfg0)) return { status: 'closed', added: 0 };
+      if (cfg0.seed) return { status: 'already', added: 0 };
       if (existing.some(t => t.isDefault === true)) return { status: 'existing', added: 0 };
-      const titles   = new Set(existing.map(t => _normTitle(t.title)));
-      const { list: recurring, from } = await _collectCarryOver(weekKey);
+      const now   = _weekFacts(existing, cfg0);
+      const gone  = Object.values(now.gone);
+      const carry = await _collectCarryOver(weekKey);
+      const dec   = decision || { shown: [], keep: [], limitOk: false };
+      const HERE  = 'La semaine à initialiser contient déjà une tâche de même titre, sans identité : la même tâche, ou une autre ?';
+      const GONE  = 'Une tâche de même titre a été supprimée de la semaine à initialiser : la même tâche, ou une autre ?';
+      const MISS  = 'Absente de la semaine déjà préparée : peut-être supprimée volontairement, l\'application ne peut pas le savoir.';
+      const items = [];
+      carry.list.filter(c => !now.keys.has(c.key) && !now.gone[c.key]).forEach(c => {
+        const like = _lookalike(c.t) !== null;
+        const why = now.weekly.some(t => _maybeSame(t, c.t)) ? HERE
+          : gone.some(r => _maybeSame(r, c.t)) ? GONE
+          : like ? 'Même titre qu\'un contrôle par défaut, sans identité : simple copie du contrôle (ne pas ajouter), ou tâche distincte à garder en plus ?'
+          : c.twin ? `Une tâche de même titre ${c.twin.gone ? 'a été supprimée de' : 'existe aussi en'} ${_shortWeek(c.twin.wk)} : la même tâche, ou une autre ?`
+          : c.far ? 'Une semaine plus récente n\'a pas été initialisée : tâche simplement non reportée, ou supprimée volontairement ? L\'application ne peut pas le savoir.'
+          : now.inUse ? MISS : null;
+        items.push({ ...c, why });
+      });
+      const stopped = [];
+      DEFAULT_ORG_TASKS.forEach((t, i) => {
+        const key = 'd:' + i, d = carry.defs[i];
+        if (now.keys.has(key) || now.gone[key]) return;
+        const here = existing.some(x => _lookalike(x) === i);
+        if (!here && d && d.state === 'stopped') return stopped.push(i);
+        const why = here ? HERE
+          : gone.some(r => r.legacy && _lookalike(r) === i) ? GONE
+          : d && d.state === 'deleted' ? `Supprimé en ${_shortWeek(d.wk)}. L'ajouter de nouveau, ou l'arrêter aussi pour les semaines suivantes ?`
+          : d && d.state === 'absent' ? `Absent de ${_shortWeek(d.wk)}, sans trace de suppression : supprimé avec une ancienne version, ou jamais créé ? L'application ne peut pas le savoir.`
+          : now.inUse ? MISS : null;
+        items.push({ t, i, key, why, stop: !here });
+      });
+      const asks = items.filter(x => x.why);
+      if (asks.some(x => !dec.shown.includes(x.key)) || (carry.limit && !dec.limitOk)) {
+        const sure = items.filter(x => !x.why);
+        return { status: 'confirm', added: 0, weekKey, asks, limit: carry.limit,
+          near: sure.filter(x => x.root).length, defaults: sure.filter(x => !x.root).length };
+      }
+      const accepted  = items.filter(x => !dec.shown.includes(x.key) || dec.keep.includes(x.key));
+      const recurring = accepted.filter(x => x.root);
+      items.filter(x => x.stop && !accepted.includes(x)).forEach(x => stopped.push(x.i));
+      const from = recurring.length ? recurring[0].from : _offsetWeekKey(weekKey, -1);
       const name = _currentUserName();
       const plan = [];
-      DEFAULT_ORG_TASKS.forEach((t, i) => {
-        if (titles.has(_normTitle(t.title))) return;
-        plan.push({ kind: 'd', id: `seed_${weekKey}_d${i}`, data: {
-          ...t, weekKey, done: false, status: 'todo',
-          doneBy: null, doneAt: null, comment: null,
-          assignedTo: null, priority: 'normale',
-          createdBy: name, createdAt: FV.serverTimestamp(), order: i, isDefault: true,
-        } });
+      accepted.filter(x => !x.root).forEach(({ i, key }) => {
+        plan.push({ kind: 'd', key, id: `seed_${weekKey}_d${i}`, data: _defaultDoc(i, weekKey, name) });
       });
-      recurring.forEach((t, i) => {
-        if (titles.has(_normTitle(t.title))) return;
-        const seedRoot = _carryRoot(t);
-        plan.push({ kind: 'c', id: `seed_${weekKey}_c_${seedRoot}`, data: {
+      recurring.forEach(({ t, key, root: seedRoot }, i) => {
+        plan.push({ kind: 'c', key, id: `seed_${weekKey}_c_${seedRoot}`, data: {
           title: t.title, description: t.description || '', category: t.category || 'autre',
           type: 'hebdomadaire', weekKey, done: false, status: 'todo',
           doneBy: null, doneAt: null, comment: null,
@@ -700,8 +817,7 @@
           order: DEFAULT_ORG_TASKS.length + i, isDefault: false, seedRoot,
         } });
       });
-      const skippedTitles = DEFAULT_ORG_TASKS.length + recurring.length - plan.length;
-      const cfgRef = db.collection('org_config').doc(weekKey);
+      const skipped0 = DEFAULT_ORG_TASKS.length + carry.list.length - plan.length;
       return await db.runTransaction(async tx => {
         // Toutes les lectures AVANT toute écriture.
         const cfgSnap = await tx.get(cfgRef);
@@ -709,18 +825,26 @@
         const cfg = cfgSnap.exists ? (cfgSnap.data() || {}) : {};
         if (_isWeekClosedCfg(cfg)) return { status: 'closed', added: 0 };
         if (cfg.seed) return { status: 'already', added: 0 };
-        const todo = plan.filter((p, i) => !snaps[i].exists);
+        const todo = plan.filter((p, i) => !snaps[i].exists && !(cfg.removed || {})[p.key]);
+        const removed = {};
+        stopped.forEach(i => { removed['d:' + i] = { title: DEFAULT_ORG_TASKS[i].title, legacy: false, stopped: true, by: name }; });
         tx.set(cfgRef, { seed: {
           v: SEED_VERSION, at: FV.serverTimestamp(), by: name, from,
           defaults: todo.filter(p => p.kind === 'd').length,
           carried:  todo.filter(p => p.kind === 'c').length,
-          skipped:  skippedTitles + (plan.length - todo.length),
+          skipped:  skipped0 + (plan.length - todo.length),
           kept:     existing.length,
-        } }, { merge: true });
+        }, ...(stopped.length ? { removed } : {}) }, { merge: true });
         todo.forEach(p => tx.set(db.collection('org_tasks').doc(p.id), p.data));
-        return { status: 'seeded', added: todo.length };
+        return { status: 'seeded', added: todo.length, stopped: stopped.length };
       });
     } catch(e) { console.warn('[OrgResp] seed:', e.message); return { status: 'error', added: 0, error: e.message }; }
+  }
+  function _defaultDoc(i, weekKey, name) {
+    return { ...DEFAULT_ORG_TASKS[i], weekKey, done: false, status: 'todo',
+      doneBy: null, doneAt: null, comment: null,
+      assignedTo: null, priority: 'normale',
+      createdBy: name, createdAt: FV.serverTimestamp(), order: i, isDefault: true };
   }
   // « Lancer » / « Passer à la semaine suivante » : affiche la semaine suivante
   // puis annonce le résultat RÉEL de son initialisation (jamais de succès avant
@@ -728,14 +852,97 @@
   async function _openNextWeek(okMsg) {
     MX.closeModal();
     MX.syncStart();
-    const r = await _nextWeek({ initialize: true });
-    if (r.status === 'error') {
-      MX.syncFail();
-      return MX.toast('Semaine suivante NON initialisée : ' + (r.error || 'erreur') + ' — réessayez avec « Initialiser la semaine »', true);
-    }
+    _announceSeed(await _nextWeek({ initialize: true }), {
+      ok:     () => okMsg,
+      closed: () => MX.toast('Semaine passée ou clôturée : affichée sans aucun ajout'),
+      error:  r => 'Semaine suivante NON initialisée : ' + (r.error || 'erreur') + ' — réessayez avec « Initialiser la semaine »',
+    });
+  }
+  function _announceSeed(r, msg) {
+    if (r.status === 'error') { MX.syncFail(); return MX.toast(msg.error(r), true); }
     MX.syncEnd();
-    if (r.status === 'closed') return MX.toast('Semaine passée ou clôturée : affichée sans aucun ajout');
-    MX.toast(okMsg);
+    if (r.status === 'confirm') return _askCarry(r, msg);
+    if (r.status === 'closed') return msg.closed();
+    MX.toast(msg.ok(r) + (r.stopped ? ` — ${r.stopped} contrôle${r.stopped > 1 ? 's' : ''} arrêté${r.stopped > 1 ? 's' : ''} (voir « Rétablir »)` : ''));
+  }
+  // Questions tâche par tâche : aucune réponse précochée, validation refusée tant
+  // qu'il en manque une. items : { key, t, why, info, no }.
+  function _askTasks({ title, sub, head, foot, items, okLabel, onOk, onCancel }) {
+    MX.showModal({
+      title, sub: MX.esc(sub), noAutoClose: true,
+      body: `<div class="or-dup-options" id="or-carry-dlg" style="font-size:13px;color:var(--text2);line-height:1.5">
+        ${head || ''}
+        ${items.length ? `<p>Pour chaque tâche ci-dessous, choisissez : l'application ne peut pas décider à votre place.</p>` : ''}
+        ${items.length > 2 ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${[['1', 'Tout ajouter'], ['0', 'Ne rien ajouter']].map(([v, l]) => `<button type="button" class="or-btn-secondary or-ask-all" onclick="document.querySelectorAll('#or-carry-dlg .or-ask-in[value=&quot;${v}&quot;]').forEach(function(x){x.checked=true})">${l}</button>`).join('')}</div>` : ''}
+        ${items.map((x, n) => `<div class="or-carry-item" data-key="${MX.esc(x.key)}" style="border:1px solid var(--border1);border-radius:8px;padding:8px 10px;overflow-wrap:anywhere">
+          <strong>${MX.esc(x.t.title)}</strong>${x.t.description ? ' — ' + MX.esc(x.t.description) : ''}${x.info ? ` <small>(${MX.esc(x.info)})</small>` : ''}
+          <div style="font-size:12px;margin:2px 0 6px">${MX.esc(x.why)}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">${[['1', 'Ajouter'], ['0', x.no || 'Ne pas ajouter']].map(([v, l]) => `<label class="or-checkbox"><input type="radio" class="or-ask-in" name="or-ask-${n}" value="${v}"><span>${l}</span></label>`).join('')}</div>
+        </div>`).join('')}
+        ${foot || ''}
+        <p>Rien n'est enregistré tant que vous n'avez pas validé.</p>
+      </div>`,
+      actions: [
+        { label: okLabel, cls: 'primary-btn', fn: () => {
+          const rows = Array.from(document.querySelectorAll('#or-carry-dlg .or-carry-item'));
+          const ans  = rows.map(el => (el.querySelector('.or-ask-in:checked') || {}).value);
+          const left = ans.filter(v => v === undefined).length;
+          if (left) {
+            rows[ans.indexOf(undefined)].scrollIntoView({ block: 'center' });
+            return MX.toast(`Choix manquant pour ${left} tâche${left > 1 ? 's' : ''} : rien n'est enregistré`, true);
+          }
+          MX.closeModal();
+          onOk(items.map(x => x.key), items.filter((x, n) => ans[n] === '1').map(x => x.key));
+        } },
+        { label: 'Annuler', cls: 'cancel', fn: () => { MX.closeModal(); onCancel(); } }
+      ]
+    });
+  }
+  function _askCarry(r, msg) {
+    const auto = [r.defaults ? `${r.defaults} contrôle${r.defaults > 1 ? 's' : ''} par défaut` : '', r.near ? `${r.near} tâche${r.near > 1 ? 's' : ''} de la semaine précédente` : ''].filter(Boolean).join(' et ');
+    _askTasks({
+      title: r.limit ? 'Report incomplet : limite de ' + CARRY_LOOKBACK + ' semaines' : 'Tâches hebdomadaires à confirmer',
+      sub:   _weekLabel(r.weekKey),
+      head:  r.limit ? `<p id="or-carry-limit" style="color:var(--red)"><strong>Aucune semaine initialisée n'a été trouvée dans les ${CARRY_LOOKBACK} semaines précédentes.</strong> Les tâches hebdomadaires de ${MX.esc(_weekLabel(r.limit))} et des semaines antérieures ne seront PAS reportées. Elles restent consultables dans leur semaine et devront être recréées si besoin.</p>` : '',
+      foot:  auto ? `<p id="or-carry-auto">Ajout automatique en plus : ${auto}.</p>` : '',
+      items: r.asks.map(x => ({ ...x, info: x.root ? [_shortWeek(x.from)].concat(x.t.assignedTo || []).join(' · ') : 'contrôle par défaut', no: x.stop ? 'Ne pas ajouter et arrêter ce contrôle' : null })),
+      okLabel: 'Initialiser',
+      onOk: async (shown, keep) => {
+        MX.syncStart();
+        _announceSeed(await _seedWeek(r.weekKey, { shown, keep, limitOk: !!r.limit }), msg);
+      },
+      onCancel: () => MX.toast('Semaine NON initialisée : aucune tâche ajoutée', true),
+    });
+  }
+  // Contrôles par défaut arrêtés : toujours signalés, rétablis d'un clic.
+  function _stoppedBannerHtml() {
+    if (!_tasksReady || !_cfgReady || !_weekKey || _isPastWeek(_weekKey)) return '';
+    const off = DEFAULT_ORG_TASKS.map((t, i) => i).filter(i => (_weekRemoved['d:' + i] || {}).stopped && !_tasks.some(t => _defaultKey(t) === i));
+    if (!off.length) return '';
+    return `<div class="or-init-banner or-stopped-banner">
+      <i class="fas fa-circle-pause or-init-ico"></i>
+      <div class="or-init-txt"><strong>Contrôles par défaut arrêtés</strong> (non recréés les semaines suivantes) : ${off.map(i => MX.esc(DEFAULT_ORG_TASKS[i].title)).join(', ')}.</div>
+      ${off.map(i => `<button type="button" class="or-init-btn" onclick="MX.Pages.OrgResp._restoreDefault(${i},this)">Rétablir${off.length > 1 ? ' « ' + MX.esc(DEFAULT_ORG_TASKS[i].title) + ' »' : ''}</button>`).join('')}
+    </div>`;
+  }
+  async function _restoreDefault(i, btn) {
+    const wk = _weekKey, key = 'd:' + i;
+    if (!DEFAULT_ORG_TASKS[i] || _isPastWeek(wk)) return MX.toast('Semaine passée : aucune modification possible', true);
+    if (btn) btn.disabled = true;
+    MX.syncStart();
+    try {
+      const cfgRef = db.collection('org_config').doc(wk), ref = db.collection('org_tasks').doc(`seed_${wk}_d${i}`);
+      await db.runTransaction(async tx => {
+        const cfgSnap = await tx.get(cfgRef), snap = await tx.get(ref);
+        const cfg = cfgSnap.exists ? (cfgSnap.data() || {}) : {};
+        if (_isWeekClosedCfg(cfg)) throw new Error('semaine clôturée');
+        if (!((cfg.removed || {})[key] || {}).stopped) return; // déjà rétabli (autre appareil)
+        tx.set(snap.exists ? db.collection('org_tasks').doc() : ref, _defaultDoc(i, wk, _currentUserName()));
+        tx.set(cfgRef, { removed: { [key]: null } }, { merge: true });
+      });
+      MX.syncEnd();
+      MX.toast('Contrôle rétabli ✓');
+    } catch(e) { if (btn) btn.disabled = false; MX.syncFail(); MX.toast('Erreur: ' + e.message, true); }
   }
   // Bouton « Initialiser la semaine » (semaine affichée).
   async function _initWeek(btn) {
@@ -746,14 +953,16 @@
     MX.syncStart();
     const r = await _seedWeek(wk);
     if (btn) btn.disabled = false;
-    if (r.status === 'error') { MX.syncFail(); return MX.toast('Initialisation impossible : ' + (r.error || 'erreur'), true); }
-    MX.syncEnd();
-    if (r.status === 'seeded') MX.toast(r.added ? `Semaine initialisée ✓ — ${r.added} tâche${r.added > 1 ? 's' : ''} ajoutée${r.added > 1 ? 's' : ''}` : 'Semaine initialisée ✓ — tâches déjà présentes, rien à ajouter');
-    else if (r.status === 'closed') MX.toast('Semaine passée : aucune modification possible', true);
-    else MX.toast('Semaine déjà initialisée');
+    _announceSeed(r, {
+      ok:     x => x.status !== 'seeded' ? 'Semaine déjà initialisée'
+        : x.added ? `Semaine initialisée ✓ — ${x.added} tâche${x.added > 1 ? 's' : ''} ajoutée${x.added > 1 ? 's' : ''}`
+        : 'Semaine initialisée ✓ — tâches déjà présentes, rien à ajouter',
+      closed: () => MX.toast('Semaine passée : aucune modification possible', true),
+      error:  x => 'Initialisation impossible : ' + (x.error || 'erreur'),
+    });
   }
   function _initBannerHtml() {
-    if (!_canInitWeek(_weekKey)) return '';
+    if (!_canInitWeek(_weekKey)) return _stoppedBannerHtml();
     const kept = _tasks.length;
     return `<div class="or-init-banner" data-week="${MX.esc(_weekKey)}">
       <i class="fas fa-circle-info or-init-ico"></i>
@@ -764,7 +973,7 @@
 
   // ── SUBSCRIPTIONS ──
   function _subscribe(weekKey, opts) {
-    _weekSeed = null; _tasksReady = false; _cfgReady = false;
+    _weekSeed = null; _weekRemoved = {}; _tasksReady = false; _cfgReady = false;
     if (_unsub)        { _unsub();        _unsub        = null; }
     if (_unsubCfg)     { _unsubCfg();     _unsubCfg     = null; }
     if (_unsubInts)    { _unsubInts();    _unsubInts    = null; }
@@ -799,6 +1008,7 @@
             _slotConfig = cfgData.slotConfig || {};
             _slotNames  = cfgData.slotNames  || {};
             _weekSeed   = cfgData.seed || null;
+            _weekRemoved = cfgData.removed || {};
             _cfgReady   = true;
             if (!_inHistory) _doRender();
           },
@@ -1853,6 +2063,7 @@
           try {
             const batch = db.batch();
             slotTasks.forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+            _traceRemoved(batch, _weekKey, slotTasks);
             await batch.commit();
             MX.syncEnd(); MX.toast('Créneau vidé');
           } catch(e) { MX.syncFail(); MX.toast('Erreur: ' + e.message, true); }
@@ -1948,8 +2159,9 @@
       const batch    = db.batch();
 
       if (replace) {
-        _tasks.filter(t => t.dayId === dstDayId && t.slot === dstSlot)
-          .forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+        const gone = _tasks.filter(t => t.dayId === dstDayId && t.slot === dstSlot);
+        gone.forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+        _traceRemoved(batch, _weekKey, gone);
       }
       const existing    = replace ? [] : _tasks.filter(t => !t.archivedFromActive && t.dayId === dstDayId && t.slot === dstSlot);
       const existTitles = existing.map(t => t.title.trim().toLowerCase());
@@ -2005,8 +2217,9 @@
     MX.syncStart();
     try {
       const batch = db.batch();
-      _tasks.filter(t => t.dayId === dayId && t.slot === slot)
-        .forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+      const gone = _tasks.filter(t => t.dayId === dayId && t.slot === slot);
+      gone.forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+      _traceRemoved(batch, _weekKey, gone);
       await batch.commit();
 
       // Re-enable slot and clear custom name
@@ -2201,8 +2414,9 @@
       const batch = db.batch();
 
       if (replace) {
-        _tasks.filter(t => t.dayId === dstDayId)
-          .forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+        const gone = _tasks.filter(t => t.dayId === dstDayId);
+        gone.forEach(t => batch.delete(db.collection('org_tasks').doc(t.id)));
+        _traceRemoved(batch, _weekKey, gone);
       }
 
       const dstExisting = replace ? [] : _tasks.filter(t => !t.archivedFromActive && t.dayId === dstDayId);
@@ -2283,19 +2497,24 @@
     });
   }
 
-  async function _doDuplicateWeek(nextKey) {
-    const copyTasks  = document.getElementById('or-wdup-tasks')?.checked;
-    const copyKanban = document.getElementById('or-wdup-kanban')?.checked;
-    const copyAssign = document.getElementById('or-wdup-assign')?.checked;
-    const replace    = document.getElementById('or-wdup-replace')?.checked;
+  // decision : { opts, shown, keep } — réponses aux tâches d'identité incertaine.
+  async function _doDuplicateWeek(nextKey, decision) {
+    const on   = id => !!document.getElementById(id)?.checked;
+    const opts = decision ? decision.opts : { srcKey: _weekKey, copyTasks: on('or-wdup-tasks'), copyKanban: on('or-wdup-kanban'), copyAssign: on('or-wdup-assign'), replace: on('or-wdup-replace') };
+    const { srcKey, copyTasks, copyKanban, copyAssign, replace } = opts;
+    if (_weekKey !== srcKey) return MX.toast('Semaine affichée modifiée : duplication annulée', true);
     MX.closeModal();
     MX.syncStart();
     try {
       const name = _currentUserName();
 
       // Fetch next week existing
-      const nextSnap = await db.collection('org_tasks').where('weekKey', '==', nextKey).get();
+      const [nextSnap, nextCfg] = await Promise.all([
+        db.collection('org_tasks').where('weekKey', '==', nextKey).get(),
+        db.collection('org_config').doc(nextKey).get(),
+      ]);
       const nextExisting = nextSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const nextGone     = replace || !nextCfg.exists ? {} : ((nextCfg.data() || {}).removed || {});
 
       const toDelete = replace ? nextExisting : [];
       const toCopy   = _tasks.filter(t => {
@@ -2305,7 +2524,29 @@
         return false;
       });
 
-      const existTitles = replace ? [] : nextExisting.map(t => (t.title || '').trim().toLowerCase());
+      // Déjà présente ? Seule une identité CERTAINE évite la copie : même tâche
+      // hebdomadaire (_taskKey) ou ponctuelle déjà copiée (copiedFrom). Même titre
+      // sans identité certaine, ou tâche supprimée de la destination : le
+      // responsable décide, rien n'est écarté ni recréé d'office.
+      const isWeekly  = t => (t.type || 'hebdomadaire') === 'hebdomadaire';
+      const kept      = replace ? [] : nextExisting;
+      const existKeys = new Set(kept.map(_taskKey));
+      const already   = t => isWeekly(t) ? existKeys.has(_taskKey(t)) : kept.some(k => k.copiedFrom === t.id);
+      const wasGone   = t => isWeekly(t) && !!nextGone[_taskKey(t)];
+      const unsure    = t => !already(t) && (wasGone(t) || kept.some(k => isWeekly(k) === isWeekly(t) && (isWeekly(t) ? _maybeSame(k, t) : _normTitle(k.title) === _normTitle(t.title))));
+      const asks      = toCopy.filter(unsure);
+      if (asks.some(t => !decision || !decision.shown.includes(t.id))) {
+        MX.syncEnd();
+        return _askTasks({
+          title: 'Tâches à confirmer avant duplication', sub: _weekLabel(nextKey), okLabel: 'Dupliquer',
+          items: asks.map(t => ({ key: t.id, t, why: wasGone(t) ? 'Supprimée de la semaine de destination. L\'ajouter de nouveau ?'
+              : 'Une tâche de même titre existe déjà dans la semaine de destination : la même tâche, ou une autre ?',
+            info: [(MX.DAYS.find(d => d.id === t.dayId) || {}).l].concat(t.assignedTo || []).filter(Boolean).join(' · ') })),
+          onOk: (shown, keep) => _doDuplicateWeek(nextKey, { opts, shown, keep }),
+          onCancel: () => MX.toast('Duplication annulée : aucune tâche copiée', true),
+        });
+      }
+      const refused = new Set(decision ? decision.shown.filter(id => !decision.keep.includes(id)) : []);
 
       // Batch (split at 499)
       const ops = [...toDelete.map(t => ({ type: 'del', id: t.id })),
@@ -2313,12 +2554,14 @@
 
       for (let chunk = 0; chunk < ops.length; chunk += 490) {
         const batch = db.batch();
+        if (chunk === 0) _traceRemoved(batch, nextKey, toDelete);
         ops.slice(chunk, chunk + 490).forEach(op => {
           if (op.type === 'del') {
             batch.delete(db.collection('org_tasks').doc(op.id));
           } else {
             const t = op.t;
-            if (!replace && existTitles.includes(t.title.trim().toLowerCase())) return;
+            if (already(t) || refused.has(t.id)) return;
+            const dk = _defaultKey(t);
             batch.set(db.collection('org_tasks').doc(), {
               title: t.title, description: t.description || '',
               category: t.category || 'autre', type: t.type || 'hebdomadaire',
@@ -2332,6 +2575,8 @@
               archivedFromActive: false, isDefault: false,
               createdBy: name, createdAt: FV.serverTimestamp(),
               order: (nextExisting.length + op.i),
+              ...(!isWeekly(t) ? { copiedFrom: t.id } : dk !== null ? { defaultKey: dk }
+                : { seedRoot: _carryRoot(t), ...(_lookalike(t) !== null ? { idUnsure: true } : {}) }),
             });
           }
         });
@@ -2462,9 +2707,11 @@
       const name  = _currentUserName();
       const batch = db.batch();
       if (replace) {
-        _tasks.filter(t => t.dayId === dayId).forEach(t => {
+        const gone = _tasks.filter(t => t.dayId === dayId);
+        gone.forEach(t => {
           batch.delete(db.collection('org_tasks').doc(t.id));
         });
+        _traceRemoved(batch, _weekKey, gone);
       }
       const existing = replace ? [] : _tasks.filter(t => !t.archivedFromActive && t.dayId === dayId);
       const existTitles = existing.map(t => t.title.trim().toLowerCase());
@@ -2963,7 +3210,10 @@
     MX.closeModal();
     MX.syncStart();
     try {
-      await db.collection('org_tasks').doc(taskId).delete();
+      const task = _tasks.find(x => x.id === taskId), batch = db.batch();
+      batch.delete(db.collection('org_tasks').doc(taskId));
+      if (task) _traceRemoved(batch, task.weekKey || _weekKey, [task]);
+      await batch.commit();
       MX.syncEnd();
       MX.toast('Tâche supprimée');
     } catch(e) { MX.syncFail(); MX.toast('Erreur: ' + e.message, true); }
@@ -3130,7 +3380,10 @@
     MX.closeModal();
     MX.syncStart();
     try {
-      await db.collection('org_tasks').doc(seriesId).delete();
+      const origin = _recurOrigins.concat(_tasks).find(x => x.id === seriesId), batch = db.batch();
+      batch.delete(db.collection('org_tasks').doc(seriesId));
+      if (origin) _traceRemoved(batch, origin.weekKey || _weekKey, [origin]);
+      await batch.commit();
       MX.syncEnd();
       MX.toast('Série supprimée');
     } catch(e) { MX.syncFail(); MX.toast('Erreur: ' + e.message, true); }
@@ -3480,7 +3733,7 @@
     // Validation rapide en un clic
     _quickValidate,
     // Vue simplifiée (À FAIRE / FAIT) — accès lecture + rafraîchissement
-    _simpleApi, _rerender, _initWeek,
+    _simpleApi, _rerender, _initWeek, _restoreDefault,
     // Priorités personnalisables
     openPriorityConfig, _updatePrioField, _doAddPrioLevel,
     openDeletePrioLevel, _doDeletePrioLevel,

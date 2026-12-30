@@ -6,6 +6,12 @@
 //      passées / marquées intactes ; aucun affichage hors du module ;
 //   D. report hebdomadaire : semaines sautées, identifiants de longueur
 //      constante, aucun succès annoncé en cas d'échec ;
+//   E. suppressions jamais annulées (semaines dupliquées, vidées), homonymes
+//      distingués par leur identité, limite de recherche explicite, aucun
+//      doublon après « Dupliquer la semaine » ;
+//   F. doute = question : aucune réponse précochée (suppression faite avec une
+//      ancienne version, copie sans identité), contrôles par défaut arrêtés
+//      durablement et rétablis ;
 //   B. changement de compte : la vue choisie, le filtre et les états
 //      temporaires de la vue simplifiée ne passent jamais d'un compte à l'autre.
 // tests/mock-firebase.js (aucun réseau, aucune donnée réelle).
@@ -24,6 +30,7 @@ function ok(label, cond, extra) {
   else { oks++; console.log('ok   ' + label); }
 }
 setTimeout(() => { console.error('\nTIMEOUT GLOBAL (240s)'); process.exit(1); }, 240000);
+const DEF = ['Contrôle carnets sécurité|sécurité', 'Vérification registre piscine|réglementaire', 'Contrôle stock EPI|stock', 'Contrôle affichages réglementaires|réglementaire', 'Vérification contrats prestataires|administratif', 'Contrôle chambres PMR|hébergement'];
 
 // Clé ISO de la semaine « aujourd'hui + n semaines », calculée dans la page
 // (même fuseau que l'application).
@@ -80,7 +87,29 @@ const view = page => page.evaluate(() => ({
 async function clickNav(page, sel, times) {
   for (let i = 0; i < (times || 1); i++) { await dismiss(page); await page.click(sel, { force: true }); await wait(page, 350); }
 }
-async function modalAction(page, opener, label) {
+// Fenêtre « Tâches hebdomadaires à confirmer » (identité ou suppression incertaine).
+const carryDlg = page => page.evaluate(() => {
+  const d = document.getElementById('or-carry-dlg');
+  if (!d || !document.getElementById('modal-bg').classList.contains('show')) return null;
+  return { title: document.getElementById('m-title').textContent, limit: (document.getElementById('or-carry-limit') || {}).innerText || null, txt: d.innerText,
+    items: Array.from(d.querySelectorAll('.or-carry-item')).map(i => ({ root: i.dataset.key, on: !!i.querySelector('.or-ask-in:checked'), label: i.innerText.trim() })) };
+});
+const clickModal = async (page, label) => {
+  const found = await page.evaluate(l => { const b = Array.from(document.querySelectorAll('#m-actions button')).find(x => x.textContent.trim() === l); if (b) b.click(); return !!b; }, label);
+  await wait(page, 700);
+  return found;
+};
+// Répond à chaque question : oui sauf pour les identités listées dans no.
+const answer = (page, no) => page.evaluate(no => document.querySelectorAll('#or-carry-dlg .or-carry-item').forEach(i => { i.querySelector('.or-ask-in[value="' + (no === '*' || (no || []).includes(i.dataset.key) ? 0 : 1) + '"]').checked = true; }), no);
+// Tout ajouter (le journal de synchronisation repart de zéro : seule compte
+// l'écriture qui suit).
+async function acceptCarry(page) {
+  if (!(await carryDlg(page))) return false;
+  await answer(page);
+  await page.evaluate(() => { if (window.__sync) window.__sync = []; });
+  return clickModal(page, 'Initialiser');
+}
+async function modalAction(page, opener, label, keepDlg) {
   await page.evaluate(fn => MX.Pages.OrgResp[fn](), opener);
   await wait(page, 200);
   const found = await page.evaluate(l => {
@@ -89,6 +118,7 @@ async function modalAction(page, opener, label) {
     return !!b;
   }, label);
   await wait(page, 700);
+  if (!keepDlg) await acceptCarry(page);
   return found;
 }
 async function snapshot(page) {
@@ -146,8 +176,9 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
       { id: 'haute', label: 'Haute', color: '#EF4444', description: '', order: 0 },
       { id: 'normale', label: 'Normale', color: '#22C55E', description: '', order: 1 },
       { id: 'basse', label: 'Basse', color: '#3B82F6', description: '', order: 2 } ] });
+    for (const [i, d] of k.DEF.entries()) await db.collection('org_tasks').doc('prevDef' + i).set({ title: d.split('|')[0], category: d.split('|')[1], description: '', type: 'hebdomadaire', isDefault: true, weekKey: k.m1, dayId: null, order: i, done: false, status: 'todo' });
     await db.collection('org_tasks').doc('prevHebdo').set({ title: 'Ronde hebdo', type: 'hebdomadaire', isDefault: false, weekKey: k.m1, dayId: null, order: 7, assignedTo: ['Alban', 'Jordan'], priority: 'haute', done: false, status: 'todo', createdBy: 'Alban' });
-  }, K);
+  }, Object.assign({ DEF }, K));
   await pinLogin(page, 'sophie', '9999');
   const sStart = await snapshot(page);
   // Ouverture du module + 2 retours immédiats à la semaine en cours.
@@ -227,8 +258,10 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const carriedP2 = 'seed_' + K.p2 + '_c_prevHebdo';
   ok('A.20b Semaine intermédiaire non initialisée : report depuis la dernière semaine initialisée', w2.ids.indexOf(carriedP2) !== -1 && w2.cfg.seed.carried === 1 && w2.cfg.seed.from === K.c, w2.cfg && w2.cfg.seed);
   const addedP2 = w2.ids.filter(id => id !== carriedP2).filter(id => ['manP2a', 'manP2b'].indexOf(id) === -1 && id !== 'seed_' + K.p2 + '_d0');
-  ok('A.20 Semaine préparée : seules les tâches par défaut manquantes sont ajoutées (titre déjà présent et identifiant occupé ignorés)', addedP2.length === 4 && w2.defaults === 4 && addedP2.every(id => /^seed_.*_d[1-5]$/.test(id)) && w2.docs.filter(d => /stock epi/i.test(d.title)).length === 1, { ids: w2.ids, seed: w2.cfg && w2.cfg.seed });
-  ok('A.21 Marqueur : tâches conservées et ignorées tracées', !!(w2.cfg && w2.cfg.seed && w2.cfg.seed.kept === 3 && w2.cfg.seed.skipped === 2 && w2.cfg.seed.defaults === 4), w2.cfg && w2.cfg.seed);
+  // Identité, jamais le titre : la ponctuelle « Contrôle stock EPI » du jeudi ne
+  // remplace pas la tâche par défaut du même nom.
+  ok('A.20 Semaine préparée : tâches par défaut ajoutées (identifiant occupé ignoré), une ponctuelle homonyme ne les bloque pas', addedP2.length === 5 && w2.defaults === 5 && addedP2.every(id => /^seed_.*_d[1-5]$/.test(id)) && w2.docs.filter(d => /stock epi/i.test(d.title)).length === 2, { ids: w2.ids, seed: w2.cfg && w2.cfg.seed });
+  ok('A.21 Marqueur : tâches conservées et ignorées tracées', !!(w2.cfg && w2.cfg.seed && w2.cfg.seed.kept === 3 && w2.cfg.seed.skipped === 1 && w2.cfg.seed.defaults === 5), w2.cfg && w2.cfg.seed);
   await modalAction(page, '_doLaunchWeek', 'Lancer');                                       // → S+3 (marqueur présent)
   ok('A.22 Semaine déjà initialisée (marqueur d\'un autre appareil) : aucune réinitialisation, pas de bandeau', (await curWeek(page)) === K.p3 && (await weekDocs(page, K.p3)).n === 0 && (await banner()) === null);
   const passTxt = await page.evaluate(() => { MX.Pages.OrgResp._doCloseWeek(); const t = document.getElementById('modal-bg').innerText; MX.closeModal(); return t; });
@@ -259,7 +292,7 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   await page.evaluate(() => MX.Pages.OrgResp._goToCurrentWeek()); await wait(page, 300);
   await page.evaluate(() => { MX.Pages.OrgResp._prevWeek(); MX.Pages.OrgResp._prevWeek(); }); await wait(page, 400);
   await modalAction(page, '_doLaunchWeek', 'Lancer');
-  ok('A.31 Semaine passée : Lancer n\'y ajoute rien', (await curWeek(page)) === K.m1 && (await weekDocs(page, K.m1)).n === 1 && sameSnap(s2, await snapshot(page)));
+  ok('A.31 Semaine passée : Lancer n\'y ajoute rien', (await curWeek(page)) === K.m1 && (await weekDocs(page, K.m1)).n === 7 && sameSnap(s2, await snapshot(page)));
   const kept = (await snapshot(page)).org_tasks;
   ok('A.32 Toutes les tâches présentes avant les initialisations sont inchangées', s0.org_tasks.every(x => kept.indexOf(x) !== -1) && s1.org_tasks.every(x => kept.indexOf(x) !== -1));
 
@@ -346,14 +379,15 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const newPage = async () => {
     const p = await (await browser.newContext({ serviceWorkers: 'block' })).newPage();
     const errs = await boot(p, { width: 1280, height: 900 });
-    await p.evaluate(async wk => {
+    await p.evaluate(async ({ wk, DEF }) => {
+      for (const [i, d] of DEF.entries()) await db.collection('org_tasks').doc('D' + i).set({ title: d.split('|')[0], category: d.split('|')[1], description: '', type: 'hebdomadaire', isDefault: true, weekKey: wk, dayId: null, order: i, done: false, status: 'todo' });
       const hebdo = { type: 'hebdomadaire', isDefault: false, dayId: null, done: true, status: 'done', doneBy: 'Alban', createdBy: 'Alban' };
       await db.collection('org_tasks').doc('H').set(Object.assign({}, hebdo, { title: 'Ronde hebdo', weekKey: wk, order: 1, assignedTo: ['Alban', 'Jordan'], priority: 'haute' }));
       // Messages et état de synchronisation réellement émis.
       window.__toasts = []; window.__sync = [];
       const toast = MX.toast; MX.toast = function (m, e) { window.__toasts.push([String(m), !!e]); return toast.apply(this, arguments); };
       ['syncStart', 'syncEnd', 'syncFail'].forEach(k => { const o = MX[k]; MX[k] = function () { window.__sync.push(k); return o.apply(this, arguments); }; });
-    }, K.m1);
+    }, { wk: K.m1, DEF });
     await pinLogin(p, 'sophie', '9999');
     await openOrgResp(p);
     return { p, errs };
@@ -390,9 +424,9 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     await go(p, K.p6);
     await modalAction(p, '_doLaunchWeek', 'Lancer');
     const w7b = await weekDocs(p, K.p7);
-    ok('D.5 Semaine sautée avec ses propres tâches : reportées, sans doublon, la version la plus récente l\'emporte', w7b.n === 8 && weekly(w7b, 'Hebdo locale').length === 1 && weekly(w7b, 'Ronde hebdo').length === 1 && JSON.stringify(weekly(w7b, 'Ronde hebdo')[0].assignedTo) === '["Kevin"]', w7b.ids);
+    ok('D.5 Semaine sautée avec ses propres tâches : reportées une fois ; deux tâches DISTINCTES de même titre sont toutes deux conservées', w7b.n === 9 && weekly(w7b, 'Hebdo locale').length === 1 && JSON.stringify(weekly(w7b, 'Ronde hebdo').map(t => String(t.assignedTo)).sort()) === '["Alban,Jordan","Kevin"]', w7b.ids);
     // Suppression volontaire dans une semaine initialisée : respectée.
-    await p.evaluate(async id => { await db.collection('org_tasks').doc(id).delete(); }, weekly(w7b, 'Ronde hebdo')[0]._id);
+    await p.evaluate(async ids => { for (const id of ids) await db.collection('org_tasks').doc(id).delete(); }, weekly(w7b, 'Ronde hebdo').map(t => t._id));
     await modalAction(p, '_doLaunchWeek', 'Lancer');
     const w8b = await weekDocs(p, K.p8);
     ok('D.6 Tâche supprimée d\'une semaine initialisée : ne réapparaît pas', weekly(w8b, 'Ronde hebdo').length === 0 && weekly(w8b, 'Hebdo locale').length === 1, w8b.ids);
@@ -470,7 +504,7 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     // Réseau rétabli : reprise par le bandeau.
     await p.evaluate(() => { db.collection = window.__col; });
     const wk = await curWeek(p);
-    await resetLog(p); await p.evaluate(() => document.querySelector('.or-init-btn').click()); await wait(p, 600);
+    await resetLog(p); await p.evaluate(() => document.querySelector('.or-init-btn').click()); await wait(p, 600); await acceptCarry(p);
     l = await log(p); const w = await weekDocs(p, wk);
     ok('D.18 Réseau rétabli : la reprise crée toutes les tâches, report compris', w.n === 7 && weekly(w, 'Ronde hebdo').length === 1 && l.t.length === 1 && /initialisée ✓/.test(l.t[0][0]), l);
     // Écriture lente : aucun succès avant la fin.
@@ -481,6 +515,274 @@ const sameSnap = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     ok('D.20 Aucune erreur JavaScript (échecs réseau)', errs.length === 0, errs);
   };
   await Promise.all([chain(), longRun(), failures3()]);
+
+  // ════════ E. SUPPRESSIONS, HOMONYMES, LIMITE, DUPLICATION ════════
+  // Chaque scénario : base vierge, tâches posées par setup(wk), vrais boutons.
+  const N = await page.evaluate(() => { const o = {}; for (let i = -40; i <= 5; i++) o[i] = __wk(i); return o; });
+  const hebdo = (title, wk, x) => Object.assign({ title, description: '', category: 'autre', type: 'hebdomadaire', isDefault: false, dayId: null, weekKey: wk, order: 8, assignedTo: ['Alban'], priority: 'haute', done: false, status: 'todo', createdBy: 'Alban' }, x);
+  const defauts = (wk, x) => DEF.reduce((o, d, i) => { o['def' + i + wk] = hebdo(d.split('|')[0], wk, Object.assign({ category: d.split('|')[1], isDefault: true, assignedTo: null, order: i }, x)); return o; }, {});
+  const allErrs = [];
+  const scene = async (tasks, cfgs) => {
+    const p = await (await browser.newContext({ serviceWorkers: 'block' })).newPage();
+    allErrs.push(await boot(p, { width: 1280, height: 900 }));
+    await p.evaluate(async ({ tasks, cfgs }) => {
+      for (const id in tasks) await db.collection('org_tasks').doc(id).set(tasks[id]);
+      for (const id in cfgs) await db.collection('org_config').doc(id).set(cfgs[id]);
+      window.__toasts = []; const toast = MX.toast; MX.toast = function (m, e) { window.__toasts.push([String(m), !!e]); return toast.apply(this, arguments); };
+    }, { tasks, cfgs: cfgs || {} });
+    await pinLogin(p, 'sophie', '9999');
+    await openOrgResp(p);
+    return p;
+  };
+  const suppr = async (p, id) => { await p.evaluate(i => MX.Pages.OrgResp.openDelete(i), id); await clickModal(p, 'Supprimer'); };
+  const dupl = async (p, opts) => { await p.evaluate(o => { MX.Pages.OrgResp.openDuplicateWeek(); Object.keys(o || {}).forEach(k => { document.getElementById(k).checked = o[k]; }); }, opts); await clickModal(p, 'Dupliquer'); };
+  const init = async p => { await p.evaluate(() => { MX.Pages.OrgResp._initWeek(); }); await wait(p, 700); };
+  const launch = p => modalAction(p, '_doLaunchWeek', 'Lancer', true);
+  const toasts = p => p.evaluate(() => window.__toasts.splice(0));
+  const named = (w, t) => w.docs.filter(d => d.title === t);
+  const uniq = w => DEF.every(d => named(w, d.split('|')[0]).length === 1);
+  const titles = w => w.docs.map(d => d.title + '@' + (d.assignedTo || '')).sort();
+
+  const e1 = async () => { // Semaine DUPLIQUÉE puis suppression dans la copie
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[0]), G: hebdo('Graissage', N[0]) }, defauts(N[0])));
+    await dupl(p);
+    let w = await weekDocs(p, N[1]);
+    ok('E.1 « Dupliquer la semaine » : les copies conservent l\'identité d\'origine', w.n === 8 && named(w, 'Ronde')[0].seedRoot === 'H' && w.docs.filter(d => Number.isInteger(d.defaultKey)).length === 6, titles(w));
+    await go(p, N[1]);
+    await suppr(p, named(w, 'Ronde')[0]._id);
+    await suppr(p, named(w, 'Contrôle stock EPI')[0]._id);
+    w = await weekDocs(p, N[1]);
+    ok('E.2 Suppression tracée dans la semaine (même lot), autres tâches intactes', w.n === 6 && !!w.cfg.removed['c:H'] && !!w.cfg.removed['d:2'], w.cfg);
+    await launch(p);
+    const dlg = await carryDlg(p); await answer(p); await clickModal(p, 'Initialiser');
+    const w2 = await weekDocs(p, N[2]);
+    ok('E.3 Semaine dupliquée, tâche supprimée dans la copie, Lancer : ni reportée, ni proposée ; seul le contrôle supprimé est demandé', !!dlg && dlg.items.length === 1 && dlg.items[0].root === 'd:2' && /Supprimé en S/.test(dlg.items[0].label) && named(w2, 'Ronde').length === 0 && named(w2, 'Graissage').length === 1, { dlg, t: titles(w2) });
+    ok('E.4 Après duplication, le report suivant ne crée AUCUN doublon (6 tâches par défaut + 1)', w2.n === 7 && uniq(w2), titles(w2));
+    await go(p, N[1]); await init(p);
+    w = await weekDocs(p, N[1]);
+    ok('E.5 « Initialiser » la semaine dupliquée : ni doublon, ni retour des tâches supprimées', w.n === 6 && !!w.cfg.seed && named(w, 'Ronde').length === 0 && named(w, 'Contrôle stock EPI').length === 0, titles(w));
+  };
+  const e2 = async () => { // Semaine entièrement VIDÉE avec cette version
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-1]), D1: hebdo(DEF[0].split('|')[0], N[-1], { isDefault: true }), H0: hebdo('Ronde', N[0], { seedRoot: 'H' }) }, defauts(N[0])));
+    for (const d of (await weekDocs(p, N[0])).docs) await suppr(p, d._id);
+    ok('E.6 Semaine vidée tâche par tâche : 7 traces', (await weekDocs(p, N[0])).n === 0 && Object.keys((await weekDocs(p, N[0])).cfg.removed).length === 7);
+    await launch(p);
+    const dlg = await carryDlg(p); await answer(p, '*'); await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[1]);
+    ok('E.7 Semaine entièrement vidée puis Lancer : les 6 contrôles sont demandés, la tâche hebdomadaire supprimée ne l\'est pas ; refus : rien ne revient', !!dlg && dlg.items.every(i => /^d:/.test(i.root)) && dlg.items.length === 6 && w.n === 0 && !!w.cfg.seed, { dlg, t: titles(w) });
+    await go(p, N[0]); await init(p);
+    ok('E.8 « Initialiser » la semaine vidée : elle reste vide', (await weekDocs(p, N[0])).n === 0, titles(await weekDocs(p, N[0])));
+  };
+  const e3 = async () => { // Semaine vidée par une ANCIENNE version : aucune trace
+    const xss = '<img src=x onerror="window.__pwn=1">';
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-2]), G: hebdo(xss, N[-2], { description: '"\'><b>x' }) }, defauts(N[-2])));
+    const before = await snapshot(p);
+    await init(p);
+    const dlg = await carryDlg(p);
+    ok('E.9 Ancienne semaine vidée ou jamais ouverte : rien n\'est reporté sans choix du responsable', !!dlg && dlg.items.length === 2 && dlg.items.every(i => !i.on && /ne peut pas le savoir/.test(i.label)) && dlg.limit === null && sameSnap(before, await snapshot(p)), dlg);
+    ok('E.10 Titres et descriptions affichés sans exécution (échappés)', await p.evaluate(() => !window.__pwn && !document.querySelector('#or-carry-dlg img, #or-carry-dlg b')));
+    await toasts(p); await clickModal(p, 'Annuler');
+    let t = await toasts(p);
+    ok('E.11 Annuler : rien d\'écrit, « Semaine NON initialisée », bandeau toujours proposé', sameSnap(before, await snapshot(p)) && t.length === 1 && t[0][1] && /NON initialisée/.test(t[0][0]) && await p.evaluate(() => !!document.querySelector('.or-init-btn')), t);
+    await init(p);
+    await toasts(p); await clickModal(p, 'Initialiser');
+    t = await toasts(p);
+    ok('E.11b Valider sans répondre : refusé, rien d\'écrit, fenêtre toujours ouverte', !!(await carryDlg(p)) && sameSnap(before, await snapshot(p)) && t.length === 1 && t[0][1] && /Choix manquant pour 2 tâches/.test(t[0][0]), t);
+    await p.evaluate(() => { document.querySelector('.or-carry-item[data-key="c:G"] .or-ask-in[value="1"]').checked = true; });
+    await clickModal(p, 'Initialiser');
+    ok('E.11c Réponse partielle : refusée aussi', !!(await carryDlg(p)) && sameSnap(before, await snapshot(p)));
+    await answer(p, ['c:H']);
+    await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[0]);
+    ok('E.12 « Ne pas ajouter » : non reportée ; « Ajouter » : reportée', w.n === 7 && named(w, 'Ronde').length === 0 && named(w, xss).length === 1, titles(w));
+    await launch(p);
+    ok('E.13 La tâche écartée ne revient pas la semaine suivante', (await carryDlg(p)) === null && named(await weekDocs(p, N[1]), 'Ronde').length === 0);
+  };
+  const e4 = async () => { // HOMONYMES
+    const p = await scene(Object.assign({
+      A: hebdo('Ronde', N[0], { description: 'Bât A' }), B: hebdo('Ronde', N[0], { description: 'Bât B', assignedTo: ['Kevin'] }),
+      P: hebdo('Ronde', N[1], { type: 'unique', dayId: 'mardi', assignedTo: ['Bryan'] }), Q: hebdo('Contrôle stock EPI', N[1], { type: 'unique', dayId: 'jeudi', category: 'stock' }) }, defauts(N[0])));
+    const ponct = JSON.stringify(named(await weekDocs(p, N[1]), 'Ronde'));
+    await launch(p);
+    const w = await weekDocs(p, N[1]);
+    ok('E.14 Ponctuelle homonyme déjà planifiée : les deux tâches hebdomadaires sont reportées', JSON.stringify(named(w, 'Ronde').map(d => d.type + d.description).sort()) === '["hebdomadaireBât A","hebdomadaireBât B","unique"]', titles(w));
+    ok('E.15 Ponctuelle homonyme d\'une tâche par défaut : la tâche par défaut est créée quand même', w.defaults === 6 && named(w, 'Contrôle stock EPI').length === 2);
+    ok('E.16 La tâche ponctuelle n\'est pas modifiée', JSON.stringify(w.docs.filter(d => d._id === 'P')) === ponct);
+    await launch(p);
+    const w2 = await weekDocs(p, N[2]);
+    ok('E.17 Semaine d\'après : la chaîne hebdomadaire continue, la ponctuelle n\'est pas reportée', w2.n === 8 && named(w2, 'Ronde').length === 2 && named(w2, 'Ronde').every(d => d.type === 'hebdomadaire'), titles(w2));
+    await go(p, N[2]); await suppr(p, 'seed_' + N[2] + '_c_A');
+    await launch(p);
+    ok('E.18 Supprimer une homonyme ne supprime pas l\'autre', JSON.stringify(named(await weekDocs(p, N[3]), 'Ronde').map(d => d.description)) === '["Bât B"]');
+    const u = await p.evaluate(async wk => { MX.Pages.OrgResp._prevWeek(); return wk; }, N[2]); await wait(p, 300);
+    await p.evaluate(async wk => { await db.collection('org_tasks').doc('U').set({ title: 'Ponctuelle', type: 'unique', isDefault: false, weekKey: wk, dayId: 'lundi', done: false, status: 'todo', order: 1 }); }, u); await wait(p, 200);
+    const rm = JSON.stringify((await weekDocs(p, N[2])).cfg.removed); await suppr(p, 'U');
+    ok('E.19 Suppression d\'une ponctuelle : aucune trace (jamais reportée)', JSON.stringify((await weekDocs(p, N[2])).cfg.removed) === rm && named(await weekDocs(p, N[2]), 'Ponctuelle').length === 0);
+  };
+  const e5 = async () => { // Homonymes distinctes dans deux semaines ; même racine deux fois
+    const p = await scene(Object.assign({ A: hebdo('Ronde', N[-2], { description: 'Bât A' }), B: hebdo('Ronde', N[-1], { description: 'Bât B' }), X: hebdo('Tâche X', N[-1]), ['seed_2026_W40_c_X']: hebdo('Tâche Y', N[-1]) }, defauts(N[-2]), defauts(N[-1], { isDefault: false, defaultKey: undefined })));
+    await p.evaluate(async wk => { for (let i = 0; i < 6; i++) { const r = db.collection('org_tasks').doc('def' + i + wk), d = (await r.get()).data(); await r.set(Object.assign({}, d, { defaultKey: i })); } }, N[-1]);
+    await init(p);
+    const dlg = await carryDlg(p);
+    ok('E.20 Homonymes distinctes sur deux semaines : la plus ancienne est proposée, jamais ignorée en silence', !!dlg && dlg.items.length === 1 && dlg.items[0].root === 'c:A' && /Bât A/.test(dlg.items[0].label) && /3 tâches de la semaine précédente/.test(dlg.txt), dlg);
+    await answer(p); await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[0]);
+    ok('E.21 … les deux homonymes sont reportées', JSON.stringify(named(w, 'Ronde').map(d => d.description).sort()) === '["Bât A","Bât B"]', titles(w));
+    ok('E.22 Deux tâches de même racine dans une semaine : aucune n\'écrase l\'autre', named(w, 'Tâche X').length === 1 && named(w, 'Tâche Y').length === 1, w.ids);
+  };
+  const e6 = async () => { // Semaine dupliquée par une ANCIENNE version (copies sans marqueur)
+    const copies = defauts(N[-1], { isDefault: false });
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-2]), cH: hebdo('Ronde', N[-1], { assignedTo: null }) }, defauts(N[-2]), copies));
+    await init(p);
+    const dlg = await carryDlg(p); await answer(p, dlg.items.map(i => i.root).filter(k => k !== 'c:cH')); await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[0]);
+    ok('E.23 Copies d\'une ancienne duplication : aucune fusion silencieuse, chaque copie sans identité est demandée ; « la même tâche » : aucun doublon', dlg.items.length === 7 && dlg.items.filter(i => /simple copie du contrôle/.test(i.label)).length === 6 && dlg.items.some(i => i.root === 'c:H' && /même tâche, ou une autre/.test(i.label)) && /1 tâche de la semaine précédente/.test(dlg.txt) && w.n === 7 && uniq(w) && named(w, 'Ronde').length === 1, titles(w));
+  };
+  const e7 = async () => { // LIMITE de 26 semaines
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-27]) }, defauts(N[-27])));
+    const before = await snapshot(p);
+    await init(p); await wait(p, 300);
+    const dlg = await carryDlg(p), t = await toasts(p);
+    ok('E.24 Au-delà de 26 semaines : avertissement explicite, aucun succès annoncé, rien d\'écrit', !!dlg && /limite de 26 semaines/.test(dlg.title) && /ne seront PAS reportées/.test(dlg.limit) && !t.some(x => /✓/.test(x[0])) && sameSnap(before, await snapshot(p)), { dlg, t });
+    await clickModal(p, 'Annuler');
+    ok('E.25 Annuler : semaine non initialisée, tâche d\'origine intacte', sameSnap(before, await snapshot(p)));
+    await init(p); await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[0]);
+    ok('E.26 Accepter : tâches par défaut créées en connaissance de cause', w.n === 6 && w.defaults === 6 && !!w.cfg.seed, titles(w));
+  };
+  const e8 = async () => { // Exactement 26 semaines, puis aucune donnée ancienne
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-26]) }, defauts(N[-26])));
+    await init(p);
+    const dlg = await carryDlg(p);
+    ok('E.27 Exactement 26 semaines : tâche proposée, sans message de limite', !!dlg && dlg.limit === null && dlg.items.length === 1, dlg);
+    await answer(p);
+    await clickModal(p, 'Initialiser');
+    ok('E.28 … et reportée', named(await weekDocs(p, N[0]), 'Ronde').length === 1);
+    const q = await scene({});
+    await init(q);
+    ok('E.29 Première utilisation (aucune ancienne tâche) : initialisation directe, sans fenêtre', (await carryDlg(q)) === null && (await weekDocs(q, N[0])).n === 6);
+  };
+  const e9 = async () => { // Duplication : identité dans la semaine de destination
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[0]), V: hebdo('Visite', N[0], { type: 'unique', dayId: 'lundi' }), P: hebdo('Ronde', N[1], { type: 'unique', dayId: 'mardi' }) }, defauts(N[0])));
+    await dupl(p);
+    let w = await weekDocs(p, N[1]);
+    ok('E.30 Dupliquer : une ponctuelle homonyme n\'empêche pas la copie de la tâche hebdomadaire', w.n === 9 && named(w, 'Ronde').length === 2 && named(w, 'Visite')[0].dayId === 'lundi' && named(w, 'Visite')[0].seedRoot === undefined, titles(w));
+    await dupl(p);
+    ok('E.31 Dupliquer deux fois : aucun doublon', (await weekDocs(p, N[1])).n === 9);
+    await launch(p); await go(p, N[1]); await init(p);
+    ok('E.32 Dupliquer puis initialiser : aucun doublon', (await weekDocs(p, N[1])).n === 9 && !!(await weekDocs(p, N[1])).cfg.seed, titles(await weekDocs(p, N[1])));
+    await launch(p);
+    w = await weekDocs(p, N[2]);
+    ok('E.33 Report suivant : 6 tâches par défaut + 1 hebdomadaire', w.n === 7 && uniq(w) && named(w, 'Ronde').length === 1, titles(w));
+    await go(p, N[1]); await dupl(p);
+    ok('E.34 Dupliquer vers une semaine déjà initialisée : seules les ponctuelles sont ajoutées', (await weekDocs(p, N[2])).n === 9 && uniq(await weekDocs(p, N[2])), titles(await weekDocs(p, N[2])));
+    await dupl(p, { 'or-wdup-replace': true });
+    w = await weekDocs(p, N[2]);
+    ok('E.35 Dupliquer avec « Remplacer » : semaine remplacée, aucun doublon', w.n === 9 && uniq(w), titles(w));
+    await go(p, N[2]); await launch(p);
+    w = await weekDocs(p, N[3]);
+    ok('E.36 … et report suivant sans doublon ni perte', w.n === 7 && uniq(w) && named(w, 'Ronde').length === 1, titles(w));
+  };
+
+  // ════════ F. DOUTE = QUESTION, CONTRÔLES PAR DÉFAUT ARRÊTÉS ════════
+  const reasons = d => d ? d.items.map(i => i.root + (i.on ? '!' : '')).sort().join() : null;
+  const stopBanner = p => p.evaluate(() => { const b = document.querySelector('.or-stopped-banner'); return b && b.innerText; });
+  const f1 = async () => { // Contrôle supprimé avec cette version : question une fois, choix durable
+    const p = await scene(defauts(N[0]));
+    await suppr(p, 'def2' + N[0]);
+    await launch(p);
+    const before = await snapshot(p); let dlg = await carryDlg(p);
+    ok('F.1 Contrôle par défaut supprimé : la semaine suivante demande, sans réponse précochée, rien d\'écrit', reasons(dlg) === 'd:2' && /arrêter ce contrôle/.test(dlg.items[0].label) && /5 contrôles par défaut/.test(dlg.txt) && (await weekDocs(p, N[1])).n === 0, dlg);
+    ok('F.1b La question elle-même n\'écrit rien', sameSnap(before, await snapshot(p)));
+    await toasts(p); await answer(p, '*'); await clickModal(p, 'Initialiser');
+    let w = await weekDocs(p, N[1]), t = await toasts(p);
+    ok('F.2 « Arrêter » : 5 contrôles créés, arrêt enregistré et annoncé', w.n === 5 && named(w, 'Contrôle stock EPI').length === 0 && w.cfg.removed['d:2'].stopped === true && t.length === 1 && /1 contrôle arrêté/.test(t[0][0]), { t, cfg: w.cfg });
+    ok('F.3 Arrêt toujours visible : bandeau avec « Rétablir »', /Contrôle stock EPI/.test(await stopBanner(p)) && /Rétablir/.test(await stopBanner(p)), await stopBanner(p));
+    await launch(p); const d2 = await carryDlg(p); await launch(p); const d3 = await carryDlg(p);
+    w = await weekDocs(p, N[3]);
+    ok('F.4 Arrêt conservé les semaines suivantes, sans reposer la question', d2 === null && d3 === null && (await weekDocs(p, N[2])).n === 5 && w.n === 5 && w.cfg.removed['d:2'].stopped === true, titles(w));
+    await go(p, N[3]); await dupl(p); await go(p, N[4]); await launch(p);
+    w = await weekDocs(p, N[5]);
+    ok('F.5 Arrêt conservé à travers une semaine seulement dupliquée', (await carryDlg(p)) === null && w.n === 5 && (w.cfg.removed['d:2'] || {}).stopped === true, titles(w));
+    await go(p, N[2]);
+    await p.evaluate(() => { document.querySelector('.or-stopped-banner .or-init-btn').click(); MX.Pages.OrgResp._restoreDefault(2); }); await wait(p, 600);
+    w = await weekDocs(p, N[2]);
+    ok('F.6 « Rétablir » (double clic) : contrôle recréé une seule fois, bandeau retiré', w.n === 6 && uniq(w) && (await stopBanner(p)) === null, titles(w));
+    await suppr(p, named(w, 'Contrôle stock EPI')[0]._id);
+    w = await weekDocs(p, N[2]);
+    ok('F.7 Nouvelle suppression après rétablissement : simple suppression, pas un arrêt', w.n === 5 && w.cfg.removed['d:2'].stopped === false && (await stopBanner(p)) === null, w.cfg.removed);
+  };
+  const f2 = async () => { // Rétabli puis semaine suivante ; suppression avec une ANCIENNE version
+    const d = defauts(N[-1]); delete d['def4' + N[-1]];
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-1]) }, d));
+    await init(p);
+    let dlg = await carryDlg(p);
+    ok('F.8 Contrôle manquant sans trace (ancienne version) : question, suppression jamais présentée comme certaine', reasons(dlg) === 'd:4' && /sans trace de suppression/.test(dlg.items[0].label) && /ne peut pas le savoir/.test(dlg.items[0].label) && /1 tâche de la semaine précédente/.test(dlg.txt), dlg);
+    await answer(p); await clickModal(p, 'Initialiser');
+    let w = await weekDocs(p, N[0]);
+    ok('F.9 « Ajouter » : contrôle recréé', w.n === 7 && uniq(w), titles(w));
+    await launch(p);
+    ok('F.10 … et plus aucune question ensuite', (await carryDlg(p)) === null && (await weekDocs(p, N[1])).n === 7);
+  };
+  const f3 = async () => { // Semaine préparée par une ancienne duplication, copie supprimée sans trace
+    const copies = defauts(N[0], { isDefault: false }); delete copies['def1' + N[0]];
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-1]), G: hebdo('Graissage', N[-1]), cG: hebdo('Graissage', N[0], { assignedTo: null }) }, defauts(N[-1]), copies));
+    const src = await snapshot(p);
+    await init(p);
+    const dlg = await carryDlg(p), item = k => (dlg.items.find(i => i.root === k) || {}).label || '';
+    ok('F.11 Semaine préparée par une ancienne version : rien n\'est ajouté ni fusionné d\'office', reasons(dlg) === 'c:G,c:H,d:0,d:1,d:2,d:3,d:4,d:5' && /peut-être supprimée volontairement/.test(item('c:H')) && /peut-être supprimée volontairement/.test(item('d:1')) && /contient déjà une tâche de même titre/.test(item('c:G')) && /contient déjà/.test(item('d:0')), dlg);
+    await p.evaluate(() => Array.from(document.querySelectorAll('.or-ask-all')).find(b => /Ne rien/.test(b.textContent)).click());
+    await clickModal(p, 'Initialiser');
+    const w = await weekDocs(p, N[0]), end = await snapshot(p);
+    ok('F.12 « Ne rien ajouter » : semaine laissée telle quelle ; seul le contrôle absent est arrêté', w.n === 6 && src.org_tasks.every(x => end.org_tasks.includes(x)) && Object.keys(w.cfg.removed).join() === 'd:1' && w.cfg.removed['d:1'].stopped, w.cfg);
+  };
+  const f4 = async () => { // Sosie d'un contrôle par défaut : tâche distincte ?
+    const p = await scene(Object.assign({ S: hebdo('Contrôle stock EPI', N[0], { category: 'stock', assignedTo: ['Kevin'] }) }, defauts(N[0])));
+    await launch(p);
+    let dlg = await carryDlg(p);
+    ok('F.13 Tâche identique à un contrôle par défaut : demandée, jamais absorbée en silence', reasons(dlg) === 'c:S' && /tâche distincte/.test(dlg.items[0].label) && /Kevin/.test(dlg.items[0].label), dlg);
+    await answer(p); await clickModal(p, 'Initialiser');
+    ok('F.14 « Ajouter » : les deux tâches existent, affectation conservée', (await weekDocs(p, N[1])).n === 7 && named(await weekDocs(p, N[1]), 'Contrôle stock EPI').some(d => String(d.assignedTo) === 'Kevin'));
+    await launch(p);
+    ok('F.15 Identité désormais établie : reportée sans nouvelle question', (await carryDlg(p)) === null && (await weekDocs(p, N[2])).n === 7);
+    await p.evaluate(async wk => { for (const d of (await db.collection('org_tasks').where('weekKey', '==', wk).get()).docs) await db.collection('org_tasks').doc(d.id).delete(); await db.collection('org_config').doc(wk).set({}); }, N[1]);
+    await go(p, N[0]); await dupl(p); await go(p, N[1]);
+    await p.evaluate(async wk => { for (const d of (await db.collection('org_tasks').where('weekKey', '==', wk).get()).docs) await db.collection('org_tasks').doc(d.id).delete(); await db.collection('org_config').doc(wk).set({}); }, N[2]);
+    const c = named(await weekDocs(p, N[1]), 'Contrôle stock EPI');
+    await launch(p); dlg = await carryDlg(p);
+    ok('F.16 Dupliquer un sosie : le doute est conservé et demandé au report suivant', c.length === 2 && c.filter(d => d.idUnsure === true).length === 1 && reasons(dlg) === 'c:S', { c, dlg });
+  };
+  const f5 = async () => { // Duplication : destination contenant des tâches peut-être identiques
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[0]), G: hebdo('Graissage', N[0]), V: hebdo('Visite', N[0], { type: 'unique', dayId: 'lundi' }),
+      oldH: hebdo('Ronde', N[1], { assignedTo: ['Kevin'] }), oldV: hebdo('Visite', N[1], { type: 'unique', dayId: 'jeudi' }) }, defauts(N[0])));
+    const before = await snapshot(p);
+    await dupl(p);
+    let dlg = await carryDlg(p);
+    ok('F.17 Dupliquer vers des homonymes sans identité : question, rien d\'écrit', reasons(dlg) === 'H,V' && sameSnap(before, await snapshot(p)), dlg);
+    await toasts(p); await clickModal(p, 'Annuler');
+    ok('F.18 Annuler : aucune copie, aucun succès annoncé', sameSnap(before, await snapshot(p)) && !(await toasts(p)).some(x => /✓/.test(x[0])));
+    await dupl(p); await answer(p, ['H']); await clickModal(p, 'Dupliquer');
+    let w = await weekDocs(p, N[1]);
+    ok('F.19 Réponses respectées : « Ronde » non copiée, « Visite » du lundi copiée en plus de celle du jeudi', named(w, 'Ronde').length === 1 && named(w, 'Visite').map(d => d.dayId).sort().join() === 'jeudi,lundi' && w.n === 10, titles(w));
+    await go(p, N[1]); await suppr(p, named(w, 'Graissage')[0]._id); await suppr(p, named(w, 'Contrôle stock EPI')[0]._id);
+    await go(p, N[0]); await dupl(p);
+    dlg = await carryDlg(p); await answer(p, '*'); await clickModal(p, 'Dupliquer');
+    ok('F.20 Dupliquer de nouveau : une tâche supprimée de la destination ne revient qu\'avec accord', dlg.items.filter(i => /Supprimée de la semaine de destination/.test(i.label)).length === 2 && (await weekDocs(p, N[1])).n === 8, dlg);
+  };
+  const f6 = async () => { // Copie supprimée (trace) dans une semaine non initialisée + original plus ancien
+    const p = await scene(Object.assign({ H: hebdo('Ronde', N[-1]), cH: hebdo('Ronde', N[0]) }, defauts(N[-1])));
+    await suppr(p, 'cH');
+    await launch(p);
+    const dlg = await carryDlg(p);
+    ok('F.21 Copie sans identité supprimée : l\'original plus ancien est demandé, jamais recréé ni écarté en silence', reasons(dlg) === 'c:H' && /a été supprimée de S/.test(dlg.items[0].label), dlg);
+    await p.setViewportSize({ width: 390, height: 844 }); await wait(p, 200);
+    ok('F.22 Mobile : fenêtre sans débordement', await p.evaluate(() => document.documentElement.scrollWidth <= 390 && document.getElementById('or-carry-dlg').scrollWidth <= document.getElementById('or-carry-dlg').clientWidth));
+  };
+  await Promise.all([e1(), e2(), e3(), e4(), e5()]);
+  await Promise.all([e6(), e7(), e8(), e9()]);
+  await Promise.all([f1(), f2(), f3()]);
+  await Promise.all([f4(), f5(), f6()]);
+  ok('E.37 Aucune erreur JavaScript (sections E et F)', allErrs.every(e => e.length === 0), allErrs.flat().slice(0, 3));
 
   const real = errors.filter(e => !/INTERNAL ASSERTION FAILED/.test(e));
   ok('Z.1 Aucune erreur JavaScript de la page', real.length === 0, real.slice(0, 3));
