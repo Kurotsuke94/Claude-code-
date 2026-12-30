@@ -1,0 +1,101 @@
+/* ═══════════════════════════════════════════════════════════════════════
+   ORGANISATION RESPONSABLE — VUE SIMPLIFIÉE (À FAIRE / FAIT) — Phase 1
+   Préfixe .ors-* exclusif : aucune règle de la vue Planning (.or-*), de la
+   Timeline (.or-cp-tl-*) ni de la bibliothèque des modèles n'est redéfinie.
+   Seule exception : l'accent du bouton d'accès .or-tab--simple, ajouté dans
+   la barre d'onglets du Planning.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+.or-tab.or-tab--simple { color: var(--cyan); border-color: rgba(139,92,246,.35); font-weight: 700; }
+.or-tab.or-tab--simple:hover { background: rgba(139,92,246,.10); }
+
+.ors-wrap { padding: 16px; max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+
+.ors-hdr { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ors-hdr-l { display: flex; align-items: center; gap: 10px; flex: 1 1 260px; min-width: 0; }
+.ors-hdr-ico { font-size: 22px; color: var(--cyan); }
+.ors-ttl { font-size: 18px; font-weight: 800; color: var(--text1); }
+.ors-sub { font-size: 12px; color: var(--text2); }
+.ors-nav { display: flex; align-items: center; gap: 6px; }
+.ors-nav-btn, .ors-back, .ors-filter, .ors-fields-btn, .ors-fields-reset, .ors-seg-btn, .ors-validate {
+  font: inherit; cursor: pointer; border-radius: 9px; border: 1px solid var(--border2);
+  background: var(--bg3); color: var(--text1); min-height: 36px;
+}
+.ors-nav-btn { width: 36px; display: inline-flex; align-items: center; justify-content: center; }
+.ors-week { font-size: 13px; font-weight: 700; color: var(--text1); padding: 0 6px; white-space: nowrap; }
+.ors-week-cur { color: var(--green); font-size: 11px; font-weight: 600; }
+.ors-back { padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+
+.ors-filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ors-filter { padding: 0 12px; font-size: 13px; }
+.ors-filter--on { background: rgba(139,92,246,.16); border-color: var(--cyan); color: var(--text1); font-weight: 700; }
+.ors-filter-cnt { font-size: 11px; color: var(--text2); margin-left: 4px; }
+.ors-fields-btn { margin-left: auto; padding: 0 12px; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+.ors-fields-btn--on { border-color: var(--cyan); }
+.ors-note { font-size: 12px; color: var(--text2); background: var(--bg3); border: 1px dashed var(--border2); border-radius: 9px; padding: 8px 10px; }
+
+.ors-fields { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; background: var(--bg2); border: 1px solid var(--border2); border-radius: 12px; padding: 10px 12px; }
+.ors-field { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text1); min-height: 32px; cursor: pointer; }
+.ors-fields-reset { padding: 0 10px; font-size: 12px; min-height: 30px; }
+.ors-fields-hint { flex-basis: 100%; font-size: 11px; color: var(--text2); }
+
+.ors-seg { display: none; gap: 6px; }
+.ors-seg-btn { flex: 1; font-weight: 700; font-size: 13px; }
+.ors-seg-btn span { font-weight: 600; color: var(--text2); margin-left: 4px; }
+.ors-seg-btn--on { background: rgba(139,92,246,.16); border-color: var(--cyan); }
+
+.ors-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
+.ors-col { background: var(--bg2); border: 1px solid var(--border2); border-radius: 14px; min-width: 0; }
+.ors-col-hdr { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--border2); }
+.ors-col-ttl { font-size: 13px; font-weight: 800; letter-spacing: .06em; color: var(--text1); }
+.ors-col--done .ors-col-ttl { color: var(--green); }
+.ors-col-cnt { font-size: 12px; font-weight: 700; color: var(--text2); background: var(--bg3); border-radius: 10px; padding: 1px 8px; }
+.ors-col-body { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.ors-empty { font-size: 12px; color: var(--text2); text-align: center; padding: 14px 0; }
+.ors-day { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: var(--text2); padding: 6px 2px 0; }
+
+.ors-card { background: var(--bg3); border: 1px solid var(--border2); border-left: 4px solid var(--ors-prio, #6B7280); border-radius: 10px; padding: 9px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ors-card--done { opacity: .78; }
+.ors-card--done .ors-card-title { text-decoration: line-through; text-decoration-color: rgba(148,163,184,.6); }
+.ors-card-title { font-size: 14px; font-weight: 700; color: var(--text1); overflow-wrap: anywhere; }
+.ors-card-desc { font-size: 12px; color: var(--text2); overflow-wrap: anywhere; }
+.ors-card-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.ors-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; border-radius: 8px; padding: 2px 8px; background: var(--bg2); border: 1px solid var(--border2); color: var(--text1); }
+.ors-chip--prio .ors-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ors-prio, #6B7280); }
+.ors-chip--st-done { color: var(--green); }
+.ors-chip--st-inprogress { color: #3B82F6; }
+.ors-card-rows { display: flex; flex-direction: column; gap: 3px; }
+.ors-row { display: flex; gap: 8px; font-size: 12px; min-width: 0; }
+.ors-k { color: var(--text2); flex: 0 0 auto; }
+.ors-v { color: var(--text1); overflow-wrap: anywhere; min-width: 0; }
+.ors-v--none { color: var(--text2); font-style: italic; }
+.ors-legacy { font-size: 11px; color: var(--text2); border-top: 1px dashed var(--border2); padding-top: 5px; }
+.ors-validate { align-self: flex-start; padding: 0 12px; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; border-color: rgba(34,197,94,.45); color: var(--green); }
+.ors-validate:disabled { opacity: .5; cursor: default; }
+
+/* Tablettes : une colonne de cartes plus dense */
+@media (max-width: 900px) {
+  .ors-wrap { padding: 12px; }
+}
+/* Mobile : une seule colonne visible, choisie par le sélecteur À FAIRE / FAIT */
+@media (max-width: 640px) {
+  .ors-seg { display: flex; }
+  .ors-cols { grid-template-columns: 1fr; }
+  .ors-col { display: none; }
+  .ors-col.ors-col--on { display: block; }
+  .ors-fields-btn { margin-left: 0; }
+  .ors-hdr-l { flex-basis: 100%; }
+  .ors-nav { flex: 1; }
+  .ors-week { flex: 1; text-align: center; white-space: normal; }
+  .ors-nav-btn, .ors-back, .ors-filter, .ors-fields-btn, .ors-seg-btn, .ors-validate { min-height: 44px; }
+}
+
+/* ── Bandeau « Semaine non initialisée » (Planning, Modèles de tâches, vue
+   simplifiée) : initialisation explicite, jamais automatique ── */
+.or-init-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0; padding: 10px 14px; border-radius: 10px; background: rgba(59,130,246,.08); border: 1px solid rgba(59,130,246,.25); font-size: 13px; color: var(--text2); }
+.or-init-ico { color: #3B82F6; font-size: 16px; }
+.or-init-txt { flex: 1 1 260px; line-height: 1.5; }
+.or-init-txt strong { color: var(--text1); }
+.or-init-btn { min-height: 44px; padding: 0 16px; border-radius: 8px; border: none; background: #3B82F6; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+.or-init-btn:disabled { opacity: .6; cursor: wait; }
+@media (max-width: 640px) { .or-init-btn { width: 100%; justify-content: center; } }
