@@ -45,7 +45,10 @@
   let _weekOffset   = 0;        // 0 = current week, -1 = last week, +1 = next week
   let _slotNames    = {};       // { 'dayId_slot': customName } — persisted in org_config
   let _panelDayId   = null;    // dayId whose gear panel is open, or null
-  let _cpView       = 'planning'; // 'planning' | 'timeline'
+  let _cpView       = 'planning'; // 'planning' | 'timeline' | 'simple'
+  // Identité pour laquelle _tab / _cpView valent : un autre compte (même sans
+  // rechargement, ex. Administrateur → profil PIN) repart du Planning.
+  let _viewSessionKey = null;
 
   // Cross-module aggregation (interventions + PMP)
   let _interventions  = [];
@@ -594,49 +597,130 @@
     </div>`;
   }
 
-  // ── SEED ──
-  async function _seedWeek(weekKey) {
+  // ── INITIALISATION D'UNE SEMAINE (tâches par défaut + report Kanban) ──
+  // Une CONSULTATION n'écrit JAMAIS dans Firestore (ouverture du module,
+  // flèches, retour à la semaine en cours, rechargement, vue simplifiée).
+  // Initialisation uniquement EXPLICITE :
+  //   • bouton « Initialiser la semaine » (bandeau affiché quand la semaine
+  //     en cours ou une semaine future n'est pas initialisée) ;
+  //   • « Lancer une nouvelle semaine » / « Passer à la semaine suivante » :
+  //     initialisent la semaine suivante, comme avant.
+  // Semaine INITIALISÉE = marqueur org_config/{semaine}.seed OU au moins une
+  // tâche par défaut (isDefault : semaines initialisées avant ce correctif).
+  // Une semaine préparée à l'avance (tâches manuelles) peut être initialisée :
+  // les tâches par défaut et reportées sont AJOUTÉES, jamais substituées :
+  //   • identifiants déterministes seed_{semaine}_d{i} / seed_{semaine}_c_{source},
+  //     chacun relu dans la transaction — un document existant n'est jamais
+  //     réécrit ;
+  //   • un titre déjà présent dans la semaine n'est pas ajouté une 2ᵉ fois ;
+  //   • aucune tâche existante n'est modifiée (affectations, validations,
+  //     historiques intacts) ; les séries récurrentes ne sont pas touchées.
+  // Idempotence : une exécution à la fois par semaine sur l'appareil
+  // (_seedRuns) + marqueur lu et écrit dans la MÊME transaction que les tâches.
+  // Semaine passée (ou marquée closed / closedAt) : jamais initialisée.
+  // Le report Kanban part de la semaine PRÉCÉDANT la semaine initialisée.
+  const SEED_VERSION = 2;
+  const _seedRuns = {};
+  let _weekSeed   = null;   // org_config/{semaine affichée}.seed
+  let _tasksReady = false;  // 1er instantané des tâches de la semaine reçu
+  let _cfgReady   = false;  // 1er instantané de org_config/{semaine} reçu
+  function _isPastWeek(weekKey) { return String(weekKey) < _getWeekKey(new Date()); }
+  function _isWeekClosedCfg(cfg) { return !!cfg && (cfg.closed === true || !!cfg.closedAt); }
+  function _normTitle(t) { return String(t == null ? '' : t).trim().toLowerCase(); }
+  function _isWeekInitialized() { return !!_weekSeed || _tasks.some(t => t.isDefault === true); }
+  function _canInitWeek(weekKey) {
+    return !!weekKey && !_isPastWeek(weekKey) && _tasksReady && _cfgReady && !_isWeekInitialized();
+  }
+  function _shouldInitWeek(weekKey, opts) { return !!(opts && opts.initialize === true); }
+  function _seedWeek(weekKey) {
+    if (!_seedRuns[weekKey]) {
+      _seedRuns[weekKey] = _seedWeekOnce(weekKey).finally(() => { delete _seedRuns[weekKey]; });
+    }
+    return _seedRuns[weekKey];
+  }
+  async function _seedWeekOnce(weekKey) {
+    if (!weekKey || _isPastWeek(weekKey)) return { status: 'closed', added: 0 };
     try {
-      const snap = await db.collection('org_tasks').where('weekKey', '==', weekKey).limit(1).get();
-      if (!snap.empty) return;
+      const weekSnap = await db.collection('org_tasks').where('weekKey', '==', weekKey).get();
+      const existing = weekSnap.docs.map(d => d.data());
+      if (existing.some(t => t.isDefault === true)) return { status: 'existing', added: 0 };
+      const titles   = new Set(existing.map(t => _normTitle(t.title)));
+      const prevKey  = _offsetWeekKey(weekKey, -1);
+      const prevSnap = await db.collection('org_tasks')
+        .where('weekKey', '==', prevKey).where('isDefault', '==', false).get();
+      const recurring = prevSnap.docs.map(d => ({ id: d.id, ...d.data() })).filter(t => t.type === 'hebdomadaire');
       const name = _currentUserName();
-      const batch = db.batch();
+      const plan = [];
       DEFAULT_ORG_TASKS.forEach((t, i) => {
-        batch.set(db.collection('org_tasks').doc(), {
+        if (titles.has(_normTitle(t.title))) return;
+        plan.push({ kind: 'd', id: `seed_${weekKey}_d${i}`, data: {
           ...t, weekKey, done: false, status: 'todo',
           doneBy: null, doneAt: null, comment: null,
           assignedTo: null, priority: 'normale',
           createdBy: name, createdAt: FV.serverTimestamp(), order: i, isDefault: true,
-        });
+        } });
       });
-      await batch.commit();
-    } catch(e) { console.warn('[OrgResp] seed init:', e.message); return; }
-    try {
-      const prevDate = new Date(); prevDate.setDate(prevDate.getDate() - 7);
-      const prevKey  = _getWeekKey(prevDate);
-      const prevSnap = await db.collection('org_tasks')
-        .where('weekKey', '==', prevKey).where('isDefault', '==', false).get();
-      const recurring = prevSnap.docs.map(d => d.data()).filter(t => t.type === 'hebdomadaire');
-      if (recurring.length > 0) {
-        const name = _currentUserName();
-        const b2   = db.batch();
-        recurring.forEach((t, i) => {
-          b2.set(db.collection('org_tasks').doc(), {
-            title: t.title, description: t.description || '', category: t.category || 'autre',
-            type: 'hebdomadaire', weekKey, done: false, status: 'todo',
-            doneBy: null, doneAt: null, comment: null,
-            assignedTo: t.assignedTo || null, priority: t.priority || 'normale',
-            createdBy: t.createdBy || name, createdAt: FV.serverTimestamp(),
-            order: DEFAULT_ORG_TASKS.length + i, isDefault: false,
-          });
-        });
-        await b2.commit();
-      }
-    } catch(e) { console.warn('[OrgResp] carry-over:', e.message); }
+      recurring.forEach((t, i) => {
+        if (titles.has(_normTitle(t.title))) return;
+        plan.push({ kind: 'c', id: `seed_${weekKey}_c_${t.id}`, data: {
+          title: t.title, description: t.description || '', category: t.category || 'autre',
+          type: 'hebdomadaire', weekKey, done: false, status: 'todo',
+          doneBy: null, doneAt: null, comment: null,
+          assignedTo: t.assignedTo || null, priority: t.priority || 'normale',
+          createdBy: t.createdBy || name, createdAt: FV.serverTimestamp(),
+          order: DEFAULT_ORG_TASKS.length + i, isDefault: false,
+        } });
+      });
+      const skippedTitles = DEFAULT_ORG_TASKS.length + recurring.length - plan.length;
+      const cfgRef = db.collection('org_config').doc(weekKey);
+      return await db.runTransaction(async tx => {
+        // Toutes les lectures AVANT toute écriture.
+        const cfgSnap = await tx.get(cfgRef);
+        const snaps   = await Promise.all(plan.map(p => tx.get(db.collection('org_tasks').doc(p.id))));
+        const cfg = cfgSnap.exists ? (cfgSnap.data() || {}) : {};
+        if (_isWeekClosedCfg(cfg)) return { status: 'closed', added: 0 };
+        if (cfg.seed) return { status: 'already', added: 0 };
+        const todo = plan.filter((p, i) => !snaps[i].exists);
+        tx.set(cfgRef, { seed: {
+          v: SEED_VERSION, at: FV.serverTimestamp(), by: name, from: prevKey,
+          defaults: todo.filter(p => p.kind === 'd').length,
+          carried:  todo.filter(p => p.kind === 'c').length,
+          skipped:  skippedTitles + (plan.length - todo.length),
+          kept:     existing.length,
+        } }, { merge: true });
+        todo.forEach(p => tx.set(db.collection('org_tasks').doc(p.id), p.data));
+        return { status: 'seeded', added: todo.length };
+      });
+    } catch(e) { console.warn('[OrgResp] seed:', e.message); return { status: 'error', added: 0, error: e.message }; }
+  }
+  // Bouton « Initialiser la semaine » (semaine affichée).
+  async function _initWeek(btn) {
+    const wk = _weekKey;
+    if (_isPastWeek(wk)) return MX.toast('Semaine passée : aucune modification possible', true);
+    if (_isWeekInitialized()) return MX.toast('Semaine déjà initialisée');
+    if (btn) btn.disabled = true;
+    MX.syncStart();
+    const r = await _seedWeek(wk);
+    if (btn) btn.disabled = false;
+    if (r.status === 'error') { MX.syncFail(); return MX.toast('Initialisation impossible : ' + (r.error || 'erreur'), true); }
+    MX.syncEnd();
+    if (r.status === 'seeded') MX.toast(r.added ? `Semaine initialisée ✓ — ${r.added} tâche${r.added > 1 ? 's' : ''} ajoutée${r.added > 1 ? 's' : ''}` : 'Semaine initialisée ✓ — tâches déjà présentes, rien à ajouter');
+    else if (r.status === 'closed') MX.toast('Semaine passée : aucune modification possible', true);
+    else MX.toast('Semaine déjà initialisée');
+  }
+  function _initBannerHtml() {
+    if (!_canInitWeek(_weekKey)) return '';
+    const kept = _tasks.length;
+    return `<div class="or-init-banner" data-week="${MX.esc(_weekKey)}">
+      <i class="fas fa-circle-info or-init-ico"></i>
+      <div class="or-init-txt"><strong>Semaine non initialisée.</strong> Les ${DEFAULT_ORG_TASKS.length} tâches de contrôle hebdomadaires et le report des tâches hebdomadaires de la semaine précédente ne sont pas encore créés.${kept ? ` Les ${kept} tâche${kept > 1 ? 's' : ''} déjà présente${kept > 1 ? 's' : ''} ser${kept > 1 ? 'ont conservées' : 'a conservée'} telle${kept > 1 ? 's' : ''} quelle${kept > 1 ? 's' : ''}.` : ''}</div>
+      <button type="button" class="or-init-btn" onclick="MX.Pages.OrgResp._initWeek(this)"><i class="fas fa-wand-magic-sparkles"></i> Initialiser la semaine</button>
+    </div>`;
   }
 
   // ── SUBSCRIPTIONS ──
-  function _subscribe(weekKey) {
+  function _subscribe(weekKey, opts) {
+    _weekSeed = null; _tasksReady = false; _cfgReady = false;
     if (_unsub)        { _unsub();        _unsub        = null; }
     if (_unsubCfg)     { _unsubCfg();     _unsubCfg     = null; }
     if (_unsubInts)    { _unsubInts();    _unsubInts    = null; }
@@ -655,6 +739,7 @@
             _tasks = snap.docs
               .map(d => ({ id: d.id, ...d.data() }))
               .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+            _tasksReady = true;
             if (!_inHistory) _doRender();
           },
           err => _onFirestoreError(err, 'subscribe-tasks')
@@ -669,6 +754,8 @@
             const cfgData = snap.exists ? snap.data() : {};
             _slotConfig = cfgData.slotConfig || {};
             _slotNames  = cfgData.slotNames  || {};
+            _weekSeed   = cfgData.seed || null;
+            _cfgReady   = true;
             if (!_inHistory) _doRender();
           },
           err => console.warn('[OrgResp] cfg:', err.message)
@@ -754,7 +841,9 @@
       .then(snap => { _templates = snap.docs.map(d => ({ id: d.id, ...d.data() })); })
       .catch(e => console.warn('[OrgResp] templates:', e.message));
 
-    _seedWeek(weekKey).catch(e => console.warn('[OrgResp] seed:', e.message));
+    // Consultation : AUCUNE écriture. Seule une création explicite
+    // (opts.initialize, boutons Lancer / Passer) initialise la semaine.
+    if (_shouldInitWeek(weekKey, opts)) _seedWeek(weekKey);
   }
 
   // ── ENTRY POINT ──
@@ -764,6 +853,8 @@
       if (mc) mc.innerHTML = `<div class="or-page"><div class="or-empty-state"><i class="fas fa-lock" style="font-size:32px;color:var(--text3)"></i><div>Accès réservé aux responsables</div></div></div>`;
       return;
     }
+    const who = _viewIdentity();
+    if (who !== _viewSessionKey) { _resetViewState(); _viewSessionKey = who; }
     _inHistory  = false;
     _weekOffset = 0;
     _weekKey    = _getWeekKey(new Date());
@@ -774,8 +865,18 @@
   function _doRender() {
     const mc = document.getElementById('main-content');
     if (!mc) return;
+    // Les écouteurs restent actifs hors du module : ne JAMAIS réafficher
+    // Organisation Responsable par-dessus une autre page.
+    if (MX.state && MX.state.currentPage !== 'org-resp') return;
+    // Compte changé sans déconnexion (ex. Administrateur → profil PIN) :
+    // repasser par render() (contrôle d'accès + état remis à zéro).
+    if (_viewIdentity() !== _viewSessionKey) { render(); return; }
     try {
       if (_tab === 'tasks') _renderKanban(mc);
+      // Vue simplifiée (À FAIRE / FAIT) : module d'affichage séparé
+      // (org-resp-simple.js) alimenté par _allPlanItems() — même source et
+      // même ordre que le Planning, qui reste inchangé.
+      else if (_cpView === 'simple' && MX.Pages.OrgRespSimple) MX.Pages.OrgRespSimple.render(mc, _simpleApi());
       else _renderPlanning(mc);
     } catch(e) {
       console.error('[OrgResp] render error:', e);
@@ -848,13 +949,16 @@
       </button>
     </div>`;
 
+    // Bandeau « Semaine non initialisée » (bouton explicite)
+    h += _initBannerHtml();
+
     // ── ACTION BAR 2 ──
     h += `<div class="or-cp-actions-bar or-cp-actions-bar--2">
       <button class="or-cp-ab-btn or-cp-ab-btn--launch" onclick="MX.Pages.OrgResp._doLaunchWeek()">
         <i class="fas fa-play"></i> Lancer une nouvelle semaine
       </button>
       <button class="or-cp-ab-btn or-cp-ab-btn--close" onclick="MX.Pages.OrgResp._doCloseWeek()">
-        <i class="fas fa-flag-checkered"></i> Clôturer la semaine
+        <i class="fas fa-forward-step"></i> Passer à la semaine suivante
       </button>
       <button class="or-cp-ab-btn or-cp-ab-btn--reset" onclick="MX.Pages.OrgResp._doResetValidations()">
         <i class="fas fa-rotate-left"></i> Réinitialiser validations
@@ -877,6 +981,9 @@
       </button>
       <button class="or-tab${_cpView === 'timeline' ? ' or-tab--active' : ''}" onclick="MX.Pages.OrgResp._setCpView('timeline')">
         <i class="fas fa-timeline"></i> Vue Timeline
+      </button>
+      <button class="or-tab or-tab--simple" onclick="MX.Pages.OrgResp._setCpView('simple')">
+        <i class="fas fa-list-check"></i> Vue simplifiée
       </button>
       <button class="or-tab" onclick="MX.Pages.OrgResp._setTab('tasks')">
         <i class="fas fa-box-archive"></i> Modèles de tâches
@@ -1377,10 +1484,10 @@
         </div>` : `<div style="background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.2);border-radius:8px;padding:10px;margin-bottom:12px;display:flex;align-items:center;gap:8px">
           <i class="fas fa-check-circle" style="color:#10B981"></i> Toutes les missions sont validées !
         </div>`}
-        <p>Passer à la semaine suivante et commencer la planification ?</p>
+        <p>Passer à la semaine suivante et commencer la planification ? Si elle n'est pas encore initialisée, ses tâches par défaut seront ajoutées.</p>
       </div>`,
       actions: [
-        { label: 'Lancer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek(); MX.toast('Semaine suivante ouverte ✓'); } },
+        { label: 'Lancer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek({ initialize: true }); MX.toast('Semaine suivante ouverte ✓'); } },
         { label: 'Annuler', cls: 'cancel' }
       ]
     });
@@ -1389,7 +1496,7 @@
   function _doCloseWeek() {
     const undone = _tasks.filter(t => !t.archivedFromActive && t.dayId && !t.done).length;
     MX.showModal({
-      title: 'Clôturer la semaine',
+      title: 'Passer à la semaine suivante',
       sub:   _weekLabel(_weekKey).split('—')[0].trim(),
       body:  `<div style="font-size:13px;color:var(--text2);line-height:1.7">
         ${undone > 0 ? `<div style="display:flex;align-items:center;gap:8px;background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.2);border-radius:8px;padding:10px;margin-bottom:12px">
@@ -1398,10 +1505,10 @@
         </div>` : `<div style="background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.2);border-radius:8px;padding:10px;margin-bottom:12px;display:flex;align-items:center;gap:8px">
           <i class="fas fa-check-circle" style="color:#10B981"></i> Semaine entièrement validée !
         </div>`}
-        <p>Clôturer et passer à la semaine suivante ?</p>
+        <p>Passer à la semaine suivante ? Si elle n'est pas encore initialisée, ses tâches par défaut seront ajoutées. Aucune clôture n'est enregistrée : la semaine actuelle reste modifiable.</p>
       </div>`,
       actions: [
-        { label: 'Clôturer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek(); MX.toast('Semaine clôturée ✓'); } },
+        { label: 'Passer', cls: 'primary-btn', fn: () => { MX.closeModal(); _nextWeek({ initialize: true }); MX.toast('Semaine suivante affichée ✓'); } },
         { label: 'Annuler', cls: 'cancel' }
       ]
     });
@@ -1437,6 +1544,22 @@
 
   function _setCpView(view) { _cpView = view; _doRender(); }
 
+  // Accès en LECTURE pour la vue simplifiée (org-resp-simple.js) : aucune
+  // nouvelle requête ni écriture ; la seule action exposée est la validation
+  // rapide existante du Planning (_quickValidate, idempotente).
+  function _simpleApi() {
+    return {
+      weekKey:       _weekKey,
+      weekLabel:     _weekLabel(_weekKey),
+      isCurrentWeek: _isCurrentWeek(),
+      allPlanItems:  _allPlanItems,
+      prioConfig:    _prioConfig,
+      quickValidate: _quickValidate,
+      initBanner:    _initBannerHtml,
+    };
+  }
+  function _rerender() { if (!_inHistory) _doRender(); }
+
   function _openCreateTemplate() {
     MX.showModal({
       title: 'Créer un modèle',
@@ -1465,15 +1588,25 @@
   }
 
   // ── WEEK NAVIGATION ──
+  // Écart (en semaines) entre la semaine en cours et weekKey.
+  function _weekDiff(weekKey) {
+    const a = _weekKeyToDates(_getWeekKey(new Date()))[0], b = _weekKeyToDates(weekKey)[0];
+    return Math.round((b - a) / (7 * 86400000));
+  }
+  // Précédente / suivante = relative à la semaine AFFICHÉE (et non à la date
+  // du jour) : « Lancer » initialise toujours la semaine annoncée, même si la
+  // page est restée ouverte au passage de minuit le dimanche.
   function _prevWeek() {
-    _weekOffset--;
-    _weekKey = _offsetWeekKey(_getWeekKey(new Date()), _weekOffset);
+    _weekKey = _offsetWeekKey(_weekKey || _getWeekKey(new Date()), -1);
+    _weekOffset = _weekDiff(_weekKey);
     _subscribe(_weekKey);
   }
-  function _nextWeek() {
-    _weekOffset++;
-    _weekKey = _offsetWeekKey(_getWeekKey(new Date()), _weekOffset);
-    _subscribe(_weekKey);
+  // opts.initialize : création EXPLICITE (boutons Lancer / Passer à la semaine suivante) ; la
+  // flèche « semaine suivante » ne fait que consulter.
+  function _nextWeek(opts) {
+    _weekKey = _offsetWeekKey(_weekKey || _getWeekKey(new Date()), 1);
+    _weekOffset = _weekDiff(_weekKey);
+    _subscribe(_weekKey, { initialize: !!(opts && opts.initialize === true) });
   }
   function _goToCurrentWeek() {
     _weekOffset = 0;
@@ -2417,7 +2550,22 @@
   }
 
   // ── SESSION TEARDOWN ──
+  // État d'affichage lié à la SESSION (jamais aux données) : onglet, vue
+  // Planning / Timeline / simplifiée, et état mémoire de la vue simplifiée.
+  function _viewIdentity() {
+    const st = MX.state || {};
+    if (st.currentUser) return 'u_' + (st.currentUser.id || st.currentUser.name || '');
+    if (st.adminUser)   return 'admin_' + (st.adminUser.uid || '');
+    return '';
+  }
+  function _resetViewState() {
+    _tab    = 'planning';
+    _cpView = 'planning';
+    try { MX.Pages.OrgRespSimple && MX.Pages.OrgRespSimple._resetSession && MX.Pages.OrgRespSimple._resetSession(); } catch (e) {}
+  }
   function _destroy() {
+    _resetViewState();
+    _viewSessionKey = null;
     if (_unsub)        { _unsub();        _unsub        = null; }
     if (_unsubCfg)     { _unsubCfg();     _unsubCfg     = null; }
     if (_unsubInts)    { _unsubInts();    _unsubInts    = null; }
@@ -3052,6 +3200,7 @@
         </div>
         <button class="or-week-nav-btn" onclick="MX.Pages.OrgResp._nextWeek()"><i class="fas fa-chevron-right"></i></button>
       </div>
+      ${_initBannerHtml()}
 
       <!-- Tabs -->
       <div class="or-tabs">
@@ -3285,6 +3434,8 @@
     openDeleteSeries, _doDeleteSeries,
     // Validation rapide en un clic
     _quickValidate,
+    // Vue simplifiée (À FAIRE / FAIT) — accès lecture + rafraîchissement
+    _simpleApi, _rerender, _initWeek,
     // Priorités personnalisables
     openPriorityConfig, _updatePrioField, _doAddPrioLevel,
     openDeletePrioLevel, _doDeletePrioLevel,
