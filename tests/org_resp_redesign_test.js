@@ -45,10 +45,25 @@ async function bootPage(page) {
   page.on('pageerror', e => pageErrors.push(e.message));
   await page.addInitScript({ path: MOCK_FB });
   await page.addInitScript({ path: SEED });
+  // La fenêtre « Bienvenue » (#ver-modal-overlay) s'ouvre une fois, environ 5 s après
+  // le chargement. Retirée seulement AVANT chaque clic (dismissOverlay), elle pouvait
+  // s'ouvrir entre ce retrait et le clic, et le recevoir à la place du bouton : une
+  // semaine de moins (8.4) ou configuration jamais ouverte (11). Elle est donc retirée
+  // dès son insertion, avant tout clic. Rien d'autre n'est masqué.
+  await page.addInitScript(() => {
+    new MutationObserver(() => { const o = document.getElementById('ver-modal-overlay'); if (o) o.remove(); })
+      .observe(document, { childList: true, subtree: true });
+  });
   await page.goto(BASE + '/index.html', { waitUntil: 'load' });
   await page.waitForTimeout(1800);
   await page.evaluate(async () => { await window.__seedGst(); });
   await page.waitForTimeout(400);
+  // Démarrage TERMINÉ : accueil affiché (data-page posé par MX.showPage), puis passé
+  // l'instant (0,6 s après) où l'application ouvre le choix de l'utilisateur. Se
+  // connecter avant, sur un poste chargé, laissait cet écran s'ouvrir ensuite
+  // par-dessus la page et recevoir les clics.
+  await page.waitForFunction(() => document.body.dataset.page === 'home');
+  await page.evaluate(() => new Promise(r => setTimeout(r, 700)));
   await page.evaluate(() => { const o = document.getElementById('ver-modal-overlay'); if (o) o.remove(); });
   return pageErrors;
 }
@@ -66,8 +81,12 @@ function evalPage(page, fn, ...args) { return page.evaluate(fn, ...args); }
 // retire systématiquement juste avant chaque clic, comme le fait déjà
 // navigation_visibility_test.js (clickSafe/dismissOverlay).
 async function dismissOverlay(page) { await page.evaluate(() => { const o = document.getElementById('ver-modal-overlay'); if (o) o.remove(); }); }
+// La fenêtre de l'application glisse à l'ouverture. Un clic « force » n'attend pas
+// qu'elle soit immobile : sur un poste chargé, il tombait à côté du bouton.
+async function modalAtRest(page) { await page.evaluate(() => Promise.all(document.querySelector('.modal').getAnimations().map(a => a.finished.catch(() => {})))); }
 async function clickSafe(page, selector) {
   await dismissOverlay(page);
+  await modalAtRest(page);
   await page.click(selector, { force: true });
   // Laisse le temps au gestionnaire onchange/onclick (toggle de classe,
   // affichage conditionnel) de s'appliquer avant le clic suivant — ce bac à
@@ -575,6 +594,7 @@ async function allOrgTasks(page) {
     // hasText (qui ne lit que le texte rendu), d'où le repli sur .last().
     const delBtn = page.locator('.or-prio-cfg-row').last().locator('.or-prio-cfg-del');
     await dismissOverlay(page);
+    await modalAtRest(page);
     await delBtn.click({ force: true });
     await page.waitForTimeout(250);
     await clickSafe(page, '#m-actions .danger-btn');
