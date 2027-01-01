@@ -268,6 +268,15 @@ async function _countedCheck(db, userId, callerUid, pin, priv, pepper) {
 // REVOCATION_WAIT_MAX_MS (seuil anormalement lointain), refus « réessayez »
 // — jamais de jeton émis en contournant une révocation. Une révocation
 // postérieure à cette lecture reste appliquée normalement.
+//
+// Toutes les sessions d'un utilisateur sur un appareil ont le MÊME uid : seul
+// auth_time (en secondes) les distingue. Deux garanties, ensemble, empêchent une
+// ancienne déconnexion traitée en retard de toucher la session suivante :
+//   1. verifyPin enregistre l'appareil (devices.<uid>, en ms) dans une seconde
+//      STRICTEMENT postérieure à l'ouverture de la session précédente
+//      (_distinctSecondWaitMs), et n'émet le jeton qu'ensuite ;
+//   2. endSession compare cet enregistrement à l'auth_time de la session qu'elle
+//      ferme, dans une transaction (_revokeDeviceSession).
 const REVOCATION_WAIT_MAX_MS = 3000;
 const REVOCATION_WAIT_MARGIN_MS = 50;
 function _revocationThreshold(priv, deviceUid) {
@@ -295,8 +304,56 @@ async function _waitPastRevocation(db, userId, deviceUid) {
   return waitMs;
 }
 
+// Délai (ms) avant d'enregistrer une nouvelle connexion. L'application ouvre la
+// session précédente AVANT de demander la suivante (startMs) : il suffit d'attendre
+// la seconde qui suit startMs (1 s au plus, calcul du PIN compris). Inutile si le
+// dernier jeton de cet appareil a plus d'une heure : il n'est plus échangeable, sa
+// session est donc forcément plus ancienne.
+const CUSTOM_TOKEN_TTL_MS = 3600 * 1000;
+function _distinctSecondWaitMs(lastIssuedMs, startMs, nowMs) {
+  if (typeof lastIssuedMs !== "number" || startMs - lastIssuedMs > CUSTOM_TOKEN_TTL_MS) return 0;
+  return Math.max(0, (Math.floor(startMs / 1000) + 1) * 1000 + REVOCATION_WAIT_MARGIN_MS - nowMs);
+}
+// Révoque la session ctx (uid + auth_time) sur son appareil, sans jamais toucher
+// une session ouverte APRÈS elle. Transaction : une connexion simultanée est vue
+// ici (enregistrée avant), ou bien attend le seuil écrit ici (enregistrée après).
+//   • aucune connexion plus récente : seuil « maintenant + 1 s » et jetons de
+//     rafraîchissement révoqués ;
+//   • connexion plus récente : seuil limité à auth_time + 1 — l'ancienne session
+//     (et toute plus ancienne) est refusée, la nouvelle non. revokeRefreshTokens
+//     vaut pour TOUT l'uid, à l'heure de l'appel : il couperait le renouvellement
+//     de la nouvelle session, donc il n'est pas appelé. Un ancien jeton renouvelé
+//     garde son auth_time : il reste refusé (règles et _assertPinSession).
+// Un seuil déjà plus élevé n'est jamais abaissé.
+async function _revokeDeviceSession(db, ctx) {
+  const ref = db.collection("users_private").doc(ctx.userId);
+  const authTime = typeof ctx.authTime === "number" ? ctx.authTime : _nowSec();
+  for (let i = 0; i < 3; i++) {
+    const r = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref), priv = snap.exists ? (snap.data() || {}) : {};
+      const last = (priv.devices || {})[ctx.uid];
+      const replaced = typeof last === "number" && Math.floor(last / 1000) > authTime;
+      const current = _revocationThreshold({ devicesValidAfter: priv.devicesValidAfter }, ctx.uid);
+      const after = Math.max(current, (replaced ? authTime : _nowSec()) + 1);
+      if (after > current) tx.set(ref, { devicesValidAfter: { [ctx.uid]: after } }, { merge: true });
+      return { replaced, after };
+    }, { maxAttempts: 10 });
+    if (r.replaced) return;
+    // Toute connexion postérieure à la transaction s'ouvre APRÈS le seuil : tant
+    // que l'heure ne l'a pas dépassé, révoquer l'uid ne peut pas la toucher.
+    // Serveur ralenti entre-temps : tout revérifier.
+    if (_nowSec() <= r.after) {
+      try { await admin.auth().revokeRefreshTokens(ctx.uid); }
+      catch (e) { if (!(e && e.code === "auth/user-not-found")) console.warn("[endSession] révocation :", e.message); }
+      return;
+    }
+  }
+  console.warn("[endSession] Serveur trop lent : session révoquée par son seuil, jetons de rafraîchissement laissés.");
+}
+
 // ── verifyPin : connexion PIN (accessible avant connexion) ──────────────────
 const verifyPin = onCall(CALL_OPTS, async (request) => {
+  const startMs = Date.now();
   _assertAppCheck(request, "verifyPin");
   const data = request.data || {};
   const userId = data.userId, pin = data.pin;
@@ -318,6 +375,9 @@ const verifyPin = onCall(CALL_OPTS, async (request) => {
     } catch (e) { console.warn("[verifyPin] Conversion v2 différée (sera retentée) :", e.message); }
   }
   const deviceUid = _isPlausibleDeviceId(data.deviceId) ? ("pinuser_" + userId + "__" + data.deviceId) : ("pinuser_" + userId);
+  // Seconde distincte de la session précédente sur cet appareil (voir plus haut).
+  const distinctMs = _distinctSecondWaitMs(((privSnap.exists && privSnap.data().devices) || {})[deviceUid], startMs, Date.now());
+  if (distinctMs) await new Promise((resolve) => setTimeout(resolve, distinctMs));
   // Enregistrement OBLIGATOIRE : il garantit l'existence de la fiche privée
   // exigée par les règles (pinSessionValid) et la révocation par appareil.
   try { await db.collection("users_private").doc(userId).set({ devices: { [deviceUid]: Date.now() } }, { merge: true }); }
@@ -328,10 +388,15 @@ const verifyPin = onCall(CALL_OPTS, async (request) => {
   // Révocation récente : le nouveau jeton doit naître APRÈS les seuils, sinon
   // son auth_time serait refusé pour toujours (règles et _assertPinSession).
   await _waitPastRevocation(db, userId, deviceUid);
-  const role = _normalizeRole(userDoc);
+  // Rôle relu MAINTENANT : il a pu changer pendant la vérification du PIN et les
+  // attentes ; un jeton neuf ne doit pas porter l'ancien rôle.
+  const liveSnap = await db.collection("users").doc(userId).get();
+  if (!liveSnap.exists) throw new HttpsError("permission-denied", PIN_GENERIC_ERROR);
+  const liveDoc = liveSnap.data() || {};
+  const role = _normalizeRole(liveDoc);
   // Claims PIN : role, userId (et roleId) UNIQUEMENT — jamais mxAdmin (B1).
   const claims = { role, userId };
-  if (userDoc.roleId) claims.roleId = userDoc.roleId;
+  if (liveDoc.roleId) claims.roleId = liveDoc.roleId;
   let token;
   try { token = await admin.auth().createCustomToken(deviceUid, claims); }
   catch (e) { console.error("[verifyPin] Échec de création du jeton :", e); throw new HttpsError("internal", "Erreur serveur — réessayez."); }
@@ -429,25 +494,26 @@ const setUserRole = onCall(APP_OPTS, async (request) => {
   await privRef.set({ sessionsValidAfter: revokedAfter }, { merge: true });
   const uids = Array.from(new Set(Object.keys(priv.devices || {}).concat(["pinuser_" + data.userId])));
   let revoked = 0;
-  for (const uid of uids) {
+  // Tous EN MÊME TEMPS, aussitôt le seuil écrit : l'un après l'autre, les derniers
+  // appels (datés de leur envoi) couperaient une session rouverte entre-temps.
+  await Promise.all(uids.map(async (uid) => {
     try { await admin.auth().revokeRefreshTokens(uid); revoked++; }
     catch (e) { if (!(e && e.code === "auth/user-not-found")) console.warn("[setUserRole] révocation " + uid + " :", e.message); }
-  }
+  }));
   await _log(db, ctx.email || "Administrateur", "role_change", "Rôle de " + (snap.data().name || data.userId) + " : " + data.role + (roleId ? " (" + roleId + ")" : "") + " — sessions révoquées");
   return { ok: true, revokedSessions: revoked };
 });
 
 // ── endSession : fin de session de CET appareil (changement d'utilisateur) ──
 // Le jeton de cet appareil devient inutilisable immédiatement (règles), les
-// autres appareils du même utilisateur restent connectés.
+// autres appareils du même utilisateur restent connectés. L'application n'attend
+// cette fonction que 2,5 s : elle peut donc s'exécuter APRÈS la connexion
+// suivante, qu'elle ne doit jamais toucher (_revokeDeviceSession).
 const endSession = onCall(APP_OPTS, async (request) => {
   _assertAppCheck(request, "endSession");
   const ctx = _caller(request);
   if (ctx.kind !== "pin" || !_isPlausibleUserId(ctx.userId)) return { ok: true, revoked: false }; // rien à révoquer côté serveur
-  const db = _db();
-  await db.collection("users_private").doc(ctx.userId).set({ devicesValidAfter: { [ctx.uid]: _nowSec() + 1 } }, { merge: true });
-  try { await admin.auth().revokeRefreshTokens(ctx.uid); }
-  catch (e) { if (!(e && e.code === "auth/user-not-found")) console.warn("[endSession] révocation :", e.message); }
+  await _revokeDeviceSession(_db(), ctx);
   return { ok: true, revoked: true };
 });
 
@@ -457,5 +523,5 @@ module.exports = {
   // (simulateAlertRule) — exactement les mêmes vérifications, sans copie.
   shared: { APP_OPTS, _caller, _assertAppCheck, _assertAdminOrResponsable, _assertPinSession },
   // exposés pour les tests uniquement
-  _internals: { ADMIN_CLAIM, _isTrustedAdmin, _caller, APP_CHECK_ENFORCE, _appCheckEnforced, _appCheckStatus, APP_CHECK_APP_IDS, CALL_OPTS, APP_OPTS, _recordPinAttempt, PIN_LOCKOUT_MAX_MS, SESSION_MAX_AGE_S, TRANSITION_KEEP_LEGACY, REVOCATION_WAIT_MAX_MS, _revocationThreshold, _revocationWaitMs },
+  _internals: { ADMIN_CLAIM, _isTrustedAdmin, _caller, APP_CHECK_ENFORCE, _appCheckEnforced, _appCheckStatus, APP_CHECK_APP_IDS, CALL_OPTS, APP_OPTS, _recordPinAttempt, PIN_LOCKOUT_MAX_MS, SESSION_MAX_AGE_S, TRANSITION_KEEP_LEGACY, REVOCATION_WAIT_MAX_MS, _revocationThreshold, _revocationWaitMs, _distinctSecondWaitMs },
 };
