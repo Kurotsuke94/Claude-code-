@@ -54,6 +54,10 @@ const many = (n, p, x) => { const o = {}; for (let i = 0; i < n; i++) o[p + i] =
     await adb.doc('org_config/priorities').set({ levels: [{ id: 'haute', label: 'Haute', color: '#EF4444', order: 0 }, { id: 'normale', label: 'Normale', color: '#22C55E', order: 1 }] });
     const b = adb.batch(); for (const id in tasks) b.set(adb.doc('org_tasks/' + id), tasks[id]); await b.commit();
   };
+  // Base déjà initialisée, comme dans une vraie installation : sans ce document,
+  // l'application retente à chaque connexion de créer ses données de départ
+  // (réservé à l'administrateur), d'où des refus étrangers à ce test.
+  await adb.doc('config/week').set({ label: 'Semaine de test' });
   const week = async w => (await adb.collection('org_tasks').where('weekKey', '==', w).get()).docs.map(d => Object.assign({ _id: d.id }, d.data()));
   const get = async p => (await adb.doc(p).get()).data();
 
@@ -126,7 +130,8 @@ const many = (n, p, x) => { const o = {}; for (let i = 0; i < n; i++) o[p + i] =
   // La carte n'est affichée que si le technicien a un créneau ce jour-là
   // (interface existante) : on vérifie que la tâche est REÇUE, puis on appelle
   // les fonctions des boutons de l'écran.
-  ok('2.2 Sa tâche est reçue par l\'écran', /1 mission/.test(await K.evaluate(() => document.getElementById('main-content').innerText)));
+  const cards = await K.evaluate(() => ({ nombre: (document.getElementById('main-content').innerText.match(/(\d+) missions?/) || [])[1], recues: ['mine', 'shared', 'other'].filter(id => { const s = document.getElementById('m-sub'); s.innerHTML = ''; MX.MM._quickComment('ot_' + id); const ok = s.textContent.includes('Tâche'); MX.closeModal(); return ok; }) }));
+  ok('2.2 Sa tâche et la tâche partagée sont reçues par l\'écran, une fois chacune ; pas celle de Jordan', cards.nombre === '2' && JSON.stringify(cards.recues) === '["mine","shared"]', cards);
   await K.evaluate(() => MX.MM._doPostpone('ot_mine', 'soir')); const t1 = await toasts(K);
   await K.evaluate(() => { MX.MM._quickComment('ot_mine'); document.getElementById('tc-cmt-ta').value = 'Vu'; MX.MM._doQuickComment('ot_mine'); }); const t2 = await toasts(K);
   await K.evaluate(() => MX.MM._quickValidate('ot_mine')); const t3 = await toasts(K), d = await get('org_tasks/mine');
@@ -169,6 +174,66 @@ const many = (n, p, x) => { const o = {}; for (let i = 0; i < n; i++) o[p + i] =
     if (big.n === 26) ok('4.5 Pire cas, 26 tâches : copie complète (application découpée en petits envois)', good(big.t) && big.max <= 10, big);
     else ok('4.5 Pire cas, 26 tâches : refus NET — rien d\'écrit, erreur annoncée, aucun faux succès', big.n === 0 && big.t.some(x => x[1]) && !big.t.some(x => /✓/.test(x[0])), big);
     ok('4.6 Pire cas, initialisation : tout ou rien, jamais de faux succès', (ini.n === 12 && good(ini.t)) || (ini.n === 0 && ini.t.some(x => x[1]) && !ini.t.some(x => /✓/.test(x[0]))), ini);
+  }
+  // ════ 5. TÂCHES INDIVIDUELLES ET PARTAGÉES (« Mes missions ») ════
+  // Affectation en texte (anciennes tâches) ou en liste (formulaire actuel).
+  if (!OLD) {
+    const DAYS = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'], OTHERDAY = DAYS[(new Date().getDay() + 1) % 7];
+    const iso = (() => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); })();
+    Object.assign(USERS, { paul: ['Paul', 'technicien'], jordan: ['Jordan', 'technicien'] });
+    const DATA = { texte: ['Kevin'], liste: [['Kevin']], partagee: [['Jordan', 'Kevin']], autre: ['Jordan'], autres: [['Jordan', 'Paul']], approchant: ['Kevin Martin'], approchants: [['Kevin Martin']], personne: [null], vide: [[]],
+      archivee: [['Kevin'], { archivedFromActive: true }], faite: [['Kevin'], { done: true, doneBy: 'Kevin' }], autrejour: [['Kevin'], { dayId: OTHERDAY }], semaine2: [['Kevin'], { weekKey: S1 }],
+      serie: [['Kevin'], { recurrence: 'weekly', recurDays: [TODAY] }], serieB: [['Kevin'], { recurrence: 'daily' }], ['serieB_occ_' + iso]: [['Kevin'], { isException: true, seriesId: 'serieB', occurrenceDate: iso, deleted: false }],
+      serieC: [['Kevin'], { recurrence: 'daily' }], ['serieC_occ_' + iso]: [['Kevin'], { isException: true, seriesId: 'serieC', occurrenceDate: iso, deleted: true }], resp: [['Resp']], respKevin: [['Resp', 'Kevin']] };
+    const all = () => { const o = {}; for (const k in DATA) o[k] = task('T-' + k, Object.assign({ assignedTo: DATA[k][0] }, DATA[k][1])); return o; };
+    // Tâches réellement présentes à l'écran (le bouton « Commenter » n'ouvre que celles-là).
+    const seen = async p => { await p.waitForTimeout(900); return p.evaluate(ids => ids.filter(id => { const s = document.getElementById('m-sub'); s.innerHTML = ''; MX.MM._quickComment('ot_' + id); const r = s.textContent.includes('T-' + id); MX.closeModal(); return r; }).sort(), Object.keys(DATA)); };
+    // Refus reçus par les écoutes de l'écran « Mes missions » ([MM]) ou visant org_*.
+    const refused = p => p.denied.filter(x => /\[MM\]|org_/.test(x));
+    const count = p => p.evaluate(() => (document.getElementById('main-content').innerText.match(/(\d+) missions?/) || [])[1]);
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b.slice().sort());
+    await setAll(all());
+    const [K, R, U] = await Promise.all([open(), open(), open()]); await login(K, 'kevin'); await login(R, 'resp'); await login(U, 'paul');
+    for (const p of [K, R, U]) await page(p, 'mes-missions');
+    const MINE = ['texte', 'liste', 'partagee', 'faite', 'serie', 'serieB_occ_' + iso, 'respKevin'];
+    let v = await seen(K); ok('5.1 Technicien : tâches en texte, en liste, partagées ; ni celles des autres, ni archivées, ni supprimées, ni autre jour/semaine, ni série en double', same(v, MINE), v);
+    ok('5.2 … aucune écoute de l\'écran refusée', refused(K).length === 0, K.denied); console.log('INFO missions affichées : ' + await count(K));
+    v = await seen(R); ok('5.3 Responsable affecté : seulement les siennes', same(v, ['resp', 'respKevin']) && refused(R).length === 0, { v, d: R.denied });
+    v = await seen(U); ok('5.4 Peintre : seulement la sienne', same(v, ['autres']) && refused(U).length === 0, { v, d: U.denied });
+    const act = async (p, js) => { await p.evaluate(() => { window.__t = []; }); await p.evaluate(js); return toasts(p); };
+    let t = await act(K, "MX.MM._quickValidate('ot_partagee')"), d = await get('org_tasks/partagee'); ok('5.5 Valider la tâche partagée, en son nom', good(t) && d.done === true && d.doneBy === 'Kevin' && JSON.stringify(d.assignedTo) === '["Jordan","Kevin"]', { t, d });
+    t = await act(K, "MX.MM._doPostpone('ot_liste','soir')"); ok('5.6 Reporter', good(t) && (await get('org_tasks/liste')).slot === 'soir', t);
+    await K.waitForTimeout(500); t = await act(K, "MX.MM._doPostpone('ot_partagee','soir')"); ok('5.7 Reporter une tâche terminée : refus expliqué', t.length === 1 && t[0][1] && /déjà terminée/.test(t[0][0]) && (await get('org_tasks/partagee')).slot === 'matin', t);
+    const say = (id, n) => act(K, "MX.MM._quickComment('ot_" + id + "'); document.getElementById('tc-cmt-ta').value = 'x'.repeat(" + n + "); MX.MM._doQuickComment('ot_" + id + "')");
+    t = await say('liste', 2001); ok('5.8 Commentaire de 2001 caractères : refus expliqué, saisie conservée', t.length === 1 && t[0][1] && /trop long/.test(t[0][0]) && (await K.evaluate(() => document.getElementById('modal-bg').classList.contains('show') && document.getElementById('tc-cmt-ta').value.length === 2001)) && !(await get('org_tasks/liste')).comments, t);
+    t = await say('liste', 2000); d = await get('org_tasks/liste'); ok('5.9 Commentaire de 2000 caractères : accepté, signé', good(t) && d.comments.length === 1 && d.comments[0].by === 'Kevin', t);
+    const exc = 'serieB_occ_' + iso; t = await act(K, "MX.MM._quickValidate('ot_" + exc + "')"); ok('5.10 Valider l\'occurrence : la série d\'origine n\'est pas touchée', good(t) && (await get('org_tasks/' + exc)).done === true && (await get('org_tasks/serieB')).done === false, t);
+    t = await act(R, "MX.MM._quickValidate('ot_respKevin')"); ok('5.11 Responsable affecté : valide', good(t) && (await get('org_tasks/respKevin')).doneBy === 'Resp', t);
+    await adb.doc('org_tasks/texte').update({ assignedTo: ['Kevin'] }); v = await seen(K); ok('5.12 En direct, texte → liste : toujours une seule fois', same(v, MINE), v);
+    await adb.doc('org_tasks/texte').update({ assignedTo: ['Paul'] }); v = await seen(K); const v2 = await seen(U); ok('5.13 En direct, réaffectée à Paul : disparaît chez Kevin, apparaît chez Paul', !v.includes('texte') && v2.includes('texte'), { v, v2 });
+    await adb.doc('org_tasks/autre').update({ assignedTo: ['Jordan', 'Kevin'] }); v = await seen(K); ok('5.14 En direct, partage ajouté : apparaît', v.includes('autre'), v);
+    await K.evaluate(() => MX.showPage('home')); await K.waitForTimeout(500); await page(K, 'mes-missions'); v = await seen(K); ok('5.15 Changement de page puis retour : même liste', v.includes('autre') && v.length === MINE.length, v);
+    const fuite = await K.evaluate(async () => {
+      const Q = firebase.firestore.Query.prototype, real = Q.onSnapshot, calls = [];
+      Q.onSnapshot = function () { const c = { open: true }; calls.push(c); const u = real.apply(this, arguments); return () => { c.open = false; u(); }; };
+      const MM = MX.Pages.MesMissions, wait = n => new Promise(r => setTimeout(r, n));
+      MM._destroy(); MM.render(); await wait(1200); const opened = calls.length; MM._destroy(); const left = calls.filter(c => c.open).length;
+      // Écoutes muettes : rien de l'ancienne session ne doit réapparaître.
+      MM.render(); await wait(1200); MM._destroy(); let first = null; Q.onSnapshot = function (cb) { if (!first && /org_tasks/.test(String(this._delegate && this._delegate._query && this._delegate._query.path))) { first = cb; } return () => {}; };
+      MM.render(); await wait(200); if (first) first({ docs: [] }); await wait(200); const s = document.getElementById('m-sub'); s.innerHTML = ''; MX.MM._quickComment('ot_liste'); const stale = s.textContent.includes('T-liste'); MX.closeModal();
+      Q.onSnapshot = real; MM._destroy(); MM.render(); await wait(800); return { opened, left, prise: !!first, stale };
+    });
+    ok('5.16 Fermeture de l\'écran : toutes les écoutes sont fermées', fuite.opened >= 6 && fuite.left === 0, fuite);
+    ok('5.17 … et aucune tâche de l\'ancienne session ne reste en mémoire', fuite.prise && !fuite.stale, fuite);
+    // Côté serveur, hors interface : le technicien ne peut consulter aucune tâche d'un autre.
+    const spy = await K.evaluate(async () => {
+      const T = db.collection('org_tasks'), S = { source: 'server' }, r = {}, go = async (k, f) => { try { await f(); r[k] = 'autorisé'; } catch (e) { r[k] = e.code; } };
+      for (const id of ['autres', 'approchant', 'approchants', 'personne', 'vide', 'resp']) await go('lire « ' + id + ' »', () => T.doc(id).get(S));
+      await go('tâches de Jordan (texte)', () => T.where('assignedTo', '==', 'Jordan').get(S)); await go('tâches de Jordan (liste)', () => T.where('assignedTo', 'array-contains', 'Jordan').get(S));
+      await go('toutes les tâches', () => T.get(S)); await go('mes tâches', () => T.where('assignedTo', 'array-contains', 'Kevin').get(S)); return r;
+    });
+    ok('5.18 Technicien : aucune tâche d\'un autre consultable, même hors de l\'écran ; les siennes oui', Object.keys(spy).length === 10 && Object.keys(spy).every(k => spy[k] === (k === 'mes tâches' ? 'autorisé' : 'permission-denied')), spy);
+    await K.evaluate(() => MX.Auth.clearCurrentUser()); await K.waitForTimeout(3500); await login(K, 'jordan'); await page(K, 'mes-missions'); v = await seen(K); ok('5.19 Autre utilisateur sur le même appareil : plus rien de Kevin', same(v, ['autre', 'autres', 'partagee']), v);
   }
   await browser.close();
   console.log('\n' + (OLD ? '[ANCIENNE VERSION] ' : '') + oks + ' ok, ' + failures + ' échec(s)');

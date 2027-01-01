@@ -4,10 +4,9 @@
 //   npx firebase emulators:exec --only firestore --project demo-maintix-rules \
 //     "node tests/firestore_rules_org_test.js"
 //
-// Par défaut : firestore.rules dont les trois blocs org_* sont remplacés EN
-// MÉMOIRE par tests/firestore_rules_org_candidate.rules (firestore.rules n'est
-// pas modifié). MX_ORG_RULES=current : mêmes attentes sur les règles actuelles
-// (les échecs montrent alors les accès ouverts).
+// Règles testées : le VRAI fichier firestore.rules, tel quel, sans remplacement.
+// MX_ORG_RULES_FILE=chemin : mêmes attentes sur un autre fichier de règles
+// (comparaison avec une version antérieure : les échecs montrent ses accès ouverts).
 //
 // ATTENTION : l'émulateur n'applique PAS la limite de 20 lectures de règles par
 // lot. La section 9 calcule le budget ; elle ne prouve rien sur la Production.
@@ -18,13 +17,12 @@ const { initializeTestEnvironment } = require('@firebase/rules-unit-testing');
 const { serverTimestamp, arrayUnion, deleteField, setLogLevel } = require('firebase/firestore');
 setLogLevel('silent'); // les refus attendus sont vérifiés ci-dessous, pas journalisés
 
-const CURRENT = process.env.MX_ORG_RULES === 'current';
-function orgRules(current) {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'firestore.rules'), 'utf8').replace(/\r\n/g, '\n');
-  if (current) return src;
-  const from = src.indexOf('    // ── ORGANISATION RESPONSABLE ─'), to = src.indexOf('    // ── GESTION SEMAINE TECH — SHIFT_TEMPLATES');
-  if (from < 0 || to < from) throw new Error('Blocs org_* introuvables dans firestore.rules');
-  return src.slice(0, from) + fs.readFileSync(path.join(__dirname, 'firestore_rules_org_candidate.rules'), 'utf8').replace(/\r\n/g, '\n') + '\n' + src.slice(to);
+const OTHER = process.env.MX_ORG_RULES_FILE || '';
+// Utilisé aussi par org_rules_app_e2e_test.js et org_resp_lots_e2e_test.js.
+function orgRules() {
+  const src = fs.readFileSync(OTHER || path.join(__dirname, '..', 'firestore.rules'), 'utf8').replace(/\r\n/g, '\n');
+  for (const c of ['org_tasks', 'org_config', 'org_templates']) if (src.split('match /' + c + '/').length !== 2) throw new Error('Bloc ' + c + ' absent ou en double dans les règles');
+  return src;
 }
 module.exports = { orgRules };
 if (require.main !== module) return;
@@ -39,7 +37,7 @@ async function deny(label, fn) { const r = await outcome(fn); ok(label + ' → r
 
 (async () => {
   const W = '2026_W53', NOW = Math.floor(Date.now() / 1000), DAY = 86400;
-  const SRC = orgRules(CURRENT);
+  const SRC = orgRules();
   const env = await initializeTestEnvironment({ projectId: 'demo-maintix-rules-org', firestore: { rules: SRC, host: '127.0.0.1', port: 8090 } });
   const pin = (id, role, x) => env.authenticatedContext('pinuser_' + id, Object.assign({ firebase: { sign_in_provider: 'custom' }, auth_time: NOW, role, userId: id }, x)).firestore();
   const DB = {
@@ -58,7 +56,7 @@ async function deny(label, fn) { const r = await outcome(fn); ok(label + ' → r
     'technicien révoqué': pin('trev', 'technicien'),
   };
   const task = x => Object.assign({ title: 'Ronde', description: '', weekKey: W, dayId: 'lundi', slot: 'matin', type: 'unique', assignedTo: 'Kevin', priority: 'haute', done: false, status: 'todo', createdBy: 'Resp', isDefault: false, comments: [] }, x);
-  const c0 = { text: 'premier', by: 'Jordan', ts: '2026-12-28T08:00:00Z' };
+  const c0 = { text: 'premier', by: 'Jordan', ts: '2026-12-28T08:00:00.000Z' };
   const reset = () => env.withSecurityRulesDisabled(async ctx => {
     const d = ctx.firestore(); await env.clearFirestore();
     const U = { resp: ['Resp', 'responsable'], kevin: ['Kevin', 'technicien'], paul: ['Paul', 'technicien'], jordan: ['Jordan', 'technicien'], retro: ['Retro', 'technicien'], revoque: ['Rev', 'responsable'], deco: ['Deco', 'responsable'], vieux: ['Vieux', 'responsable'], inconnu: ['Inc', 'responsable'], trev: ['Kevin', 'technicien'] };
@@ -146,15 +144,17 @@ async function deny(label, fn) { const r = await outcome(fn); ok(label + ' → r
   await deny('5.7 Créer un modèle', () => K.collection('org_templates').add({ name: 'x' }));
 
   console.log('\n--- 6. Technicien : commentaire et créneau (mes-missions.js) ---');
-  await reset(); const mine = { text: 'vu', by: 'Kevin', ts: '2026-12-31T08:00:00Z' };
+  await reset(); const TS = '2026-12-31T08:00:00.000Z', mine = { text: 'vu', by: 'Kevin', ts: TS };
   await allow('6.1 Ajouter un commentaire (liste non vide)', () => T(K).doc('liste').update({ comments: arrayUnion(mine) }));
   await allow('6.2 Premier commentaire (liste vide)', () => T(K).doc('seul').update({ comments: arrayUnion(mine) }));
   await env.withSecurityRulesDisabled(c => c.firestore().doc('org_tasks/seul').update({ comments: deleteField() }));
   await allow('6.2b Premier commentaire (champ absent, cas réel)', () => T(K).doc('seul').update({ comments: arrayUnion(mine) }));
-  await deny('6.3 Commentaire signé d\'un collègue', () => T(K).doc('liste').update({ comments: arrayUnion({ text: 'x', by: 'Jordan', ts: '1' }) }));
+  await deny('6.3 Commentaire signé d\'un collègue', () => T(K).doc('liste').update({ comments: arrayUnion({ text: 'x', by: 'Jordan', ts: TS }) }));
   await deny('6.4 Réécrire le commentaire d\'un collègue', () => T(K).doc('liste').update({ comments: [{ text: 'falsifié', by: 'Jordan', ts: c0.ts }, mine, mine] }));
   await deny('6.5 Effacer les commentaires', () => T(K).doc('liste').update({ comments: [] }));
-  await deny('6.6 Commentaire vide ou démesuré', () => T(K).doc('seul').update({ comments: arrayUnion({ text: 'x'.repeat(2001), by: 'Kevin', ts: '2' }) }));
+  await deny('6.6 Commentaire vide ou démesuré', () => T(K).doc('seul').update({ comments: arrayUnion({ text: 'x'.repeat(2001), by: 'Kevin', ts: TS }) }));
+  await deny('6.6b Commentaire vide', () => T(K).doc('seul').update({ comments: arrayUnion({ text: '', by: 'Kevin', ts: TS }) }));
+  await allow('6.6c Commentaire de 2000 caractères, exactement', () => T(K).doc('seul').update({ comments: arrayUnion({ text: 'x'.repeat(2000), by: 'Kevin', ts: TS }) }));
   await allow('6.7 Changer le créneau', () => T(K).doc('seul').update({ slot: 'soir' }));
   await deny('6.8 Créneau inventé', () => T(K).doc('seul').update({ slot: 'nuit' }));
 
@@ -183,13 +183,60 @@ async function deny(label, fn) { const r = await outcome(fn); ok(label + ' → r
   console.log('\n--- 9. Budget de lectures des règles (CALCUL, pas une preuve) ---');
   const READS = 2, LIMIT = 20;
   const body = SRC.slice(SRC.indexOf('match /org_tasks/'), SRC.indexOf('match /org_config/'));
-  if (!CURRENT) {
+  if (!OTHER) {
     ok('9.1 Écritures du responsable : session ET rôle actuel vérifiés (aucun affaiblissement)', (body.match(/isLiveResponsableOrAdmin\(\)/g) || []).length === 4 && !/orgClaim|isResponsableOrAdmin/.test(body));
     console.log('INFO 9.2 ' + READS + ' lectures par écriture, ' + LIMIT + ' par lot : ' + (LIMIT / READS) + ' écritures GARANTIES par lot pour un responsable PIN.');
     await reset(); const r = await outcome(() => { const b = DB.resp.batch(); for (let i = 0; i < 450; i++) b.set(T(DB.resp).doc('g' + i), task()); return b.commit(); });
     console.log('INFO 9.3 Lot de 450 dans l\'émulateur : ' + r + ' — NON PROBANT : la limite n\'y est pas appliquée.');
   }
+
+  console.log('\n--- 10. Commentaires : forme et taille ---');
+  const say = (id, c) => () => T(K).doc(id).update({ comments: arrayUnion(Object.assign({ text: 'x', by: 'Kevin', ts: TS }, c)) });
+  const put = (id, x) => env.withSecurityRulesDisabled(c => c.firestore().doc('org_tasks/' + id).set(task(x)));
+  await reset();
+  for (const [l, ts] of [['de 500 000 caractères', '9'.repeat(500000)], ['libre', 'hier'], ['numérique', 5], ['objet', { a: 1 }], ['suivie d\'un texte', TS + 'x'.repeat(50)]]) await deny('10.1 Date ' + l, say('seul', { ts }));
+  await deny('10.2 Date absente', () => T(K).doc('seul').update({ comments: arrayUnion({ text: 'x', by: 'Kevin' }) }));
+  await deny('10.3 Champ supplémentaire', say('seul', { role: 'responsable' }));
+  await deny('10.4 Texte qui n\'est pas un texte', say('seul', { text: { a: 1 } }));
+  await deny('10.5 Auteur absent', () => T(K).doc('seul').update({ comments: arrayUnion({ text: 'x', ts: TS }) }));
+  await deny('10.6 Deux commentaires d\'un coup', () => T(K).doc('seul').update({ comments: [mine, Object.assign({}, mine, { text: 'deux' })] }));
+  await deny('10.7 Commentaire inséré avant les autres', () => T(K).doc('liste').update({ comments: [mine, c0] }));
+  await put('nul', { comments: null }); await allow('10.8 Premier commentaire (champ null, ancienne donnée)', say('nul', {}));
+  const full = n => Array.from({ length: n }, (_, i) => ({ text: 'n' + i, by: 'Jordan', ts: TS }));
+  await put('p199', { comments: full(199) }); await allow('10.9 200e commentaire', say('p199', {})); await deny('10.10 201e commentaire', say('p199', { text: 'encore' }));
+  await put('faitemoi', { done: true, doneBy: 'Kevin' }); await allow('10.11 Commenter une tâche déjà validée', say('faitemoi', {}));
+
+  console.log('\n--- 11. Tâches validées, archivées, occurrences supprimées ---');
+  await reset(); await put('faitemoi', { done: true, doneBy: 'Kevin' }); await put('archive', { archivedFromActive: true }); await put('suppr', { isException: true, deleted: true }); await put('exc', { isException: true, seriesId: 's', occurrenceDate: '2026-12-29', deleted: false });
+  await deny('11.1 Changer le créneau d\'une tâche déjà validée', () => T(K).doc('faitemoi').update({ slot: 'soir' }));
+  for (const id of ['archive', 'suppr']) for (const [l, f] of [['valider', () => T(K).doc(id).update(valider('Kevin'))], ['créneau', () => T(K).doc(id).update({ slot: 'soir' })], ['commenter', say(id, {})]]) await deny('11.2 ' + (id === 'archive' ? 'Tâche archivée' : 'Occurrence supprimée') + ' : ' + l, f);
+  await allow('11.3 Occurrence modifiée, affectée au technicien : valider', () => T(K).doc('exc').update(valider('Kevin')));
+  await deny('11.4 Technicien : créer une occurrence d\'une série', () => T(K).doc('serie_occ_2026-12-30').set(task({ isException: true })));
+  await allow('11.5 Responsable : rouvrir et désarchiver', () => T(DB.resp).doc('archive').update({ done: false, archivedFromActive: false }));
+
+  console.log('\n--- 12. Affectations, homonymes, semaine ---');
+  await reset(); await put('texte', { assignedTo: 'Kevin Martin' }); await put('personne', { assignedTo: [] }); await put('casse', { assignedTo: ['kevin'] }); await put('sansChamp', {}); await env.withSecurityRulesDisabled(c => c.firestore().doc('org_tasks/sansChamp').update({ assignedTo: deleteField() }));
+  for (const id of ['texte', 'personne', 'casse', 'sansChamp']) { await deny('12.1 Affectation « ' + id + ' » : lire', () => T(K).doc(id).get()); await deny('12.1 Affectation « ' + id + ' » : valider', () => T(K).doc(id).update(valider('Kevin'))); }
+  await allow('12.2 Partagée : chacun commente à son tour (Kevin)', say('liste', {}));
+  const J = pin('jordan', 'technicien');
+  await allow('12.3 … Jordan valide en son nom', () => T(J).doc('liste').update(valider('Jordan'))); await deny('12.4 … Kevin ne peut pas remplacer cette validation', () => T(K).doc('liste').update(valider('Kevin')));
+  // LIMITE CONNUE, constatée ici : l'affectation ne contient que le nom.
+  await env.withSecurityRulesDisabled(async c => { const d = c.firestore(); await d.doc('users/kevin2').set({ name: 'Kevin', role: 'technicien', rank: 'utilisateur' }); await d.doc('users_private/kevin2').set({ devices: { pinuser_kevin2: 1 } }); await d.doc('users/anonyme').set({ name: '', role: 'technicien' }); await d.doc('users_private/anonyme').set({ devices: { pinuser_anonyme: 1 } }); await d.doc('org_tasks/blanc').set(task({ assignedTo: '' })); });
+  await allow('12.5 LIMITE CONNUE : un homonyme (même nom, autre fiche) a les mêmes droits', () => T(pin('kevin2', 'technicien')).doc('seul').get());
+  await deny('12.6 Fiche sans nom : tâche à l\'affectation vide', () => T(pin('anonyme', 'technicien')).doc('blanc').get());
+  await deny('12.7 Responsable : semaine invalide à la modification', () => T(DB.resp).doc('seul').update({ weekKey: 'demain' })); await deny('12.8 … semaine effacée', () => T(DB.resp).doc('seul').update({ weekKey: deleteField() }));
+  await allow('12.9 … déplacer vers une autre semaine', () => T(DB.resp).doc('seul').update({ weekKey: '2027_W01' }));
+  await put('ancienne', { weekKey: 'S12' }); await allow('12.10 … ancienne tâche à la semaine mal formée : titre modifiable', () => T(DB.resp).doc('ancienne').update({ title: 'y' }));
+
+  console.log('\n--- 13. Aucune règle générale ne rouvre ces collections ---');
+  if (!OTHER) {
+    ok('13.1 Aucun « match /{…=**} » à la racine', !/^ {4}match \/\{/m.test(SRC));
+    const blocks = SRC.slice(SRC.indexOf('match /org_tasks/'), SRC.indexOf('// ── GESTION SEMAINE TECH — SHIFT_TEMPLATES'));
+    ok('13.2 Plus aucun « if true » dans les trois blocs', blocks.length > 500 && !/if\s+true/.test(blocks));
+  }
+  await deny('13.3 Sous-collection d\'une tâche, même responsable', () => T(DB.resp).doc('liste').collection('x').doc('y').get());
+
   await env.cleanup();
-  console.log('\n' + (CURRENT ? '[RÈGLES ACTUELLES] ' : '[RÈGLES CANDIDATES] ') + oks + ' ok, ' + failures + ' échec(s)');
+  console.log('\n' + (OTHER ? '[AUTRE FICHIER DE RÈGLES] ' : '[firestore.rules] ') + oks + ' ok, ' + failures + ' échec(s)');
   process.exit(failures ? 1 : 0);
 })().catch(e => { console.error('ERREUR', e); process.exit(1); });
