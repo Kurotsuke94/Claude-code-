@@ -12,6 +12,7 @@
 //   cours est encore au nom actuel (il faut d'abord le réaffecter : rien n'est
 //   réattribué automatiquement). Une confirmation est exigée si le nouveau nom
 //   figure déjà sur des tâches : la personne en hériterait.
+//   Les notifications personnelles suivent la personne (voir « Notifications »).
 "use strict";
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
@@ -105,10 +106,124 @@ function _requireConfirm(refs, confirmed, text) {
   }
 }
 function _inheritText(name, refs) {
-  return "Des éléments en cours portent déjà le nom « " + name + " » (" + _refText(refs) + "). Cette personne y aura accès.";
+  return "Des éléments portent déjà le nom « " + name + " » (" + _refText(refs) + "). Cette personne y aura accès.";
 }
 function _logEntry(ctx, action, text) {
   return { workerName: ctx.email || "Administrateur", action, taskText: text, actorUid: ctx.uid, ts: FieldValue.serverTimestamp() };
+}
+
+// ── Notifications personnelles ──────────────────────────────────────────────
+// Collection notifications : userId = NOM du destinataire, ou « all » (pour
+// tous, jamais concernée : « all » est un nom réservé). author n'est pas un
+// destinataire. Seul userId est réécrit, DANS le même document : identifiant,
+// contenu, dates et état lu / archivé ne bougent pas, et rien n'est copié ni
+// supprimé — donc ni doublon ni perte, même si un lot est rejoué.
+//
+// État : server_locks/name_<fiche> (sans règle : fermé aux navigateurs), écrit
+// DANS la transaction du nouveau nom. Tant qu'il est « pending » :
+//   • l'ancien nom reste réservé, personne d'autre ne peut le prendre ;
+//   • le transfert se reprend en redemandant la même correction (ou « Corriger »
+//     sans changer le nom). Les notifications déjà transférées ne portent plus
+//     l'ancien nom : reprendre du début ne traite que le reste.
+//
+// Au moindre doute sur le propriétaire, rien n'est transféré :
+//   • ancien nom partagé, provisoire, ou identifiant de l'Administrateur ;
+//   • nom pris alors que des notifications d'un précédent porteur y étaient déjà ;
+//   • notification plus ancienne que la fiche : destinée à un précédent porteur.
+const _stateRef = (db, userId) => db.collection("server_locks").doc("name_" + userId);
+const _notifsOf = (db, name) => db.collection("notifications").where("userId", "==", name);
+// Noms différents à une majuscule ou un espace près : considérés comme partagés.
+const _sharedBy = (docs, name, exceptId) => docs.some((d) => d.id !== exceptId && nameKey(d.data().name) === nameKey(name));
+
+function _doubtfulOwner(ctx, docs, userId, name, prev) {
+  if (_sharedBy(docs, name, userId)) return "plusieurs fiches portent ce nom";
+  if (RESERVED.indexOf(nameKey(name)) !== -1) return "c'est un nom provisoire, utilisé par plusieurs personnes";
+  if (ctx.email && nameKey(ctx.email.split("@")[0]) === nameKey(name)) return "c'est aussi l'identifiant de l'Administrateur";
+  if (prev && prev.to === name && prev.inherited) return "certaines datent d'un précédent porteur de ce nom";
+  return null;
+}
+// Ancien nom encore en cours de transfert pour une autre fiche : réservé (sauf si
+// cette fiche a disparu : plus personne ne pourrait reprendre le transfert).
+async function _refuseReserved(db, tx, docs, name, exceptId) {
+  const busy = (await tx.get(db.collection("server_locks").where("status", "==", "pending"))).docs.map((d) => d.data())
+    .find((t) => t.userId !== exceptId && nameKey(t.from) === nameKey(name) && docs.some((d) => d.id === t.userId && d.data().name === t.to));
+  if (busy) {
+    throw new HttpsError("failed-precondition", "Le nom « " + name + " » est encore réservé : le transfert des notifications de « " + busy.to + " » n'est pas terminé. Ouvrez « Corriger » sur sa fiche et validez sans changer le nom pour le reprendre.", { kind: "transfer" });
+  }
+}
+// Notifications déjà au nom que la personne va porter : elle les verrait.
+async function _withNotifs(db, tx, name, refs) {
+  const count = (await tx.get(_notifsOf(db, name).count())).data().count;
+  return count ? { total: refs.total + count, notifs: count, items: refs.items.concat([{ label: "notifications personnelles", count }]) } : Object.assign({ notifs: 0 }, refs);
+}
+// Un lot, en une transaction : propriétaire revérifié, puis tout ou rien.
+async function _transferPage(db, userId, after, finish) {
+  const ref = _stateRef(db, userId);
+  return db.runTransaction(async (tx) => {
+    const t = (await tx.get(ref)).data();
+    if (!t || t.status !== "pending") return { over: true };
+    const users = (await tx.get(db.collection("users"))).docs, me = users.find((d) => d.id === userId);
+    if (!me || me.data().name !== t.to || _sharedBy(users, t.from, userId) || _sharedBy(users, t.to, userId)) {
+      tx.update(ref, { status: "stopped", at: FieldValue.serverTimestamp() });
+      return { over: true };
+    }
+    let q = _notifsOf(db, t.from).orderBy(FieldPath.documentId()).limit(timing.pageSize);
+    if (after) q = q.startAfter(after);
+    const page = (await tx.get(q)).docs;
+    const mine = page.filter((n) => n.createTime.toMillis() >= me.createTime.toMillis());
+    const last = page.length < timing.pageSize;
+    mine.forEach((n) => tx.update(n.ref, { userId: t.to }));
+    const done = finish && last && !mine.length;
+    if (mine.length || done) tx.update(ref, Object.assign({ moved: FieldValue.increment(mine.length), at: FieldValue.serverTimestamp() }, done ? { status: "done" } : {}));
+    return { moved: mine.length, last, after: page.length ? page[page.length - 1].id : after };
+  }, { maxAttempts: 5 });
+}
+// Parcourt les notifications jusqu'à un passage complet sans rien à transférer.
+// finish : ce dernier passage, fait après le délai des écrans en retard, clôt.
+async function _transferAll(db, userId, finish, deadline) {
+  for (;;) {
+    let after = null, moved = 0, p;
+    do {
+      if (Date.now() > deadline) throw new Error("délai dépassé");
+      p = await _transferPage(db, userId, after, finish && !moved);
+      if (p.over) return;
+      after = p.after; moved += p.moved;
+    } while (!p.last);
+    if (!moved) return;
+  }
+}
+// Résultat réel, relu dans la base : « complete » seulement si tout est traité.
+async function _transferResult(db, userId, error) {
+  const t = (await _stateRef(db, userId).get()).data();
+  const left = (await _notifsOf(db, t.from).count().get()).data().count;
+  const r = { status: t.status, complete: !left && ["done", "refused"].indexOf(t.status) !== -1, moved: t.moved || 0, left };
+  let text = null;
+  if (t.status === "pending") {
+    text = "Le transfert des notifications n'est PAS terminé : " + r.moved + " transférée(s), " + left + " restante(s) à l'ancien nom « " + t.from + " ». Rien n'est perdu et ce nom reste réservé. Reprenez le transfert, maintenant ou plus tard : « Corriger » sur la fiche, sans changer le nom.";
+  } else if (t.status === "stopped") {
+    text = "Le transfert des notifications a été arrêté par sécurité (" + r.moved + " transférée(s), " + left + " laissée(s) à « " + t.from + " ») : la liste des utilisateurs a changé pendant l'opération.";
+  } else if (left && t.status === "refused") {
+    text = left + " notification(s) au nom « " + t.from + " » n'ont pas été transférées : " + t.why + ", leur propriétaire n'est donc pas certain.";
+  } else if (left) {
+    text = r.moved + " notification(s) transférée(s). " + left + " laissée(s) à l'ancien nom « " + t.from + " » : elles sont plus anciennes que la fiche et pouvaient être destinées à un précédent porteur, ou viennent d'arriver.";
+  }
+  if (error) console.warn("[correctUserName] transfert des notifications interrompu :", error.message);
+  return { notifications: r, text };
+}
+async function _transfer(db, ctx, userId, deadline, lateCheck) {
+  let error = null, late = null;
+  try { await _transferAll(db, userId, false, deadline); } catch (e) { error = e; }
+  await new Promise((r) => setTimeout(r, timing.lateMs));
+  if (lateCheck) late = await lateCheck();
+  if (!error) { try { await _transferAll(db, userId, true, deadline); } catch (e) { error = e; } }
+  let res;
+  try { res = await _transferResult(db, userId, error); } catch (e) {
+    console.warn("[correctUserName] état du transfert :", e.message);
+    res = { notifications: { status: "unknown", complete: false }, text: "L'état du transfert des notifications n'a pas pu être vérifié. Reprenez-le : « Corriger » sur la fiche, sans changer le nom." };
+  }
+  // Trace dans le journal : l'écran peut avoir été fermé avant la réponse.
+  if (res.notifications.status === "pending") await db.collection("logs").add(_logEntry(ctx, "user_notifs_pending", res.text)).catch((e) => console.warn("[correctUserName] journal :", e.message));
+  return { notifications: res.notifications, warning: [late, res.text].filter(Boolean).join(" ") || null };
 }
 
 // Modification des noms, une opération à la fois. Le document verrou est lu puis
@@ -140,7 +255,8 @@ const createUser = onCall(APP_OPTS, async (request) => {
   const ref = db.collection("users").doc();
   await _changeNames(db, _logEntry(ctx, "user_create", "Utilisateur créé : " + name), async (tx, docs) => {
     _refuseDuplicate(docs, name, null);
-    const refs = await openReferences(db, name, (q) => tx.get(q));
+    await _refuseReserved(db, tx, docs, name, null);
+    const refs = await _withNotifs(db, tx, name, await openReferences(db, name, (q) => tx.get(q)));
     _requireConfirm(refs, data.confirmRefs, _inheritText(name, refs));
     const order = docs.reduce((m, d) => typeof d.data().planningOrder === "number" ? Math.max(m, d.data().planningOrder) : m, -1);
     tx.set(ref, { name, role: "technicien", planningOrder: order + 1 });
@@ -154,7 +270,9 @@ const createUser = onCall(APP_OPTS, async (request) => {
 //    Firestore la fait alors échouer ou recommencer, et la correction est bloquée ;
 //  • juste après, par un écran qui affichait encore l'ancien nom : seconde
 //    vérification, signalée à l'Administrateur (late). Rien n'est réattribué seul.
-const timing = { lateMs: 3000 };
+// budgetMs : durée laissée au transfert des notifications (60 s au plus pour la
+// fonction) ; au-delà, il est annoncé incomplet et se reprend.
+const timing = { lateMs: 3000, budgetMs: 30000, pageSize: 400 };
 const correctUserName = onCall(APP_OPTS, async (request) => {
   const ctx = _assertAdmin(request, "correctUserName");
   const data = request.data || {};
@@ -164,7 +282,18 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
   if (reason.length < 3 || reason.length > 200) throw new HttpsError("invalid-argument", "Indiquez le motif de la correction (3 à 200 caractères).");
   const name = _validName(data.name);
   const db = admin.firestore();
-  const userRef = db.collection("users").doc(data.userId);
+  const userRef = db.collection("users").doc(data.userId), stateRef = _stateRef(db, data.userId);
+  const deadline = Date.now() + timing.budgetMs;
+  // Même correction redemandée (reprise, réponse perdue), ou transfert précédent
+  // de cette fiche à terminer avant un nouveau changement de nom.
+  const [prevSnap, meSnap] = await Promise.all([stateRef.get(), userRef.get()]);
+  const prev = prevSnap.data(), held = meSnap.exists ? meSnap.data().name || "" : null;
+  if (prev && prev.to === held && (prev.status === "pending" || (name === held && data.expectedName === prev.from))) {
+    const again = name === held && (data.expectedName === prev.from || data.expectedName === held);
+    const r = await _transfer(db, ctx, data.userId, deadline);
+    if (again) return Object.assign({ ok: true, name, resumed: true }, r);
+    if (["pending", "unknown"].indexOf(r.notifications.status) !== -1) throw new HttpsError("failed-precondition", "Nom inchangé. " + r.warning, { kind: "transfer" });
+  }
   const check = (docs) => {
     const me = docs.find((d) => d.id === data.userId);
     if (!me) throw new HttpsError("not-found", "Utilisateur introuvable.");
@@ -183,7 +312,11 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
     const { current, shared } = check(docs);
     sharedName = shared;
     const read = (q) => tx.get(q);
-    const [oldRefs, newRefs] = await Promise.all([openReferences(db, current, read), openReferences(db, name, read)]);
+    const state = (await tx.get(stateRef)).data();
+    if (state && state.status === "pending" && state.to === current) throw new HttpsError("aborted", "Le transfert des notifications de cette fiche est en cours. Réessayez dans un instant.");
+    await _refuseReserved(db, tx, docs, name, data.userId);
+    const [oldRefs, openNew] = await Promise.all([openReferences(db, current, read), openReferences(db, name, read)]);
+    const newRefs = await _withNotifs(db, tx, name, openNew);
     if (oldRefs.total > 0 && !shared) {
       throw new HttpsError("failed-precondition", "Du travail en cours est encore au nom de « " + current + " » (" + _refText(oldRefs) + "). Réaffectez-le ou terminez-le avant de corriger le nom : il deviendrait inaccessible.",
         { kind: "blocked", total: oldRefs.total, items: oldRefs.items });
@@ -194,20 +327,22 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
     if (newRefs.total) texts.push(_inheritText(name, newRefs));
     _requireConfirm(all, data.confirmRefs, texts.join(" "));
     tx.update(userRef, { name });
+    const why = current ? _doubtfulOwner(ctx, docs, data.userId, current, state) : null;
+    tx.set(stateRef, { userId: data.userId, from: current, to: name, status: why ? "refused" : (current ? "pending" : "done"), why, inherited: newRefs.notifs > 0, moved: 0, at: FieldValue.serverTimestamp() });
   });
   // Le nom EST corrigé : un échec de cette vérification ne doit pas dire le contraire.
-  let warning = null;
-  if (old && !sharedName) {
-    await new Promise((r) => setTimeout(r, timing.lateMs));
+  const lateWork = async () => {
+    if (!old || sharedName) return null;
     try {
       const late = await openReferences(db, old);
-      if (late.total) warning = "Pendant la correction, du travail a été affecté à l'ancien nom « " + old + " » (" + _refText(late) + "). Réaffectez-le à « " + name + " » : cette personne ne le voit pas.";
+      if (late.total) return "Pendant la correction, du travail a été affecté à l'ancien nom « " + old + " » (" + _refText(late) + "). Réaffectez-le à « " + name + " » : cette personne ne le voit pas.";
     } catch (e) {
       console.warn("[correctUserName] seconde vérification :", e.message);
-      warning = "Le nom est corrigé, mais la vérification des tâches restées à l'ancien nom a échoué. Contrôlez les affectations de « " + old + " ».";
+      return "Le nom est corrigé, mais la vérification des tâches restées à l'ancien nom a échoué. Contrôlez les affectations de « " + old + " ».";
     }
-  }
-  return { ok: true, name, warning };
+    return null;
+  };
+  return Object.assign({ ok: true, name }, await _transfer(db, ctx, data.userId, deadline, lateWork));
 });
 
 module.exports = { createUser, correctUserName, _internals: { cleanName, nameKey, _validName, openReferences, RESERVED, timing } };
