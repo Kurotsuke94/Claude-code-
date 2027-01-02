@@ -57,8 +57,8 @@ const DB_LISTEN_PROBE = '\n;(function(){var D=window.MX&&window.MX.DB;if(!D)retu
 const APP_FNS = ['listenAbsences', 'listenAlertRules', 'listenAlerts', 'listenAllTasks', 'listenAnnouncements', 'listenAssignments',
   'listenBadges', 'listenChecks', 'listenCsoAlerts', 'listenDailyClaims', 'listenHistory', 'listenLogs', 'listenMessages', 'listenMissions',
   'listenNavVisibility', 'listenNotes', 'listenNotifications', 'listenOrders', 'listenPlanning', 'listenPlanningShifts', 'listenPresence',
-  'listenProducts', 'listenRoles', 'listenStockChecks', 'listenTeams', 'listenTransfers', 'listenTriggeredAlerts', 'listenUserBadges',
-  'listenUsers', 'listenWeek', 'listenWeekSlots'];
+  'listenProducts', 'listenRoles', 'listenStockChecks', 'listenStockFamilies', 'listenStockZones', 'listenTeams', 'listenTransfers',
+  'listenTriggeredAlerts', 'listenUserBadges', 'listenUsers', 'listenWeek', 'listenWeekSlots'];
 
 (async () => {
   process.chdir(FUNCTIONS_DIR);

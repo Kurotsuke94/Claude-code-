@@ -29,10 +29,13 @@
   var _pmpMissionsUnsub    = null;
 
   // ── Multi-source state (Centre de Pilotage + modules) ──
-  var _orgTasks      = [];
+  var _orgTasks      = [];   // fusion des deux écoutes ci-dessous (_mergeOrgTasks)
+  var _orgByName     = [];   // assignedTo = nom (anciennes tâches, affectation en texte)
+  var _orgByList     = [];   // assignedTo = liste contenant le nom (tâches partagées ou non)
   var _intDocs       = [];
   var _pmpDocs       = [];
   var _orgTasksUnsub = null;
+  var _orgListUnsub  = null;
   var _intUnsub      = null;
   var _pmpUnsub      = null;
 
@@ -46,11 +49,12 @@
   var _readyCbs        = [];
   var _got1            = false; // missions assignedTo == cu.name
   var _got2            = false; // missions assignedTo == null (PMP dispo)
-  var _gotOrg          = false; // org_tasks
+  var _gotOrg          = false; // org_tasks, affectation en texte
+  var _gotOrgList      = false; // org_tasks, affectation en liste
   var _gotInt          = false; // interventions
   var _gotPmp          = false; // pmp_interventions
   function _checkReady() {
-    if (_ready || !_got1 || !_got2 || !_gotOrg || !_gotInt || !_gotPmp) return;
+    if (_ready || !_got1 || !_got2 || !_gotOrg || !_gotOrgList || !_gotInt || !_gotPmp) return;
     _ready = true;
     var cbs = _readyCbs; _readyCbs = [];
     cbs.forEach(function (cb) { try { cb(); } catch (e) {} });
@@ -200,17 +204,28 @@
         _rerenderIfActive();
       }, function (err) { console.warn('[MM] unassigned-pmp listener:', err.message); _got2 = true; _checkReady(); });
 
-    // Listener 3: org_tasks from Centre de Pilotage (current week, assigned to this tech)
+    // Listener 3: org_tasks from Centre de Pilotage (current week, assigned to this tech).
+    // assignedTo est une LISTE de noms (formulaire actuel) ou un nom seul (anciennes
+    // tâches) : aucune requête ne couvre les deux, et les règles Firestore refusent
+    // toute requête plus large. Deux écoutes indépendantes, fusionnées sans doublon.
+    var orgWeek = _mmWeekKey();
+    var orgDocs = function (snap) { return snap.docs.map(function (d) { return Object.assign({ id: d.id }, d.data()); }); };
     _orgTasksUnsub = db.collection('org_tasks')
       .where('assignedTo', '==', cu.name)
-      .where('weekKey', '==', _mmWeekKey())
+      .where('weekKey', '==', orgWeek)
       .onSnapshot(function (snap) {
-        _orgTasks = snap.docs
-          .map(function (d) { return Object.assign({ id: d.id }, d.data()); })
-          .filter(function (t) { return !t.archivedFromActive; });
+        _orgByName = orgDocs(snap); _mergeOrgTasks();
         _gotOrg = true; _checkReady();
         _rerenderIfActive();
       }, function (err) { console.warn('[MM] org_tasks listener:', err.message); _gotOrg = true; _checkReady(); });
+    _orgListUnsub = db.collection('org_tasks')
+      .where('assignedTo', 'array-contains', cu.name)
+      .where('weekKey', '==', orgWeek)
+      .onSnapshot(function (snap) {
+        _orgByList = orgDocs(snap); _mergeOrgTasks();
+        _gotOrgList = true; _checkReady();
+        _rerenderIfActive();
+      }, function (err) { console.warn('[MM] org_tasks (liste) listener:', err.message); _gotOrgList = true; _checkReady(); });
 
     // Listener 4: interventions collection (array-contains for multi-tech assignments)
     _intUnsub = db.collection('interventions')
@@ -455,6 +470,27 @@
     var wn = Math.ceil((((utc - y1) / 86400000) + 1) / 7);
     return utc.getUTCFullYear() + '_W' + String(wn).padStart(2, '0');
   }
+
+  // Fusion des deux écoutes org_tasks : chaque document une seule fois (il passe de
+  // l'une à l'autre quand un responsable enregistre à nouveau la tâche), sans les
+  // tâches archivées ni les occurrences supprimées. Occurrence modifiée d'une série
+  // (document isException, daté) : elle REMPLACE la tâche d'origine le même jour,
+  // comme dans Organisation Responsable — jamais les deux.
+  function _mergeOrgTasks() {
+    var byId = {}, replaced = {};
+    _orgByName.concat(_orgByList).forEach(function (t) { byId[t.id] = t; });
+    var all = Object.keys(byId).map(function (id) { return byId[id]; });
+    all.forEach(function (t) {
+      if (!t.isException || !t.seriesId || !t.occurrenceDate) return;
+      var p = String(t.occurrenceDate).split('-');
+      replaced[t.seriesId + '_' + new Date(+p[0], +p[1] - 1, +p[2]).getDay()] = true;
+    });
+    _orgTasks = all.filter(function (t) {
+      if (t.archivedFromActive || t.deleted) return false;
+      return !(t.recurrence && !t.isException && replaced[t.id + '_' + _ORG_DAY_JS[t.dayId]]);
+    });
+  }
+  var _ORG_DAY_JS = { dimanche: 0, lundi: 1, mardi: 2, mercredi: 3, jeudi: 4, vendredi: 5, samedi: 6 };
 
   // Normalize org_tasks doc (Centre de Pilotage) to unified allTasks shape
   function _normalizeOrgTask(t) {
@@ -1652,9 +1688,11 @@
     var ta  = document.getElementById('tc-cmt-ta');
     var msg = ta ? ta.value.trim() : '';
     if (!msg) { MX.toast('Veuillez saisir un commentaire', true); return; }
-    MX.closeModal();
     var cu  = MX.state.currentUser;
     var src = t ? t._source : '';
+    // Limite des règles Firestore (org_tasks) : le texte saisi reste à l'écran.
+    if (src === 'org_tasks' && msg.length > 2000) { MX.toast('Commentaire trop long : ' + msg.length + ' caractères (2000 au maximum)', true); return; }
+    MX.closeModal();
     var entry = { text: msg, by: cu ? cu.name : '?', ts: new Date().toISOString() };
     if (src === 'org_tasks') {
       db.collection('org_tasks').doc(t._orgTaskId).update({ comments: FV.arrayUnion(entry) })
@@ -1752,6 +1790,7 @@
     if (!t) return;
     var src = t._source;
     if (src === 'org_tasks') {
+      if (t.done) { MX.toast('Tâche déjà terminée : elle ne peut plus être reportée', true); return; }
       db.collection('org_tasks').doc(t._orgTaskId).update({ slot: newSlot })
         .then(function () { MX.toast('Reporté ✓'); }).catch(function (err) { MX.toast('Erreur: ' + err.message, true); });
     } else if (src === 'interventions') {
@@ -3401,18 +3440,19 @@
     if (_missionsUnsub)    { _missionsUnsub();    _missionsUnsub    = null; }
     if (_pmpMissionsUnsub) { _pmpMissionsUnsub(); _pmpMissionsUnsub = null; }
     if (_orgTasksUnsub)    { _orgTasksUnsub();    _orgTasksUnsub    = null; }
+    if (_orgListUnsub)     { _orgListUnsub();     _orgListUnsub     = null; }
     if (_intUnsub)         { _intUnsub();          _intUnsub         = null; }
     if (_pmpUnsub)         { _pmpUnsub();          _pmpUnsub         = null; }
     if (_timerInterval)    { clearInterval(_timerInterval); _timerInterval = null; }
     _stopPmpDetailTimer();
     _missionsLoaded = false;
     _allMissions = []; _assignedMissions = []; _unassignedPmpMissions = [];
-    _orgTasks = []; _intDocs = []; _pmpDocs = [];
+    _orgTasks = []; _orgByName = []; _orgByList = []; _intDocs = []; _pmpDocs = [];
     _timerState = null; _expandedCardId = null; _toutCardMap = {};
     _selectedCardId = null;
     _mmView = 'mine'; _supDay = null; _supTech = null; _supTechNames = [];
     _ready = false; _readyCbs = [];
-    _got1 = _got2 = _gotOrg = _gotInt = _gotPmp = false;
+    _got1 = _got2 = _gotOrg = _gotOrgList = _gotInt = _gotPmp = false;
     try { document.body.classList.remove('mm-cp-sheet-open'); } catch (e) {}
   }
 

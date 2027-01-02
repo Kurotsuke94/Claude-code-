@@ -356,9 +356,12 @@ service cloud.firestore {
       // personnelles, alertes) : un technicien ne peut donc plus prendre le
       // nom d'un collègue. Écrivains recensés : settings.js (avatar, pseudo ;
       // nom réservé aux responsables), admin.js et planning.js (responsables).
+      // Rôle relu EN DIRECT (isLive…) : un jeton PIN demandé avant une
+      // rétrogradation et échangé après garde son ancien rôle ; il ne doit
+      // permettre de renommer personne.
       allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId'])
         && (
-          isResponsableOrAdmin()
+          isLiveResponsableOrAdmin()
           || (
             pinSessionValid()
             && request.auth.token.userId == userId
@@ -1640,22 +1643,90 @@ service cloud.firestore {
         && request.resource.data.updatedBy is string;
     }
 
-    // ── ORGANISATION RESPONSABLE ──────────────────────────────────────────────
-    // delete utilisé (suppression tâche hebdomadaire)
+    // ── ORGANISATION RESPONSABLE : org_tasks, org_config, org_templates ───────
+    // Écrivains recensés :
+    //   • org-resp.js (page réservée aux responsables / administrateurs) :
+    //     lecture, création, modification, suppression ;
+    //   • mes-missions.js, utilisateur AFFECTÉ (nom seul ou liste) : validation à
+    //     SON nom, ajout d'un commentaire, changement de créneau — rien d'autre.
+    // Session anonyme, expirée ou révoquée : aucun accès.
+    //
+    // IDENTITÉ : les affectations enregistrent le NOM de la fiche, pas son
+    // identifiant. Deux fiches au même nom ont donc les mêmes droits ici.
+    //
+    // COÛT : isLiveResponsableOrAdmin() lit 2 documents (session + rôle actuel)
+    // par écriture pour un responsable PIN, 0 pour un administrateur. Limite
+    // Firestore : 20 lectures par lot ou transaction → 10 écritures au plus.
+    // org-resp.js se limite à 9 (LOT_MAX). L'émulateur n'applique pas cette limite.
+    function orgIdOk(id) {
+      return id.matches('^[A-Za-z0-9_-]{1,400}$');
+    }
+    function orgWeekOk(w) {
+      return w is string && w.matches('^[0-9]{4}_W[0-9]{2}$');
+    }
+    // Utilisateur affecté : nom de SA fiche, relu à chaque requête.
+    function orgAssigned(d, me) {
+      return me != '' && (d.assignedTo == me || me in d.assignedTo);
+    }
+    function orgTechReadOk() {
+      let me = sessName();
+      return orgAssigned(resource.data, me);
+    }
+    // Commentaire : forme exacte écrite par mes-missions.js, signé par son auteur,
+    // 2000 caractères au plus ; ts : date ISO (toISOString), donc bornée.
+    function orgCommentOk(c, me) {
+      return c.keys().hasOnly(['text', 'by', 'ts'])
+          && c.by == me
+          && c.text is string && c.text.size() > 0 && c.text.size() <= 2000
+          && c.ts is string && c.ts.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$');
+    }
+    function orgTechUpdateOk() {
+      let me = sessName();
+      let o  = resource.data;
+      let d  = request.resource.data;
+      let df = d.diff(o).affectedKeys();
+      let c0 = o.get('comments', null) is list ? o.comments : [];
+      let c1 = d.get('comments', []);
+      return orgAssigned(o, me)
+          // Tâche archivée ou occurrence supprimée : plus rien à modifier.
+          && o.get('archivedFromActive', false) != true
+          && o.get('deleted', false) != true
+          && (
+            // Valider : une tâche encore à faire, en son propre nom, heure serveur.
+            (df.hasOnly(['done', 'doneBy', 'doneAt'])
+              && o.get('done', false) != true
+              && d.done == true && d.doneBy == me && d.doneAt == request.time)
+            // Reporter dans la journée une tâche encore à faire.
+            || (df.hasOnly(['slot']) && o.get('done', false) != true
+              && d.slot in ['matin', 'journee', 'soir'])
+            // Ajouter UN commentaire à la fin (200 au plus), sans toucher aux précédents.
+            || (df.hasOnly(['comments'])
+              && c1 is list && c1.size() == c0.size() + 1 && c1.size() <= 200
+              && (c0.size() == 0 || c1[0:c0.size()] == c0)
+              && orgCommentOk(c1[c0.size()], me))
+          );
+    }
     match /org_tasks/{docId} {
-      allow read, create, update, delete: if true;
+      allow read: if isLiveResponsableOrAdmin() || (pinSessionValid() && orgTechReadOk());
+      allow create: if isLiveResponsableOrAdmin()
+                    && orgIdOk(docId) && orgWeekOk(request.resource.data.weekKey);
+      // Semaine contrôlée si elle CHANGE : une ancienne tâche reste modifiable.
+      allow update: if (isLiveResponsableOrAdmin()
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['weekKey'])
+                            || orgWeekOk(request.resource.data.get('weekKey', null))))
+                    || (pinSessionValid() && orgTechUpdateOk());
+      allow delete: if isLiveResponsableOrAdmin();
     }
-
-    // ── ORG CONFIG (slot configuration par semaine) ───────────────────────────
-    // Pas de suppression — configuration préservée même pour les semaines passées
+    // Documents : « priorities » et un par semaine. Suppression : jamais.
     match /org_config/{docId} {
-      allow read, create, update: if true;
+      allow read: if isLiveResponsableOrAdmin();
+      allow create, update: if isLiveResponsableOrAdmin()
+                            && (docId == 'priorities' || orgWeekOk(docId));
     }
-
-    // ── ORG TEMPLATES (modèles de journée) ───────────────────────────────────
-    // delete autorisé (suppression d'un modèle par le responsable)
+    // Un modèle est créé ou supprimé, jamais modifié (org-resp.js).
     match /org_templates/{docId} {
-      allow read, create, update, delete: if true;
+      allow read, delete: if isLiveResponsableOrAdmin();
+      allow create: if isLiveResponsableOrAdmin() && orgIdOk(docId);
     }
 
     // ── GESTION SEMAINE TECH — SHIFT_TEMPLATES (catalogue de créneaux) ───────

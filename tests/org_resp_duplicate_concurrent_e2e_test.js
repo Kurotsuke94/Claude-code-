@@ -1,6 +1,8 @@
 // Test de bout en bout — Organisation Responsable : « Dupliquer la semaine »
 // ATOMIQUE et idempotente. La VRAIE application (vrai SDK Firestore) dans trois
-// navigateurs indépendants, contre l'ÉMULATEUR Firestore et les règles du dépôt.
+// navigateurs indépendants, contre l'ÉMULATEUR Firestore et les règles du dépôt
+// (firestore.rules, chargé tel quel). Chaque responsable a une VRAIE session PIN :
+// jeton signé par l'émulateur Auth, fiche et appareil enregistrés.
 //
 //   npx firebase emulators:exec --only firestore,auth --project demo-maintix-dup \
 //     "node tests/org_resp_duplicate_concurrent_e2e_test.js"
@@ -49,6 +51,9 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
 
 (async () => {
   process.env.FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8090';
+  process.env.FIREBASE_AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099';
+  const put = await fetch('http://' + process.env.FIRESTORE_EMULATOR_HOST + '/emulator/v1/projects/' + PROJECT + ':securityRules', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rules: { files: [{ name: 'firestore.rules', content: fs.readFileSync(path.join(REPO, 'firestore.rules'), 'utf8') }] } }) });
+  if (!put.ok) throw new Error('Règles non chargées dans l\'émulateur : ' + put.status);
   const admin = require(process.env.FIREBASE_ADMIN_REQUIRE_PATH || path.join(REPO, 'functions', 'node_modules', 'firebase-admin'));
   admin.initializeApp({ projectId: PROJECT });
   const adb = admin.firestore();
@@ -63,6 +68,9 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
   const canon = docs => JSON.stringify(docs.map(d => JSON.stringify(d, Object.keys(d).sort())).sort());
   const names = docs => docs.map(d => d.title + '|' + (d.description || '') + '|' + (d.dayId || '')).sort();
   await adb.collection('org_config').doc('priorities').set({ levels: [{ id: 'haute', label: 'Haute', color: '#EF4444', order: 0 }, { id: 'normale', label: 'Normale', color: '#22C55E', order: 1 }] });
+
+  const RESP = ['R1', 'R2', 'R3'];
+  for (const id of RESP) { await adb.doc('users/' + id).set({ name: id, role: 'responsable', rank: 'responsable' }); await adb.doc('users_private/' + id).set({ devices: { ['pinuser_' + id]: 1 } }); }
 
   const browser = await chromium.launch({ args: ['--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests'] });
   const errs = [];
@@ -95,6 +103,10 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
       window.__t = []; const t = MX.toast; MX.toast = function (m, e) { window.__t.push([String(m), !!e]); return t.apply(this, arguments); };
       window.__me = () => { MX.state.currentUser = { id: n, name: n, role: 'responsable', rank: 'responsable' }; };
     }, name);
+    const tk = await admin.auth().createCustomToken('pinuser_' + name, { role: 'responsable', userId: name });
+    const who = await p.evaluate(async ([tk, id]) => { await auth.signInWithCustomToken(tk); MX.Auth.setCurrentUser({ id, name: id, role: 'responsable', rank: 'responsable' }); return auth.currentUser.uid; }, [tk, name]);
+    if (who !== 'pinuser_' + name) throw new Error('Session PIN non ouverte : ' + who);
+    await p.waitForTimeout(1500); // écouteurs relancés pour la nouvelle session
     return p;
   };
   const show = async (p, w) => {
@@ -115,7 +127,7 @@ const MIXED = () => { const d = defaults(); return { def0: d.def0, def1: d.def1,
     pages.forEach(p => { let first = true; p.net = async route => { if (first) { first = false; if (++n >= pages.length) go(); await Promise.race([gate, new Promise(r => setTimeout(r, 3000))]); } return route.continue(); }; });
   };
   const free = pages => pages.forEach(p => { p.net = null; });
-  const P = await Promise.all(['R1', 'R2', 'R3'].map(open));
+  const P = await Promise.all(RESP.map(open));
   const good = t => t.length > 0 && !t.some(x => x[1]);
   const success = t => t.some(x => /✓/.test(x[0]));
 
