@@ -176,10 +176,66 @@ async function _log(db, actorName, action, text) {
 }
 // Écriture d'un NOUVEAU PIN (format v2). Transition : empreinte SHA-256
 // historique conservée (jamais le PIN en clair) pour un retour arrière.
-async function _writePin(db, userId, pin, pepper) {
+// Un PIN remplacé ferme les sessions ouvertes avec l'ancien, dans la MÊME
+// transaction : appareils retirés (un jeton émis avant mais échangé après est donc
+// refusé lui aussi), seuils de validité, puis jetons de rafraîchissement.
+//   keep { uid, mark } : la personne change SON PIN (setOwnPin). Cet appareil reste
+//     connecté ; refusé si le PIN ou la session a changé depuis la vérification.
+//   sans keep : réinitialisation (resetUserPin). Toutes les sessions sont fermées et
+//     ses appareils push désinscrits : chacun se réinscrit à la reconnexion.
+async function _writePin(db, userId, pin, pepper, keep) {
   const payload = { pinHash: await C.hashPin(pin, pepper), pinAlgo: "v2-scrypt", pinUpdatedAt: FieldValue.serverTimestamp() };
   payload.pin = TRANSITION_KEEP_LEGACY ? C.sha256Hex(pin) : FieldValue.delete();
-  await db.collection("users_private").doc(userId).set(payload, { merge: true });
+  const ref = db.collection("users_private").doc(userId);
+  const { closed, after } = await db.runTransaction(async (tx) => {
+    const priv = (await tx.get(ref)).data() || {}, devices = priv.devices || {};
+    const push = keep ? [] : (await tx.get(db.collection("fcmTokens").where("userId", "==", userId))).docs;
+    if (priv.deletedAt) throw new HttpsError("not-found", "Utilisateur introuvable.");
+    if (keep && (_pinMark(priv) !== keep.mark || !Object.prototype.hasOwnProperty.call(devices, keep.uid))) throw new HttpsError("unauthenticated", "Le PIN a changé entre-temps — reconnectez-vous.");
+    const closed = Array.from(new Set(Object.keys(devices).concat(["pinuser_" + userId]))).filter((u) => !keep || u !== keep.uid);
+    const after = _nowSec() + 1, known = closed.filter((u) => Object.prototype.hasOwnProperty.call(devices, u));
+    const next = Object.assign({}, payload); // la transaction peut être rejouée
+    if (known.length) next.devices = Object.fromEntries(known.map((u) => [u, FieldValue.delete()]));
+    if (keep) next.devicesValidAfter = Object.fromEntries(closed.map((u) => [u, after]));
+    else next.sessionsValidAfter = after;
+    tx.set(ref, next, { merge: true });
+    push.forEach((d) => tx.delete(d.ref));
+    return { closed, after };
+  }, { maxAttempts: 10 });
+  // Serveur ralenti : au-delà du seuil, une nouvelle session a pu s'ouvrir et ne doit
+  // pas être coupée. Les anciennes sont déjà refusées (règles et _assertPinSession).
+  await Promise.all(closed.map(async (uid) => {
+    if (_nowSec() > after) return;
+    try { await admin.auth().revokeRefreshTokens(uid); }
+    catch (e) { if (!(e && e.code === "auth/user-not-found")) console.warn("[pin-auth] révocation " + uid + " :", e.message); }
+  }));
+}
+// Empreinte du PIN enregistré : a-t-il changé depuis sa vérification ?
+function _pinMark(priv) { const p = priv || {}; return JSON.stringify([p.pinHash || null, p.pin || null]); }
+// Écrit dans la fiche privée si le PIN enregistré est toujours celui de seen ; sinon
+// n'écrit rien et renvoie la fiche actuelle.
+async function _setIfSamePin(db, userId, seen, data) {
+  const ref = db.collection("users_private").doc(userId);
+  return db.runTransaction(async (tx) => {
+    const live = (await tx.get(ref)).data() || {};
+    if (_pinMark(live) !== _pinMark(seen)) return live;
+    tx.set(ref, data(), { merge: true });
+    return null;
+  }, { maxAttempts: 10 });
+}
+// Connexion : enregistre l'appareil SEULEMENT si le PIN vérifié est toujours le PIN
+// enregistré. Sinon une connexion commencée avec l'ancien PIN aboutirait après son
+// remplacement. S'il a changé (conversion, autre connexion), il est revérifié.
+async function _registerDevice(db, userId, deviceUid, pin, userDoc, priv, pepper) {
+  let seen = priv || {};
+  for (let i = 0; i < 4; i++) {
+    const changed = await _setIfSamePin(db, userId, seen, () => ({ devices: { [deviceUid]: Date.now() } }));
+    if (!changed) return;
+    const chk = await _checkPin(pin, _effectivePriv(userDoc, changed), pepper);
+    if (!chk.match) throw new HttpsError("permission-denied", PIN_GENERIC_ERROR);
+    seen = changed;
+  }
+  throw new HttpsError("unavailable", "Service momentanément indisponible. Réessayez.");
 }
 // Transition : un compte dont le PIN n'est encore QUE dans l'ancien champ
 // public users/{id}.pin (pas encore recopié) reste connectable — lu côté
@@ -365,13 +421,15 @@ const verifyPin = onCall(CALL_OPTS, async (request) => {
   const userDoc = userSnap.exists ? userSnap.data() : null;
   const priv = userDoc ? _effectivePriv(userDoc, privSnap.exists ? (privSnap.data() || {}) : {}) : null;
   const chk = await _countedCheck(db, userId, callerUid, pin, priv, pepper);
-  // Conversion automatique d'un ancien format (SHA-256 ou clair) vers v2.
+  // Conversion automatique d'un ancien format (SHA-256 ou clair) vers v2 — jamais
+  // par-dessus un PIN remplacé entre-temps.
   if (chk.legacy) {
     try {
-      await db.collection("users_private").doc(userId).set({
+      const v2 = {
         pinHash: await C.hashPin(pin, pepper), pinAlgo: "v2-scrypt", pinUpdatedAt: FieldValue.serverTimestamp(),
         pin: TRANSITION_KEEP_LEGACY ? C.legacyFormOf(priv.pin) : FieldValue.delete(),
-      }, { merge: true });
+      };
+      await _setIfSamePin(db, userId, privSnap.data(), () => v2);
     } catch (e) { console.warn("[verifyPin] Conversion v2 différée (sera retentée) :", e.message); }
   }
   const deviceUid = _isPlausibleDeviceId(data.deviceId) ? ("pinuser_" + userId + "__" + data.deviceId) : ("pinuser_" + userId);
@@ -380,8 +438,9 @@ const verifyPin = onCall(CALL_OPTS, async (request) => {
   if (distinctMs) await new Promise((resolve) => setTimeout(resolve, distinctMs));
   // Enregistrement OBLIGATOIRE : il garantit l'existence de la fiche privée
   // exigée par les règles (pinSessionValid) et la révocation par appareil.
-  try { await db.collection("users_private").doc(userId).set({ devices: { [deviceUid]: Date.now() } }, { merge: true }); }
+  try { await _registerDevice(db, userId, deviceUid, pin, userDoc, privSnap.data(), pepper); }
   catch (e) {
+    if (e instanceof HttpsError) throw e;
     console.warn("[verifyPin] Appareil non enregistré :", e.message);
     throw new HttpsError("unavailable", "Service momentanément indisponible. Réessayez.");
   }
@@ -414,7 +473,7 @@ const setOwnPin = onCall(CALL_OPTS, async (request) => {
   const db = _db();
   const s = await _assertPinSession(db, ctx);
   await _countedCheck(db, ctx.userId, ctx.uid, data.currentPin, _effectivePriv(s.userDoc, s.priv), pepper); // PIN actuel vérifié et compté
-  await _writePin(db, ctx.userId, data.newPin, pepper);
+  await _writePin(db, ctx.userId, data.newPin, pepper, { uid: ctx.uid, mark: _pinMark(s.priv) });
   await _log(db, s.userDoc.name || ctx.userId, "pin_change", "PIN modifié par l'utilisateur");
   return { ok: true };
 });

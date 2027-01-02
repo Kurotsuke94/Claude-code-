@@ -92,8 +92,32 @@
     } catch (e) { return undefined; }
   }
 
+  let _deviceToForget = false; // désinscription à faire dès la prochaine session
+  // La session de cet appareil se ferme : il ne doit plus recevoir les
+  // notifications push de la personne. À attendre (2,5 s au plus) avant signOut :
+  // une écriture en attente est perdue quand la session change.
+  function _forgetDevice() {
+    const token = window._fcmToken;
+    if (!token || !(window.MX.DB && window.MX.DB.deleteFcmToken)) return Promise.resolve();
+    window._fcmToken = null;
+    const p = window.MX.DB.deleteFcmToken(token).catch(function (e) { console.warn('[FCM] Erreur suppression token :', e); });
+    return Promise.race([p, new Promise(function (r) { setTimeout(r, 2500); })]);
+  }
+  // Session révoquée par le serveur (PIN changé ou réinitialisé) : une lecture
+  // réservée aux sessions valides est refusée, deux fois de suite. Une coupure du
+  // réseau n'est pas un refus.
+  async function _pinSessionRevoked() {
+    for (let i = 0; i < 2; i++) {
+      if (i) await new Promise(function (r) { setTimeout(r, 1000); });
+      try { await db.collection('cso_perf_config').doc('_session').get({ source: 'server' }); return false; }
+      catch (e) { if (!e || e.code !== 'permission-denied') return false; }
+    }
+    return true;
+  }
+
   async function _checkPinSessionRole() {
     if (!_pinSessionClaims) return; // pas de session PIN custom-token active
+    const claims = _pinSessionClaims;
     const cu = window.MX.state.currentUser;
     if (!cu) { _pinSessionClaims = null; return; } // session déjà close côté UI
     if (!(window.MX.DB && window.MX.DB.getUserSnapshot)) return;
@@ -101,9 +125,11 @@
       const fresh = await window.MX.DB.getUserSnapshot(_pinSessionClaims.userId);
       const freshRole = fresh ? ((fresh.rank === 'responsable' || fresh.role === 'responsable') ? 'responsable' : 'technicien') : null;
       const expired = !!(_pinSessionClaims.authMs && Date.now() - _pinSessionClaims.authMs > PIN_SESSION_MAX_MS);
-      if (expired || freshRole === null || freshRole !== _pinSessionClaims.role) {
-        console.warn('[Auth] Rôle PIN modifié ou utilisateur supprimé — session invalidée, nouvelle saisie du PIN requise.');
+      if (expired || freshRole === null || freshRole !== _pinSessionClaims.role || await _pinSessionRevoked()) {
+        if (_pinSessionClaims !== claims) return; // autre session ouverte entre-temps
+        console.warn('[Auth] Rôle ou PIN modifié, ou utilisateur supprimé — session invalidée, nouvelle saisie du PIN requise.');
         _pinSessionClaims = null;
+        await _forgetDevice();
         try { await auth.signOut(); } catch (e) {}
         window.MX.state.currentUser = null;
         localStorage.removeItem('mx_user');
@@ -281,7 +307,7 @@
         // serveur et les règles) : au-delà, nouvelle saisie du PIN.
         if (authMs && Date.now() - authMs > PIN_SESSION_MAX_MS) {
           console.warn('[Auth] Session PIN de plus de 30 jours — nouvelle saisie du PIN requise.');
-          auth.signOut().catch(function () {});
+          _forgetDevice().then(function () { return auth.signOut(); }).catch(function () {});
         } else {
           _freshPinClaims = { userId: claims.userId, role: claims.role, authMs: authMs };
         }
@@ -341,9 +367,13 @@
     // (candidateAdmin ou _freshPinClaims non nuls dans ce cas).
     if (!candidateAdmin && !_freshPinClaims && !_switchingToPin && window.MX.state.currentUser) {
       console.warn('[Auth] Session PIN locale sans jeton serveur valide (redémarrage du navigateur ?) — nouvelle saisie du PIN requise.');
+      _deviceToForget = true;
       window.MX.state.currentUser = null;
       localStorage.removeItem('mx_user');
     }
+    // Session fermée par le SDK : sans utilisateur (user null), l'écriture serait
+    // perdue au changement d'identité. Faite dès la session suivante (anonyme).
+    if (_deviceToForget && user) { _deviceToForget = false; _forgetDevice(); }
     // Profil local (localStorage « mx_user », modifiable dans le navigateur)
     // différent de l'identité PROUVÉE par le jeton serveur : le jeton fait
     // foi. On n'affiche jamais un autre profil que celui vérifié.
@@ -372,7 +402,10 @@
 
     if (user) {
       _onLogin && _onLogin(user);
-      _registerFcmToken("admin");
+      // « admin » : l'Administrateur seulement. Une session PIN rouverte (rechargement)
+      // garde l'appareil au nom de la personne ; une session anonyme n'inscrit rien.
+      if (candidateAdmin) _registerFcmToken("admin");
+      else if (_freshPinClaims && window.MX.state.currentUser) _registerFcmToken(window.MX.state.currentUser.name);
       MX.DB && MX.DB.updatePresence && MX.DB.updatePresence(user.email ? user.email.split("@")[0] : "admin");
       // Mémorise la version de session admin courante comme référence pour
       // ce poste : toute divergence future (forceAdminLogout ailleurs)
@@ -426,6 +459,9 @@
         : /android/i.test(navigator.userAgent) ? 'android' : 'desktop';
       const reg   = await navigator.serviceWorker.getRegistration('/sw.js');
       const token = await m.getToken({ vapidKey: v, serviceWorkerRegistration: reg });
+      // Session fermée ou changée pendant l'attente du jeton : ne pas réinscrire.
+      const cu = window.MX.state.currentUser;
+      if (!(userName === "admin" && window.MX.state.adminUser) && !(cu && cu.name === userName)) return;
       if (token) {
         await MX.DB.saveFcmToken(token, userName, platform);
         window._fcmToken = token;
@@ -509,12 +545,7 @@
   }
 
   function clearCurrentUser() {
-    if (window._fcmToken && MX.DB && MX.DB.deleteFcmToken) {
-      MX.DB.deleteFcmToken(window._fcmToken).catch(function(e) {
-        console.warn('[FCM] Erreur suppression token :', e);
-      });
-      window._fcmToken = null;
-    }
+    _forgetDevice();
     _destroyUI();         // close modals, destroy page listeners — before state is wiped
     setCurrentUser(null); // clear MX.state.currentUser + localStorage
     // Filet de sécurité : si une session Firebase non anonyme est encore

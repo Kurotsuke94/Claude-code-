@@ -69,9 +69,13 @@ async function openReferences(db, name, read, now) {
   const parts = Core.parisParts(now || new Date());
   const col = (c) => db.collection(c);
   const get = read || ((q) => q.get());
+  // Seuls champs téléchargés : ceux qui disent si un élément est en cours (live,
+  // notFinal et les filtres plus bas). Un long historique entier dépasserait la
+  // mémoire de la fonction.
+  const STATE = ["inTrash", "archived", "archivedFromActive", "deleted", "done", "recurrence", "status"];
   // Union de plusieurs requêtes, chaque document une seule fois.
   const find = async (c, conds, keep) => {
-    const snaps = await Promise.all(conds.map(([f, op]) => get(col(c).where(f, op || "==", name))));
+    const snaps = await Promise.all(conds.map(([f, op]) => get(col(c).where(f, op || "==", name).select(...STATE))));
     const docs = new Map(); snaps.forEach((s) => s.docs.forEach((d) => docs.set(d.id, d.data())));
     return Array.from(docs.values()).filter(keep).length;
   };

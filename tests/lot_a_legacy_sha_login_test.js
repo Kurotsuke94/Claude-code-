@@ -78,7 +78,8 @@ const WRONG = '0000';
       await db.collection('users').doc(a.id).set({ name: a.name, role: a.role, rank: a.role === 'responsable' ? 'responsable' : 'utilisateur', pin: sha(a.pin) });
     }
   }
-  // Panne simulée UNE fois sur une écriture users_private choisie (interruption).
+  // Panne simulée UNE fois sur une écriture users_private choisie (interruption),
+  // directe ou dans une transaction.
   function failOnce(pred) {
     const origSet = DocumentReference.prototype.set;
     let fired = false;
@@ -86,7 +87,12 @@ const WRONG = '0000';
       if (!fired && this.path.indexOf('users_private/') === 0 && pred(data)) { fired = true; return Promise.reject(new Error('panne simulée (réseau)')); }
       return origSet.call(this, data, opts);
     };
-    return () => { DocumentReference.prototype.set = origSet; return fired; };
+    const T = admin.firestore.Transaction.prototype, origTx = T.set;
+    T.set = function (ref, data, opts) {
+      if (!fired && ref.path.indexOf('users_private/') === 0 && pred(data)) { fired = true; throw new Error('panne simulée (réseau)'); }
+      return origTx.call(this, ref, data, opts);
+    };
+    return () => { DocumentReference.prototype.set = origSet; T.set = origTx; return fired; };
   }
 
   await seed();
