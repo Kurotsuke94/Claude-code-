@@ -356,9 +356,12 @@ service cloud.firestore {
       // personnelles, alertes) : un technicien ne peut donc plus prendre le
       // nom d'un collègue. Écrivains recensés : settings.js (avatar, pseudo ;
       // nom réservé aux responsables), admin.js et planning.js (responsables).
+      // Rôle relu EN DIRECT (isLive…) : un jeton PIN demandé avant une
+      // rétrogradation et échangé après garde son ancien rôle ; il ne doit
+      // permettre de renommer personne.
       allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId'])
         && (
-          isResponsableOrAdmin()
+          isLiveResponsableOrAdmin()
           || (
             pinSessionValid()
             && request.auth.token.userId == userId

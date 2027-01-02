@@ -11,7 +11,7 @@
 // Vrais jetons : verifyPin → signInWithCustomToken (émulateur Auth, auth_time
 // réel) → écriture users/{id} par l'API REST de l'émulateur Firestore (vraies
 // règles firestore.rules du dépôt) + fonctions appelées avec ce même auth_time.
-// Le test lui-même n'attend JAMAIS : toute attente vient de verifyPin.
+// Le test lui-même n'attend JAMAIS (sauf en 4, volontairement) : toute attente vient de verifyPin.
 // Émulateurs uniquement (projet demo-*), données factices.
 'use strict';
 const path = require('path');
@@ -154,6 +154,69 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL'); process.exit(1); }, 240000);
   ok('3.5 Sans révocation récente : connexion sans attente (< 1,5 s)', !!plain.idToken && plain.verifyMs < 1500, JSON.stringify({ err: plain.err, verifyMs: plain.verifyMs }));
   const bad = await login('kevin', '0000', 'tabletteKevin01');
   ok('3.6 Mauvais PIN : toujours refusé (« PIN incorrect »), aucun jeton', !bad.idToken && /PIN incorrect/.test(bad.err || ''), JSON.stringify(bad));
+
+  console.log('\n--- 4. Jeton PIN demandé AVANT la rétrogradation, échangé APRÈS ---');
+  // verifyPin remet un jeton échangeable pendant une heure, qui porte le rôle du
+  // moment. Échangé après setUserRole, il ouvre une session non révoquée (auth_time
+  // récent) mais au rôle périmé : seule la relecture du rôle par les règles protège.
+  {
+    for (const [id, name, role] of [['rita', 'Rita', 'responsable'], ['victor', 'Victor', 'technicien'], ['paula', 'Paula', 'responsable']]) {
+      await db.collection('users').doc(id).set({ name, role, rank: role === 'responsable' ? 'responsable' : 'utilisateur' });
+      await db.collection('users_private').doc(id).set({ pin: sha('3333') });
+    }
+    await db.collection('org_tasks').doc('tacheVictor').set({ title: 'Tâche de Victor', weekKey: '2027_W01', assignedTo: ['Victor'] });
+    const ask = (userId, deviceId) => call('verifyPin', { userId, pin: '3333', deviceId }, { uid: 'anon-' + deviceId, token: { firebase: { sign_in_provider: 'anonymous' } } });
+    const exchange = async (token) => {
+      const j = await (await fetch(AUTH_BASE + 'accounts:signInWithCustomToken?key=fake-api-key', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token, returnSecureToken: true }) })).json();
+      if (!j.idToken) throw new Error('signInWithCustomToken ' + JSON.stringify(j));
+      const c = decode(j.idToken);
+      return { idToken: j.idToken, role: c.role, authTime: c.auth_time };
+    };
+    // Modifie UN champ de users/{id} avec le jeton (vraies règles).
+    const patch = async (s, id, field, value) => {
+      const res = await fetch(FS_BASE + 'users/' + id + '?updateMask.fieldPaths=' + field + '&currentDocument.exists=true', { method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + s.idToken }, body: JSON.stringify({ fields: { [field]: value } }) });
+      return res.status === 200 ? 'ok' : (res.status === 403 ? 'denied' : 'HTTP ' + res.status);
+    };
+    const str = (v) => ({ stringValue: v });
+    const readTask = async (s) => (await fetch(FS_BASE + 'org_tasks/tacheVictor', { headers: { authorization: 'Bearer ' + s.idToken } })).status;
+    const nameOf = async (id) => (await db.collection('users').doc(id).get()).data().name;
+
+    const opened = await ask('rita', 'tabletteRita001');  // session ouverte normalement
+    const kept = await ask('rita', 'telephoneRita02');    // jeton mis de côté, pas encore échangé
+    const before = await exchange(opened.r.token);
+    ok('4.1 Avant : Rita est responsable et peut modifier la fiche de Victor', before.role === 'responsable' && await patch(before, 'victor', 'color', str('#111111')) === 'ok');
+    const sr = await call('setUserRole', { userId: 'rita', role: 'technicien' }, ADMIN);
+    const threshold = (await priv('rita')).sessionsValidAfter;
+    // Attente VOLONTAIRE (l'attaquant a une heure) : échange après le seuil de révocation.
+    while (Date.now() < (threshold + 1) * 1000) await new Promise(r => setTimeout(r, 100));
+    const stale = await exchange(kept.r.token);
+    const pseudo = await patch(stale, 'rita', 'pseudo', str('Riri'));
+    ok('4.2 Rétrogradée, puis jeton échangé : la session porte ENCORE le rôle responsable et n\'est pas révoquée (elle modifie son pseudo)',
+      sr.ok && stale.role === 'responsable' && stale.authTime > threshold && pseudo === 'ok', JSON.stringify({ sr, role: stale.role, authTime: stale.authTime, threshold, pseudo }));
+    const own = await patch(stale, 'rita', 'name', str('Victor'));
+    ok('4.3 Renommer SA fiche au nom de Victor : REFUSÉ, nom inchangé', own === 'denied' && await nameOf('rita') === 'Rita', own);
+    const st = await readTask(stale);
+    ok('4.4 La tâche privée de Victor reste illisible (403)', st === 403, 'HTTP ' + st);
+    const other = await patch(stale, 'victor', 'name', str('Autre'));
+    ok('4.5 Renommer la fiche de VICTOR : REFUSÉ, nom inchangé', other === 'denied' && await nameOf('victor') === 'Victor', other);
+    const fields = [];
+    for (const id of ['rita', 'victor']) for (const [f, v] of [['color', str('#222222')], ['planningOrder', { integerValue: '1' }], ['active', { booleanValue: false }]]) fields.push(await patch(stale, id, f, v));
+    ok('4.6 Autres champs de gestion (couleur, ordre du planning, actif), sur les deux fiches : REFUSÉS', fields.every(r => r === 'denied'), JSON.stringify(fields));
+    const late = [await patch(before, 'rita', 'name', str('Victor')), await patch(before, 'victor', 'name', str('Autre'))];
+    ok('4.7 Session ouverte AVANT la rétrogradation : les deux renommages REFUSÉS aussi', late.every(r => r === 'denied'), JSON.stringify(late));
+
+    const paula = await exchange((await ask('paula', 'tablettePaula01')).r.token);
+    const legit = {
+      sonNom: await patch(paula, 'paula', 'name', str('Paula B.')), nomAutre: await patch(paula, 'victor', 'name', str('Victor B.')),
+      couleur: await patch(paula, 'victor', 'color', str('#333333')), ordre: await patch(paula, 'victor', 'planningOrder', { integerValue: '2' }),
+      pseudo: await patch(paula, 'paula', 'pseudo', str('Popo')), photo: await patch(paula, 'paula', 'avatarUrl', str('data:image/png;base64,AAAA')),
+    };
+    ok('4.8 Responsable TOUJOURS en poste : son nom, le nom, la couleur et l\'ordre d\'un autre, son pseudo et sa photo : ACCEPTÉS',
+      Object.values(legit).every(r => r === 'ok') && await nameOf('paula') === 'Paula B.' && await nameOf('victor') === 'Victor B.', JSON.stringify(legit));
+    const locked = [];
+    for (const f of ['role', 'rank', 'roleId', 'pin']) locked.push(await patch(paula, 'paula', f, str('admin')));
+    ok('4.9 … mais toujours aucun rôle ni PIN modifiable directement', locked.every(r => r === 'denied'), JSON.stringify(locked));
+  }
 
   console.log('\n' + (failures ? failures + ' échec(s)' : 'TOUS LES CONTRÔLES PASSENT'));
   process.exit(failures ? 1 : 0);
