@@ -5,15 +5,16 @@
 // ne portent pas l'identifiant de la fiche :
 //   • firestore.rules interdit à TOUT navigateur de créer une fiche users ou de
 //     modifier son nom (anciens appareils et Administrateur compris) ;
-//   • seules ces deux fonctions, réservées à l'Administrateur, le peuvent.
+//   • seules ces fonctions, réservées à l'Administrateur, le peuvent.
 //
+// deleteUser      : supprime une fiche ET ses accès (sessions, appareils push).
 // createUser      : nom réel obligatoire, jamais un nom déjà porté.
 // correctUserName : corrige UNE fiche mal renseignée. Refusée si du travail en
 //   cours est encore au nom actuel (il faut d'abord le réaffecter : rien n'est
 //   réattribué automatiquement). Une confirmation est exigée si le nouveau nom
 //   figure déjà sur des tâches : la personne en hériterait.
-//   Notifications, badges et appareils push suivent la personne (voir « Ce qui
-//   suit la personne »).
+//   Notifications, badges, appareils push et équipes des rappels suivent la
+//   personne (voir « Ce qui suit la personne »).
 "use strict";
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
@@ -114,10 +115,11 @@ function _logEntry(ctx, action, text) {
 }
 
 // ── Ce qui suit la personne ─────────────────────────────────────────────────
-// Trois collections désignent une personne par son NOM :
+// Ces données désignent une personne par son NOM :
 //   notifications.userId   destinataire (« all » = pour tous, jamais concernée)
 //   user_badges.userName   badge attribué
 //   fcmTokens.userName     appareil recevant ses notifications push
+//   config/teams           équipes des rappels de créneau (index.js:slotReminders)
 // Points, grades, scores et historiques portent l'identifiant de la fiche : rien
 // à transférer. author, assignedBy et les noms d'un historique décrivent le
 // passé : jamais réécrits.
@@ -146,6 +148,10 @@ const KINDS = [
   { key: "moved", col: "notifications", field: "userId", label: "notification(s)" },
 ];
 const [DEVICES, BADGES, NOTIFS] = KINDS;
+// Équipes des rappels : UN document, { créneau: [noms] }, traité à part.
+const TEAMS = { key: "teams", label: "équipe(s) des rappels" };
+const _teamsRef = (db) => db.collection("config").doc("teams");
+const _teamsOf = (data, name) => Object.keys(data || {}).filter((s) => Array.isArray(data[s]) && data[s].indexOf(name) !== -1);
 const _stateRef = (db, userId) => db.collection("server_locks").doc("name_" + userId);
 const _of = (db, kind, name) => db.collection(kind.col).where(kind.field, "==", name);
 // Noms différents à une majuscule ou un espace près : considérés comme partagés.
@@ -167,11 +173,13 @@ async function _refuseReserved(db, tx, docs, name, exceptId) {
     throw new HttpsError("failed-precondition", "Le nom « " + name + " » est encore réservé : le transfert des données de « " + busy.to + " » n'est pas terminé. Ouvrez « Corriger » sur sa fiche et validez sans changer le nom pour le reprendre.", { kind: "transfer" });
   }
 }
-// Notifications et badges déjà au nom que la personne va porter : elle les verrait.
+// Déjà au nom que la personne va porter : elle verrait ces notifications et ces
+// badges, et recevrait les rappels de ces équipes.
 async function _withTraces(db, tx, name, refs) {
   const [n, b] = await Promise.all([NOTIFS, BADGES].map(async (k) => (await tx.get(_of(db, k, name).count())).data().count));
-  const more = [{ label: "notifications personnelles", count: n }, { label: "badges", count: b }].filter((i) => i.count);
-  return { total: refs.total + n + b, traces: n + b, items: refs.items.concat(more) };
+  const e = _teamsOf((await tx.get(_teamsRef(db))).data(), name).length;
+  const more = [{ label: "notifications personnelles", count: n }, { label: "badges", count: b }, { label: "équipes des rappels", count: e }].filter((i) => i.count);
+  return { total: refs.total + n + b + e, traces: n + b + e, items: refs.items.concat(more) };
 }
 // Appareils encore inscrits au nom que la personne va porter : ils ne sont pas à
 // elle et recevraient SES notifications. Détachés (pas supprimés) ; chacun est
@@ -218,11 +226,28 @@ async function _stillOwner(db, tx, t) {
   const users = (await tx.get(db.collection("users"))).docs, me = users.find((d) => d.id === t.userId);
   return me && me.data().name === t.to && !_sharedBy(users, t.to, t.userId) && (t.why || !_sharedBy(users, t.from, t.userId)) ? me : null;
 }
-// Parcourt les trois collections jusqu'à un tour complet sans rien à transférer.
+// Équipes des rappels : même contrôle du propriétaire, en une transaction. Le nom
+// est remplacé à sa place ; s'il y figurait déjà, jamais deux fois.
+async function _transferTeams(db, userId) {
+  const ref = _stateRef(db, userId);
+  return db.runTransaction(async (tx) => {
+    const t = (await tx.get(ref)).data();
+    if (!t || t.status !== "pending" || t.why) return 0;
+    if (!await _stillOwner(db, tx, t)) return 0; // arrêt constaté et noté par _transferPage
+    const data = (await tx.get(_teamsRef(db))).data(), slots = _teamsOf(data, t.from), next = {};
+    slots.forEach((s) => { next[s] = Array.from(new Set(data[s].map((n) => n === t.from ? t.to : n))); });
+    if (!slots.length) return 0;
+    tx.set(_teamsRef(db), next, { merge: true });
+    tx.update(ref, { [TEAMS.key]: FieldValue.increment(slots.length), at: FieldValue.serverTimestamp() });
+    return slots.length;
+  }, { maxAttempts: 5 });
+}
+// Parcourt toutes ces données jusqu'à un tour complet sans rien à transférer.
 // finish : tour fait après le délai des écrans en retard ; il clôt le transfert.
 async function _transferAll(db, userId, finish, deadline) {
   for (;;) {
-    let moved = 0;
+    if (Date.now() > deadline) throw new Error("délai dépassé");
+    let moved = await _transferTeams(db, userId);
     for (const kind of KINDS) {
       let after = null, p;
       do {
@@ -251,8 +276,10 @@ async function _transferResult(db, userId, error) {
     left[k.key] = k === DEVICES ? (await _of(db, k, t.from).get()).docs.filter((d) => !d.data().userId || d.data().userId === userId).length
       : (await _of(db, k, t.from).count().get()).data().count;
   }));
-  const list = (o) => KINDS.filter((k) => o[k.key]).map((k) => o[k.key] + " " + k.label).join(", ") || "rien";
-  const rest = KINDS.some((k) => left[k.key]), from = "« " + t.from + " »";
+  moved.teams = t.teams || 0;
+  left.teams = _teamsOf((await _teamsRef(db).get()).data(), t.from).length;
+  const shown = KINDS.concat(TEAMS), list = (o) => shown.filter((k) => o[k.key]).map((k) => o[k.key] + " " + k.label).join(", ") || "rien";
+  const rest = shown.some((k) => left[k.key]), from = "« " + t.from + " »";
   const status = t.status === "done" && t.why ? "refused" : t.status;
   let text = null;
   if (status === "pending") {
@@ -260,7 +287,7 @@ async function _transferResult(db, userId, error) {
   } else if (status === "stopped") {
     text = "Le transfert a été arrêté par sécurité : la liste des utilisateurs a changé pendant l'opération. Transféré : " + list(moved) + ". Laissé à " + from + " : " + list(left) + ".";
   } else if (rest && status === "refused") {
-    text = "Non transféré, resté au nom " + from + " : " + list(left) + ". Motif : " + t.why + ", le propriétaire n'est donc pas certain." + (KINDS.some((k) => moved[k.key]) ? " Transféré : " + list(moved) + "." : "");
+    text = "Non transféré, resté au nom " + from + " : " + list(left) + ". Motif : " + t.why + ", le propriétaire n'est donc pas certain." + (shown.some((k) => moved[k.key]) ? " Transféré : " + list(moved) + "." : "");
   } else if (rest) {
     text = "Transféré : " + list(moved) + ". Laissé à l'ancien nom " + from + " : " + list(left) + ". Propriétaire incertain (plus ancien que la fiche : peut-être un précédent porteur), badge déjà présent au nouveau nom, ou arrivé à l'instant.";
   }
@@ -268,7 +295,7 @@ async function _transferResult(db, userId, error) {
   if (error) console.warn("[correctUserName] transfert interrompu :", error.message);
   const of = (k) => ({ moved: moved[k], left: left[k] });
   const complete = !rest && ["done", "refused"].indexOf(status) !== -1;
-  return { notifications: Object.assign({ status, complete }, of("moved")), badges: of("badges"), devices: of("devices"), text };
+  return { notifications: Object.assign({ status, complete }, of("moved")), badges: of("badges"), devices: of("devices"), teams: of("teams"), text };
 }
 async function _transfer(db, ctx, userId, deadline, lateCheck) {
   let error = null, late = null;
@@ -283,7 +310,7 @@ async function _transfer(db, ctx, userId, deadline, lateCheck) {
   }
   // Trace dans le journal : l'écran peut avoir été fermé avant la réponse.
   if (res.notifications.status === "pending") await db.collection("logs").add(_logEntry(ctx, "user_transfer_pending", res.text)).catch((e) => console.warn("[correctUserName] journal :", e.message));
-  return { notifications: res.notifications, badges: res.badges, devices: res.devices, warning: [late, res.text].filter(Boolean).join(" ") || null };
+  return { notifications: res.notifications, badges: res.badges, devices: res.devices, teams: res.teams, warning: [late, res.text].filter(Boolean).join(" ") || null };
 }
 
 // Modification des noms, une opération à la fois. Le document verrou est lu puis
@@ -409,4 +436,56 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
   return Object.assign({ ok: true, name }, await _transfer(db, ctx, data.userId, deadline, lateWork));
 });
 
-module.exports = { createUser, correctUserName, _internals: { cleanName, nameKey, _validName, openReferences, RESERVED, timing } };
+// ── deleteUser ──────────────────────────────────────────────────────────────
+// Dans UNE transaction : la fiche disparaît, toutes ses sessions sont refusées et
+// ses appareils ne reçoivent plus rien. La fiche privée n'est pas effacée mais
+// remplacée par un blocage définitif (sans PIN) : les règles et les fonctions
+// refusent toute session ouverte avant sessionsValidAfter. Effacée, une connexion
+// en cours la recréerait (verifyPin) et ranimerait une ancienne session.
+// Redemandée (réponse perdue) : même résultat. Le travail, l'historique, les
+// badges et les notifications ne sont pas touchés.
+const NEVER = 253402300799; // 31/12/9999, en secondes
+const deleteUser = onCall(APP_OPTS, async (request) => {
+  const ctx = _assertAdmin(request, "deleteUser");
+  const userId = (request.data || {}).userId;
+  if (typeof userId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(userId)) throw new HttpsError("invalid-argument", "Utilisateur attendu.");
+  const db = admin.firestore(), privRef = db.collection("users_private").doc(userId), userRef = db.collection("users").doc(userId);
+  let uids = [], unsure = 0, devices = 0;
+  const revoke = async () => {
+    await Promise.all(uids.map((uid) => admin.auth().revokeRefreshTokens(uid)
+      .catch((e) => { if (!(e && e.code === "auth/user-not-found")) console.warn("[deleteUser] révocation :", e.message); })));
+  };
+  const before = await Promise.all([userRef.get(), privRef.get()]);
+  if (!before[0].exists) {
+    const gone = before[1].data();
+    if (!gone || !gone.deletedAt) throw new HttpsError("not-found", "Utilisateur introuvable.");
+    uids = gone.revokedUids || []; await revoke();
+    return { ok: true, already: true, devices: 0, warning: null };
+  }
+  await _changeNames(db, _logEntry(ctx, "user_delete", "Utilisateur supprimé : " + (before[0].data().name || "—") + " (fiche " + userId + ")"), async (tx, docs) => {
+    const me = docs.find((d) => d.id === userId);
+    if (!me) throw new HttpsError("aborted", "Cette fiche vient d'être supprimée.");
+    const name = me.data().name || "", state = (await tx.get(_stateRef(db, userId))).data();
+    const shared = _sharedBy(docs, name, userId) || RESERVED.indexOf(nameKey(name)) !== -1;
+    const priv = (await tx.get(privRef)).data() || {};
+    const own = (await tx.get(db.collection("fcmTokens").where("userId", "==", userId))).docs;
+    // Sans identifiant (anciennes versions) : au nom de cette fiche, si elle est
+    // seule à le porter. Sinon l'appareil peut être à quelqu'un d'autre.
+    const at = async (n) => n ? (await tx.get(_of(db, DEVICES, n))).docs.filter((d) => !d.data().userId) : [];
+    const named = await at(name);
+    // Correction de nom inachevée : l'ancien nom, encore réservé, est aussi le sien.
+    const former = state && state.status === "pending" && !state.why && state.to === name && !_sharedBy(docs, state.from, userId) ? await at(state.from) : [];
+    const gone = own.concat(shared ? [] : named, former);
+    uids = Array.from(new Set(Object.keys(priv.devices || {}).concat("pinuser_" + userId)));
+    unsure = shared ? named.length : 0; devices = gone.length;
+    tx.delete(userRef);
+    tx.set(privRef, { sessionsValidAfter: NEVER, devices: {}, revokedUids: uids, deletedAt: FieldValue.serverTimestamp() });
+    tx.delete(db.collection("pin_attempts").doc(userId));
+    gone.forEach((d) => tx.delete(d.ref));
+    return " — sessions révoquées, " + devices + " appareil(s) push désinscrit(s)";
+  });
+  await revoke();
+  return { ok: true, devices, warning: unsure ? unsure + " appareil(s) push restent inscrits au nom « " + before[0].data().name + " » : ce nom est partagé ou provisoire, ils sont peut-être à quelqu'un d'autre. Chacun se réinscrit à la prochaine connexion." : null };
+});
+
+module.exports = { createUser, correctUserName, deleteUser, _internals: { cleanName, nameKey, _validName, openReferences, RESERVED, timing } };

@@ -227,6 +227,19 @@ const serve = (root, port) => http.createServer((req, res) => {
   const c48 = await waitFor(async () => !(await modal(A)).open), d48 = (await adb.collection('notifications').where('userId', '==', 'Lucie Petit').get()).size;
   ok('4.8 « Reprendre le transfert » : terminé, puis seulement annoncé comme réussi', c48 === true && d48 === 2 && (await adb.doc('server_locks/name_vide1').get()).data().status === 'done' && await A.page.evaluate(() => window.__toasts.some(t => !t.err)), d48);
 
+  // Suppression d'une personne connectée, depuis l'écran d'administration.
+  await adb.collection('users').doc('marie').set({ name: 'Marie', role: 'technicien', rank: 'utilisateur' }); await adb.collection('users_private').doc('marie').set({ pin: sha('5555') });
+  const M = await device(ROOT, PORT); await pin(M, 'marie', '5555'); await register(M, 'telM'); const m0 = await waitFor(() => fcm('telM')), w0 = await attempt(M, "await db.collection('users').doc('marie').update({ pseudo: 'Ma' });");
+  await openUsers(A); await A.page.evaluate(() => { window.__toasts = []; MX.Pages.Admin.delUser('marie'); }); await A.page.evaluate(() => [...document.querySelectorAll('#m-actions button')].find(b => b.textContent.trim() === 'Supprimer').click());
+  const g1 = await waitFor(async () => !(await user('marie'))), g2 = await waitFor(async () => !(await fcm('telM')), 5000);
+  ok('4.13 Suppression depuis l\'écran : fiche effacée, appareil désinscrit, confirmation affichée', w0 === 'ok' && !!m0 && !!g1 && !!g2 && !!(await waitFor(() => A.page.evaluate(() => window.__toasts.some(t => /^Supprimé/.test(t.m) && !t.err)))), { w0, m0, g1, g2 });
+  const w1 = [await attempt(M, "await db.collection('notifications').add({ type: 'x', title: 't', description: '', userId: 'all', read: false, archived: false, createdAt: firebase.firestore.FieldValue.serverTimestamp() });"), await attempt(M, "await db.collection('stock_movements').limit(1).get({ source: 'server' });"), await attempt(M, "await MX.DB.saveFcmToken('telM', 'Marie', 'ios');")];
+  ok('4.14 Son appareil encore connecté : écriture, lecture protégée et réinscription push refusées aussitôt', w1.every(x => /permission-denied/.test(x)), w1);
+  await M.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  ok('4.15 Retour sur l\'application : session fermée, nouvelle saisie du PIN demandée', !!(await waitFor(() => M.page.evaluate(() => !MX.state.currentUser))));
+  const w2 = await attempt(M, "await MX.Functions.httpsCallable('verifyPin')({ userId: 'marie', pin: '5555' });");
+  ok('4.16 Reconnexion avec son ancien PIN : refusée', /permission-denied/.test(w2) && !M.errs.length, { w2, errs: M.errs }); await M.ctx.close();
+
   console.log('\n--- 5. Écrans ---');
   ok('5.1 Aucune erreur JavaScript', A.errs.length + R.errs.length + T.errs.length === 0, A.errs.concat(R.errs, T.errs).slice(0, 3));
 
@@ -242,6 +255,8 @@ const serve = (root, port) => http.createServer((req, res) => {
     ok('6.3 Ancienne version, « Ajouter un utilisateur » : aucune fiche « Nouveau » créée', (await all()).length === n);
     await O.page.evaluate(async () => { window.__toasts = []; MX.Pages.Admin.updUser('vide1', 'name', 'Renommée'); await MX.Pages.Admin.saveUsers(); });
     ok('6.4 Ancienne version, renommage à l\'écran par un responsable : refusé, message affiché', (await user('vide1')).name === 'Lucie Petit' && await O.page.evaluate(() => window.__toasts.some(t => t.err && /refusée/.test(t.m))), await O.page.evaluate(() => window.__toasts));
+    const Z = await device(old, PORT + 1); await adminLogin(Z); await Z.page.evaluate(() => { window.__toasts = []; MX.Pages.Admin.delUser('vide1'); }); await Z.page.evaluate(() => [...document.querySelectorAll('#m-actions button')].find(b => b.textContent.trim() === 'Supprimer').click());
+    ok('6.4b Ancienne version, suppression par l\'Administrateur : refusée, message affiché, fiche intacte', !!(await waitFor(() => Z.page.evaluate(() => window.__toasts.some(t => t.err)))) && !!(await user('vide1'))); await Z.ctx.close();
     await O.page.evaluate(() => MX.showPage('parametres')); await sleep(700);
     const prof = async (name, pseudo) => { await O.page.evaluate(async a => { window.__toasts = []; document.getElementById('stt-name').value = a.name; document.getElementById('stt-pseudo').value = a.pseudo; await MX.Pages.Settings._saveProfile(); }, { name, pseudo }); return user('kevin'); };
     const k1 = await prof('Kevin Renommé', 'KR'), k2 = await prof('Kevin', 'K2');

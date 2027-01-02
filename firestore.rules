@@ -338,7 +338,8 @@ service cloud.firestore {
     //   createUser, correctUserName — Administrateur). Les règles ne peuvent pas
     //   vérifier qu'un nom est unique ; le nom sert d'identité aux affectations.
     // Mise à jour : voir ci-dessous
-    // Suppression : Admin uniquement (panneau admin)
+    // Suppression : fonction serveur deleteUser (Administrateur), qui ferme aussi
+    //   les sessions et désinscrit les appareils push
     match /users/{userId} {
       // Lecture publique conservée (sélecteur de profil avant connexion) —
       // le PIN n'y figure plus (users_private) après la migration.
@@ -375,7 +376,8 @@ service cloud.firestore {
             && request.resource.data.get('avatarUrl', '') is string
           )
         );
-      allow delete: if isAdmin();
+      // delete : interdit à tout navigateur (deleteUser). Une suppression directe
+      // laissait les sessions ouvertes jusqu'à 30 jours et les appareils push inscrits.
     }
 
     // ── users_private : PIN (format v2 scrypt + sel + clé secrète), dates de
@@ -987,8 +989,8 @@ service cloud.firestore {
     //
     // Utilisateur de l'application identifié PAR SON JETON (aucun accès
     // document) : administrateur autorisé OU session PIN (custom token portant
-    // userId). Utilisé pour la lecture de l'historique des mouvements et la
-    // création d'un bon de commande ; toute écriture de quantité exige en
+    // userId). Utilisé pour l'ajout d'un mouvement (toujours lié à une quantité)
+    // et la création d'un bon de commande ; toute écriture de quantité exige en
     // plus une session PIN valide (isAppUser : révocation et appareil).
     function isTokenUser() {
       return isAdmin()
@@ -1193,7 +1195,9 @@ service cloud.firestore {
     // stock_movements : historique des mouvements, AJOUT SEUL (jamais
     // modifié ni supprimé, y compris par un administrateur).
     match /stock_movements/{movId} {
-      allow read: if isTokenUser();
+      // Session VALIDE exigée : un compte supprimé ou révoqué lisait encore tout
+      // l'historique. Une consultation ne coûte qu'une lecture de règle.
+      allow read: if isAppUser();
       allow create: if docIdOk(movId) && isTokenUser()
         && request.resource.data.keys().hasOnly(['productId','productName','location','zoneId','type','qtyBefore','qtyAfter','delta','reason','checkId','byName','byUserId','at'])
         && taxRefOk(request.resource.data.get('zoneId', ''))

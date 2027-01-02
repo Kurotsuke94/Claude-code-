@@ -1348,10 +1348,14 @@
       (name, reason) => _nameCall(n => MX.DB.correctUserName({ userId: id, expectedName, name, reason, confirmRefs: n }), 'Nom corrigé ✓'));
   }
   function delUser(id) {
-    MX.showModal("Supprimer cet utilisateur ?", "Cette action est irréversible.", [
+    MX.showModal("Supprimer cet utilisateur ?", "Cette action est irréversible. Ses sessions seront fermées et ses appareils ne recevront plus de notifications.", [
       { label: "Supprimer", cls: "danger", fn: async () => {
-        try { await MX.DB.deleteUser(id); MX.toast("Supprimé ✓"); }
-        catch (e) { MX.toast("Erreur", true); }
+        try {
+          const r = await MX.DB.deleteUser(id);
+          MX.toast("Supprimé ✓ — ses appareils sont déconnectés");
+          if (r && r.warning) MX.showModal({ title: 'Utilisateur supprimé — à vérifier', sub: '', body: `<div id="usr-del-warning" style="font-size:13px;color:var(--text2);line-height:1.6">${MX.esc(r.warning)}</div>`, actions: [{ label: 'Compris', cls: 'cancel' }] });
+        }
+        catch (e) { MX.toast(/\s/.test((e && e.message) || '') && /not-found|aborted|permission-denied/.test((e && e.code) || '') ? e.message : "Suppression non confirmée. Vérifiez la liste avant de recommencer.", true); }
       }},
       { label: "Annuler", cls: "cancel" }
     ]);

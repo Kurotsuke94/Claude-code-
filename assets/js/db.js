@@ -297,11 +297,9 @@
   // Fin de session PIN de CET appareil (changement d'utilisateur).
   async function endPinSession()                    { return _callPin('endSession', {}); }
   async function updateUserPlanningOrder(id, order) { await R.users().doc(id).update({ planningOrder: order }); }
-  // La fiche privée (PIN) devient orpheline et inutilisable : verifyPin exige
-  // la fiche users/{id}. Son nettoyage relève du serveur (aucun accès client).
-  async function deleteUser(id) {
-    await R.users().doc(id).delete();
-  }
+  // Suppression : fonction serveur, Administrateur uniquement. Elle retire aussi
+  // les accès (sessions ouvertes, appareils push), fermés aux navigateurs.
+  async function deleteUser(id)                     { return _callPin('deleteUser', { userId: id }); }
   // Lecture ponctuelle d'un seul utilisateur (pas un listener) — utilisée
   // par auth.js pour revérifier périodiquement qu'une session PIN (custom
   // token) correspond toujours au rôle réellement enregistré côté Firestore

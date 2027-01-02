@@ -80,7 +80,7 @@ async function loadSchedule(db, parts, users) {
         const key = owner + "_" + parts.weekKey + "_" + parts.dateStr + "_" + sl + "_" + t.id;
         return { id: t.id, text: t.text || "", done: !!checks[key], assignedTo: t.assignedTo || null };
       });
-      const u = holder ? byName(holder) : null;
+      const u = holder ? Core.findUser({ users }, { userName: holder }) : null;
       return {
         id: sl, templateId: null, name: Core.LEGACY_SLOTS[sl].label, start: Core.LEGACY_SLOTS[sl].start, end: "",
         userId: u ? u.id : null, userName: holder, tasks, total: tasks.length, done: tasks.filter(t => t.done).length,
@@ -118,13 +118,19 @@ async function loadContext(db, parts, needs) {
 }
 
 // Destinataires (noms) d'une alerte : technicien(s) visé(s), responsables,
-// utilisateurs choisis.
+// utilisateurs choisis. Notifications et jetons push sont adressés par NOM : un nom
+// porté par plusieurs fiches atteindrait aussi l'autre personne, il est écarté
+// (l'alerte reste visible dans la page des alertes).
 function recipientsOf(rule, alert, ctx) {
   const names = new Set();
   if (rule.notifyTech) (alert.targetUserNames || []).forEach(n => names.add(n));
   if (rule.notifyResp) ctx.users.filter(Core.isResponsable).forEach(u => names.add(u.name));
   (rule.notifyUserIds || []).forEach(id => { const u = ctx.users.find(x => x.id === id); if (u) names.add(u.name); });
-  return Array.from(names).filter(Boolean);
+  return Array.from(names).filter(n => {
+    const sure = !!n && ctx.users.filter(u => u.name === n).length === 1;
+    if (n && !sure) console.warn("[alertsV2] destinataire écarté : nom porté par plusieurs fiches.");
+    return sure;
+  });
 }
 
 // Notifications Maintix (collection notifications, filtrée par nom côté

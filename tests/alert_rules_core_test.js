@@ -62,7 +62,16 @@ ok('E.1 En poste : disponible', Core.availability(ctx, ctx.users[0]).ok);
 ok('E.2 Repos (RH) : indisponible', !Core.availability(ctx, ctx.users[1]).ok);
 ok('E.3 Absence validée : indisponible', !Core.availability(ctx, ctx.users[2]).ok);
 ok('E.4 Compte désactivé : indisponible', !Core.availability(ctx, ctx.users[3]).ok);
-ok('E.5 Recherche par nom insensible aux accents et à la casse', Core.findUser({ users: [{ id: 'a', name: 'Aurélien' }] }, { userName: 'aurelien' }).id === 'a');
+// E.5 à E.9 : une alerte part à UNE personne certaine, sinon à personne.
+const people = (names) => ({ users: names.map((n, i) => ({ id: 'u' + i, name: n })) });
+const who = (names, ref) => (Core.findUser(people(names), typeof ref === 'string' ? { userName: ref } : ref) || {}).id || null;
+ok('E.5 Accents : « Kevin » et « Kévin » sont deux personnes, dans les deux ordres', who(['Kevin', 'Kévin'], 'Kévin') === 'u1' && who(['Kévin', 'Kevin'], 'Kevin') === 'u1' && who(['Kevin'], 'Kévin') === null && who(['Aurélien'], 'aurelien') === null);
+ok('E.6 Majuscules : jamais confondues', who(['MARTIN', 'Martin'], 'Martin') === 'u1' && who(['MARTIN'], 'Martin') === null);
+ok('E.7 Espaces superflus et écriture Unicode décomposée : même personne ; l\'écriture exacte prime', who(['Jean Paul'], ' Jean  Paul\u00a0') === 'u0' && who(['Kévin'], 'Ke\u0301vin') === 'u0' && who(['Jean  Paul', 'Jean Paul'], 'Jean Paul') === 'u1');
+ok('E.8 Homonymes : personne (jamais le premier trouvé) ; par identifiant : la bonne fiche', who(['Martin', 'Martin'], 'Martin') === null && who(['Jean  Paul', ' Jean Paul'], 'Jean Paul') === null && who(['Martin', 'Martin'], { userId: 'u1', userName: 'Martin' }) === 'u1');
+ok('E.9 Identifiant d\'une fiche supprimée : aucun repli sur le nom ; nom vide ou absent : personne', who(['Kevin'], { userId: 'partie', userName: 'Kevin' }) === null && who(['', 'Kevin'], '') === null && who(['Kevin'], {}) === null && Core.findUser(people([]), null) === null);
+const abs = a => Core.availability(Object.assign(people(['Kevin', 'Kévin']), { dateStr: '2026-01-02', absences: [Object.assign({ validated: true, from: '2026-01-01', to: '2026-01-03' }, a)] }), { id: 'u1', name: 'Kévin' }).ok;
+ok('E.10 Absence d\'un quasi-homonyme : n\'empêche pas l\'alerte ; la sienne, si', abs({ userName: 'Kevin' }) === true && abs({ userId: 'u0', userName: 'Kévin' }) === true && abs({ userName: 'Kévin' }) === false && abs({ userId: 'u1' }) === false);
 
 console.log('--- F. Évaluation (sans Firestore) ---');
 const sched = { source: 'week_slots', instances: [

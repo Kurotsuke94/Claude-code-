@@ -202,15 +202,31 @@
   function runDocId(ruleId, dateStr) { return safeKey(ruleId) + '__' + dateStr; }
 
   // ── Contexte : personnes ──────────────────────────────────────────────
+  // Nom d'une PERSONNE : seuls l'écriture Unicode et les espaces superflus sont
+  // ignorés. Accents et majuscules comptent, comme partout ailleurs (droits,
+  // affectations) : « Kevin » et « Kévin » sont deux personnes. Jamais normText.
+  function nameForm(s) { return String(s || '').normalize('NFC').replace(/\s+/g, ' ').trim(); }
+  // Une SEULE fiche possible, sinon null : mieux vaut signaler l'élément comme
+  // ignoré que prévenir la mauvaise personne.
+  //   • identifiant donné : lui seul compte (fiche supprimée : pas de repli sur un
+  //     nom, qui peut désormais être celui de quelqu'un d'autre) ;
+  //   • nom : l'écriture exacte d'abord, puis la forme ci-dessus.
+  function _matches(users, name) {
+    var exact = users.filter(function (u) { return u.name === name; });
+    if (exact.length) return exact;
+    var n = nameForm(name);
+    return n ? users.filter(function (u) { return nameForm(u.name) === n; }) : [];
+  }
   function findUser(ctx, ref) {
     var users = ctx.users || [];
     if (!ref) return null;
-    if (ref.userId) { var byId = users.find(function (u) { return u.id === ref.userId; }); if (byId) return byId; }
-    if (ref.userName) {
-      var n = normText(ref.userName);
-      return users.find(function (u) { return normText(u.name) === n; }) || null;
-    }
-    return null;
+    if (ref.userId) return users.find(function (u) { return u.id === ref.userId; }) || null;
+    var found = ref.userName ? _matches(users, ref.userName) : [];
+    return found.length === 1 ? found[0] : null;
+  }
+  // Motif d'un élément ignoré faute de personne certaine.
+  function _unknown(ctx, label, name) {
+    return _matches(ctx.users || [], name).length > 1 ? 'nom porté par plusieurs fiches (' + name + ')' : label + ' inconnu (' + name + ')';
   }
   // Personne disponible ce jour ? (planning du jour + absences validées)
   function availability(ctx, user) {
@@ -219,7 +235,7 @@
     var code = (ctx.planning || {})[user.id];
     if (code && ABSENT_CODES.indexOf(String(code).toUpperCase()) >= 0) return { ok: false, reason: 'non disponible au planning (' + code + ')' };
     var abs = (ctx.absences || []).find(function (a) {
-      return a.validated === true && (a.userId === user.id || (a.userName && normText(a.userName) === normText(user.name)))
+      return a.validated === true && ((a.userId ? a.userId === user.id : !!a.userName && nameForm(a.userName) === nameForm(user.name)))
         && a.from && a.to && a.from <= ctx.dateStr && ctx.dateStr <= a.to;
     });
     if (abs) return { ok: false, reason: 'absence validée' + (abs.type ? ' (' + abs.type + ')' : '') };
@@ -273,7 +289,7 @@
         var subj = { key: 'inst_' + inst.id, label: 'Checklist ' + (inst.name || inst.id), kind: 'checklist' };
         if (!inst.total) { out.skipped.push({ subjectLabel: subj.label, reason: 'aucune tâche planifiée' }); return; }
         var h = _holder(ctx, inst);
-        if (!h.user) { out.skipped.push({ subjectLabel: subj.label, reason: h.unknown ? 'titulaire inconnu (' + h.label + ')' : 'créneau sans titulaire' }); return; }
+        if (!h.user) { out.skipped.push({ subjectLabel: subj.label, reason: h.unknown ? _unknown(ctx, 'titulaire', h.label) : 'créneau sans titulaire' }); return; }
         var av = availability(ctx, h.user);
         if (!av.ok) { out.skipped.push({ subjectLabel: subj.label + ' (' + h.user.name + ')', reason: av.reason }); return; }
         if (inst.start && toMin(inst.start) !== null && toMin(inst.start) > toMin(rule.controlTime)) {
@@ -301,7 +317,7 @@
             found = true;
             var subj = { key: 'task_' + inst.id + '_' + t.id, label: '« ' + (t.text || sel.text) + ' » (' + (inst.name || inst.id) + ')', kind: 'task' };
             var who = t.assignedTo ? findUser(ctx, { userName: t.assignedTo }) : _holder(ctx, inst).user;
-            if (!who) { out.skipped.push({ subjectLabel: subj.label, reason: 'tâche sans technicien affecté' }); return; }
+            if (!who) { out.skipped.push({ subjectLabel: subj.label, reason: t.assignedTo ? _unknown(ctx, 'technicien', t.assignedTo) : 'tâche sans technicien affecté' }); return; }
             var av = availability(ctx, who);
             if (!av.ok) { out.skipped.push({ subjectLabel: subj.label + ' (' + who.name + ')', reason: av.reason }); return; }
             if (t.done) { out.ok.push(subj.key); return; }
@@ -365,7 +381,7 @@
         var assignee = m.assignedTo || m.takenBy;
         if (!assignee) { out.skipped.push({ subjectLabel: subj.label, reason: 'mission non assignée' }); return; }
         var u = findUser(ctx, { userName: assignee });
-        if (!u) { out.skipped.push({ subjectLabel: subj.label, reason: 'technicien inconnu (' + assignee + ')' }); return; }
+        if (!u) { out.skipped.push({ subjectLabel: subj.label, reason: _unknown(ctx, 'technicien', assignee) }); return; }
         var av = availability(ctx, u);
         if (!av.ok) { out.skipped.push({ subjectLabel: subj.label + ' (' + u.name + ')', reason: av.reason }); return; }
         addAlert(subj, u, 0, subj.label + ' non terminée à ' + rule.controlTime + (due < ctx.dateStr ? ' (échéance ' + due + ')' : '') + ' — ' + u.name);

@@ -301,7 +301,7 @@ const dayKey = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0,
   await check('C3.3 Responsable : ordre du planning (updateUserPlanningOrder)', () => assertSucceeds(U(kevin, 'jordan').update({ planningOrder: 3 })));
   await check('C3.4 Responsable : pseudo avec son nom inchangé (ancien enregistrement du profil)', () => assertSucceeds(U(kevin, 'kevin').update({ name: 'Kevin', pseudo: 'K' })));
   await check('C3.5 Administrateur : modifier l\'état d\'une fiche, nom inchangé renvoyé', () => assertSucceeds(U(admin, 'dorian').update({ name: 'Dorian', active: true })));
-  await check('C3.6 Administrateur : supprimer une fiche', async () => { await seed('users/tmp', { name: 'Tmp', role: 'technicien' }); await assertSucceeds(U(admin, 'tmp').delete()); });
+  await check('C3.6 Supprimer une fiche directement (ancien appareil) : refusé à tous, Administrateur compris (fonction deleteUser)', async () => { await seed('users/tmp', { name: 'Tmp', role: 'technicien' }); for (const c of [admin, kevin, jordan]) await assertFails(U(c, 'tmp').delete()); });
   // Nom et création : fonctions serveur uniquement (functions/user-names.js).
   for (const [n, c, own] of [['Technicien', jordan, 'jordan'], ['Responsable', kevin, 'kevin'], ['Administrateur', admin, 'dorian']]) {
     await check('C3.7 ' + n + ' : renommer une fiche (la sienne, une autre) → refusé', async () => { await assertFails(U(c, own).update({ name: 'Renommé' })); await assertFails(U(c, 'rev').update({ name: 'Renommé' })); });

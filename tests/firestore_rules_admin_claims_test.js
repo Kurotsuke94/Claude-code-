@@ -11,6 +11,7 @@ const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@fir
 let failures = 0;
 function ok(label, cond, extra) { if (!cond) { failures++; console.error('FAIL ' + label + (extra ? ' — ' + extra : '')); } else console.log('ok   ' + label); }
 async function check(label, fn) { try { await fn(); ok(label, true); } catch (e) { ok(label, false, String((e && e.message) || e).slice(0, 140)); } }
+const P_DELETE = (c) => c.firestore().collection('users').doc('cible').delete();
 const OWNER = 'keyzeur94460@hotmail.fr';
 
 (async () => {
@@ -50,7 +51,7 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   // Opérations réservées à l'Administrateur dans les règles.
   const ADMIN_OPS = [
     ['écrire un profil de droits (roles)', (c) => c.firestore().collection('roles').doc('r1').update({ name: 'X' })],
-    ['supprimer un compte (users)', (c) => c.firestore().collection('users').doc('cible').delete()],
+    ['supprimer un compte (users)', (c) => P_DELETE(c)],
     ['modifier la configuration (config)', (c) => c.firestore().collection('config').doc('general').update({ v: 2 })],
     ['supprimer une mission', (c) => c.firestore().collection('missions').doc('m1').delete()],
     ['écrire la session admin (super-admin)', (c) => c.firestore().collection('config').doc('adminSession').set({ v: 2 })],
@@ -92,7 +93,9 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   await check('3.3 Kevin : modifier le rôle d\'un technicien directement REFUSÉ', () => assertFails(P.responsableKevin.firestore().collection('users').doc('jordan').update({ role: 'responsable' })));
 
   console.log('\n--- 4. Administrateur EXPLICITEMENT autorisé ---');
-  for (const [op, fn] of ADMIN_OPS.slice(0, 4)) await check('4 Admin autorisé (e-mail + mxAdmin) : ' + op + ' → AUTORISÉ', () => assertSucceeds(fn(ADMIN)));
+  for (const [op, fn] of ADMIN_OPS.slice(0, 4).filter(([o]) => !/^supprimer un compte/.test(o))) await check('4 Admin autorisé (e-mail + mxAdmin) : ' + op + ' → AUTORISÉ', () => assertSucceeds(fn(ADMIN)));
+  // Suppression : fonction serveur deleteUser, qui ferme aussi les sessions.
+  await check('4 Admin autorisé : supprimer un compte (users) directement → REFUSÉ', () => assertFails(P_DELETE(ADMIN)));
   await check('4 Admin autorisé (autre que le propriétaire) : session admin super-admin → REFUSÉ', () => assertFails(ADMIN_OPS[4][1](ADMIN)));
   await check('4 Propriétaire AVEC mxAdmin : session admin (super-admin) → AUTORISÉ', () => assertSucceeds(ADMIN_OPS[4][1](OWNER_ADMIN)));
   await check('4 Admin autorisé : Semaines types lisibles', () => assertSucceeds(ADMIN.firestore().collection('week_templates').doc('wt1').get()));

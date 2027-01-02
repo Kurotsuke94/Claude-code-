@@ -792,11 +792,12 @@ exports.initUserPin  = pinAuth.initUserPin;
 exports.setUserRole  = pinAuth.setUserRole;
 exports.endSession   = pinAuth.endSession;
 
-// Création d'un utilisateur et correction d'un nom (Administrateur uniquement) :
+// Création, correction d'un nom et suppression (Administrateur uniquement) :
 // voir user-names.js. firestore.rules interdit ces écritures aux navigateurs.
 const userNames = require("./user-names");
 exports.createUser      = userNames.createUser;
 exports.correctUserName = userNames.correctUserName;
+exports.deleteUser      = userNames.deleteUser;
 
 // ── CONFIGURATION DES ALERTES — moteur v2 (functions/alerts-v2.js) ──────────
 // Vérification côté serveur toutes les 5 minutes, heure de Paris. INACTIVE
