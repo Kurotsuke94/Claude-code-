@@ -46,6 +46,8 @@ const serve = (root, port) => http.createServer((req, res) => {
     await adb.collection('users').doc(id).set({ name, role, rank: role === 'responsable' ? role : 'utilisateur', color: '#00aa00' });
     if (pin) await adb.collection('users_private').doc(id).set({ pin: sha(pin) });
   }
+  await adb.doc('badges/elec').set({ name: 'Expert', icon: 'E', color: '#123456', mode: 'manual', active: true, priority: 1 });
+  await adb.doc('user_badges/ubj').set({ badgeId: 'elec', userName: 'Jordan', badgeName: 'Expert', assignedBy: 'Kevin', assignedAt: admin.firestore.Timestamp.now() });
   const MAIL = 'admin@maintix.local', PASS = 'secret-admin-123';
   const au = await admin.auth().createUser({ email: MAIL, password: PASS }).catch(() => admin.auth().getUserByEmail(MAIL));
   await admin.auth().setCustomUserClaims(au.uid, { mxAdmin: true });
@@ -54,6 +56,12 @@ const serve = (root, port) => http.createServer((req, res) => {
   const waitFor = async (fn, ms) => { const end = Date.now() + (ms || 15000); while (Date.now() < end) { const v = await fn(); if (v) return v; await sleep(200); } return null; };
 
   const notif = (id, userId, more) => adb.collection('notifications').doc(id).set(Object.assign({ type: 'alert', title: id, description: '', icon: '', author: 'Maintix', userId, data: {}, read: false, archived: false, createdAt: admin.firestore.Timestamp.now() }, more));
+  // Messagerie push simulée dans la page : l'enregistrement de l'application est réel.
+  const fcm = id => adb.doc('fcmTokens/' + id).get().then(s => s.exists ? s.data() : null);
+  const phone = (d, id) => d.page.evaluate(t => { MX.messaging = { getToken: async () => t, onMessage() {}, deleteToken: async () => true }; Object.defineProperty(Notification, 'permission', { value: 'granted', configurable: true }); }, id);
+  // Autorisation rendue ensuite : sans service worker (bloqué ici), le SDK ferait
+  // échouer les appels aux fonctions serveur.
+  const register = async (d, id) => { await phone(d, id); await d.page.evaluate(async () => { MX.Auth.setCurrentUser(MX.state.currentUser); await new Promise(r => setTimeout(r, 400)); Object.defineProperty(Notification, 'permission', { value: 'default', configurable: true }); }); };
   const seenBy = d => d.page.evaluate(() => (MX.state.notifications || []).map(n => n.id + (n.read ? ':lue' : '')).sort().join());
 
   const browser = await chromium.launch();
@@ -142,11 +150,18 @@ const serve = (root, port) => http.createServer((req, res) => {
   console.log('\n--- 3. Session ouverte pendant la correction ---');
   await T.page.evaluate(() => MX.showPage('mes-missions')); await sleep(800);
   await notif('jo1', 'Jordan'); await notif('jo2', 'Jordan', { read: true }); await notif('tous', 'all'); await notif('pourKevin', 'Kevin');
+  await register(T, 'telT'); const t30 = await waitFor(() => fcm('telT'));
+  ok('3.0 Inscription push : nom et identifiant de la fiche enregistrés', t30 && t30.userName === 'Jordan' && t30.userId === 'jordan' && t30.token === 'telT', t30);
+  await adb.doc('fcmTokens/telFerme').set({ token: 'telFerme', userName: 'Jordan', platform: 'ios', ts: admin.firestore.Timestamp.now() });
+  await waitFor(() => T.page.evaluate(() => (MX.state.userBadges.Jordan || []).length === 1));
   const m31 = await fix('jordan', 'Jordan Blanc', 'nom incomplet');
   const s31 = await waitFor(() => T.page.evaluate(() => MX.state.currentUser.name === 'Jordan Blanc' && JSON.parse(localStorage.getItem('mx_user')).name === 'Jordan Blanc'));
   ok('3.1 Le technicien connecté reprend son nom corrigé, sans reconnexion', !m31.open && s31 === true, m31);
   const n31 = await waitFor(async () => (await seenBy(T)) === 'jo1,jo2:lue,tous');
   ok('3.1b Il retrouve aussitôt ses notifications, lues et non lues, et elles seules', n31 === true, await seenBy(T));
+  ok('3.1d Badge : affiché aussitôt sous le nouveau nom, sans nouvelle notification « badge obtenu »', !!(await waitFor(() => T.page.evaluate(() => (MX.state.userBadges['Jordan Blanc'] || []).length === 1 && !MX.state.userBadges.Jordan && !!MX.primaryBadge('Jordan Blanc')))) && !(await adb.doc('notifications/badge_ubj').get()).exists);
+  const f31 = [await waitFor(async () => { const t = await fcm('telT'); return t.userName === 'Jordan Blanc' && t; }), await fcm('telFerme')];
+  ok('3.1e Push : l\'appareil ouvert ET le téléphone resté fermé suivent', f31[0] && f31[0].userId === 'jordan' && f31[1].userName === 'Jordan Blanc', f31);
   await T.page.evaluate(() => MX.Notifs.onItemClick('jo1'));
   ok('3.1c Il peut les gérer sous son nouveau nom (marquer lue)', !!(await waitFor(async () => (await adb.doc('notifications/jo1').get()).data().read === true)));
   // Tâche affectée APRÈS la correction : visible seulement si les écoutes ont été
@@ -187,14 +202,27 @@ const serve = (root, port) => http.createServer((req, res) => {
   const m46 = await settled(A); await press(A, 'Annuler'); await A.ctx.unroute('**/europe-west1/createUser');
   ok('4.6 Fonction serveur absente : message compréhensible, rien de créé', m46.open && /Serveur injoignable/.test(m46.err) && (await all()).length === n46, m46);
 
+  // Déconnexion après un rechargement de la page : l'appareil ne doit plus
+  // recevoir les notifications de la personne partie. Puis reconnexion.
+  const D = await device(ROOT, PORT); await pin(D, 'dorian', '3333'); await register(D, 'telD'); const d49 = await waitFor(() => fcm('telD'));
+  await D.page.reload({ waitUntil: 'load' }); await D.page.waitForFunction(() => window.MX && MX.state && (MX.state.users || []).length >= 5 && auth.currentUser && !auth.currentUser.isAnonymous, null, { timeout: 20000 });
+  await D.page.evaluate(() => MX.Auth.clearCurrentUser());
+  ok('4.9 Déconnexion après rechargement : appareil désinscrit', d49 && !!(await waitFor(async () => !(await fcm('telD')), 8000)));
+  await D.page.waitForFunction(() => auth.currentUser && auth.currentUser.isAnonymous); await sleep(500); await pin(D, 'dorian', '3333'); await register(D, 'telD');
+  const d410 = await waitFor(() => fcm('telD'));
+  ok('4.10 Reconnexion : réinscrit sous le nom actuel', d410 && d410.userName === 'Dorian Corrigé' && d410.userId === 'dorian', d410);
+  const x411 = [await attempt(D, "await MX.DB.saveFcmToken('vol', 'Kevin', 'ios');"), await fcm('vol')];
+  ok('4.11 S\'inscrire sous le nom d\'un collègue depuis l\'application : refusé', /permission-denied/.test(x411[0]) && x411[1] === null, x411);
+  ok('4.12 Aucune erreur JavaScript sur cet appareil', !D.errs.length, D.errs); await D.ctx.close();
+
   // Transfert interrompu : 2 notifications encore à l'ancien nom. La première
   // réponse (incomplète) est simulée, la reprise passe par la vraie fonction.
   await notif('reste1', 'Luc Petit'); await notif('reste2', 'Luc Petit');
   await adb.doc('server_locks/name_vide1').set({ userId: 'vide1', from: 'Luc Petit', to: 'Lucie Petit', status: 'pending', why: null, inherited: false, moved: 1 });
   await A.ctx.route('**/europe-west1/correctUserName', r => r.request().method() === 'OPTIONS' ? r.fulfill({ status: 204, headers: CORS, body: '' }) : r.fulfill({ status: 200, headers: CORS, contentType: 'application/json', body: JSON.stringify({ result: { ok: true, name: 'Lucie Petit', warning: 'PAS terminé', notifications: { status: 'pending', complete: false, moved: 1, left: 2 } } }) }));
   await openUsers(A); await A.page.evaluate(() => { window.__toasts = []; MX.Pages.Admin.correctName('vide1'); }); await fill(A, 'Lucie Petit', 'reprise'); await press(A, 'Corriger');
-  const m47 = await waitFor(async () => { const m = await modal(A); return /incomplètes/.test(m.title) && m; }), t47 = await A.page.evaluate(() => window.__toasts.filter(t => !t.err).length);
-  ok('4.7 Transfert incomplet : fenêtre « incomplètes », aucun message de réussite', !!m47 && t47 === 0, { m47, t47 });
+  const m47 = await waitFor(async () => { const m = await modal(A); return /transfert incomplet/.test(m.title) && m; }), t47 = await A.page.evaluate(() => window.__toasts.filter(t => !t.err).length);
+  ok('4.7 Transfert incomplet : fenêtre « transfert incomplet », aucun message de réussite', !!m47 && t47 === 0, { m47, t47 });
   await A.ctx.unroute('**/europe-west1/correctUserName'); await press(A, 'Reprendre le transfert');
   const c48 = await waitFor(async () => !(await modal(A)).open), d48 = (await adb.collection('notifications').where('userId', '==', 'Lucie Petit').get()).size;
   ok('4.8 « Reprendre le transfert » : terminé, puis seulement annoncé comme réussi', c48 === true && d48 === 2 && (await adb.doc('server_locks/name_vide1').get()).data().status === 'done' && await A.page.evaluate(() => window.__toasts.some(t => !t.err)), d48);
@@ -221,14 +249,16 @@ const serve = (root, port) => http.createServer((req, res) => {
     // Technicien connecté sur l'ancienne version pendant la correction de SON nom.
     await adb.collection('users').doc('olive').set({ name: 'Olive', role: 'technicien', rank: 'utilisateur' }); await adb.collection('users_private').doc('olive').set({ pin: sha('4444') });
     const V = await device(old, PORT + 1); await pin(V, 'olive', '4444');
-    await notif('ol1', 'Olive');
+    await notif('ol1', 'Olive'); await register(V, 'telO'); const v0 = await waitFor(() => fcm('telO'));
     const mv = await fix('olive', 'Olive Martin', 'nom incomplet');
+    await register(V, 'telO'); await sleep(1000); const v1 = await fcm('telO'); // se réinscrit sous l'ancien nom
     await sleep(1000);
     const nom = () => V.page.evaluate(() => MX.state.currentUser && MX.state.currentUser.name);
     const nb = async () => /ol1/.test(await seenBy(V)), na = await nb(), a66 = await nom(); await V.page.reload({ waitUntil: 'load' }); await V.page.waitForFunction(() => MX.state.users && MX.state.users.length >= 5 && auth.currentUser); await sleep(1500);
-    const b66 = await nom(); await V.page.evaluate(() => MX.Auth.clearCurrentUser()); await V.page.waitForFunction(() => auth.currentUser && auth.currentUser.isAnonymous); await sleep(800); await pin(V, 'olive', '4444'); const c66 = await nom(), nc = await waitFor(nb);
+    const b66 = await nom(); await V.page.evaluate(() => MX.Auth.clearCurrentUser()); await V.page.waitForFunction(() => auth.currentUser && auth.currentUser.isAnonymous); await sleep(800); await pin(V, 'olive', '4444'); const c66 = await nom(), nc = await waitFor(nb), v2 = await fcm('telO');
     console.log('     ancienne version : nom en session ' + JSON.stringify({ apresCorrection: a66, apresRechargement: b66, apresReconnexion: c66, notificationVisible: [na, !!nc] }));
     ok('6.6 Ancienne version, technicien connecté : nom corrigé et notifications retrouvés à la reconnexion', !mv.open && c66 === 'Olive Martin' && nc === true, { a66, b66, c66, na, nc });
+    ok('6.7 Ancienne version, push : inscrite sans identifiant, suit la correction, ne peut pas revenir à l\'ancien nom', v0 && v0.userName === 'Olive' && !v0.userId && v1 && v1.userName === 'Olive Martin' && (!v2 || v2.userName === 'Olive Martin'), { v0, v1, v2 });
   }
   console.log('\n' + oks + ' ok, ' + failures + ' échec(s)');
   await browser.close(); process.exit(failures ? 1 : 0);

@@ -12,7 +12,8 @@
 //   cours est encore au nom actuel (il faut d'abord le réaffecter : rien n'est
 //   réattribué automatiquement). Une confirmation est exigée si le nouveau nom
 //   figure déjà sur des tâches : la personne en hériterait.
-//   Les notifications personnelles suivent la personne (voir « Notifications »).
+//   Notifications, badges et appareils push suivent la personne (voir « Ce qui
+//   suit la personne »).
 "use strict";
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
@@ -112,26 +113,41 @@ function _logEntry(ctx, action, text) {
   return { workerName: ctx.email || "Administrateur", action, taskText: text, actorUid: ctx.uid, ts: FieldValue.serverTimestamp() };
 }
 
-// ── Notifications personnelles ──────────────────────────────────────────────
-// Collection notifications : userId = NOM du destinataire, ou « all » (pour
-// tous, jamais concernée : « all » est un nom réservé). author n'est pas un
-// destinataire. Seul userId est réécrit, DANS le même document : identifiant,
-// contenu, dates et état lu / archivé ne bougent pas, et rien n'est copié ni
-// supprimé — donc ni doublon ni perte, même si un lot est rejoué.
+// ── Ce qui suit la personne ─────────────────────────────────────────────────
+// Trois collections désignent une personne par son NOM :
+//   notifications.userId   destinataire (« all » = pour tous, jamais concernée)
+//   user_badges.userName   badge attribué
+//   fcmTokens.userName     appareil recevant ses notifications push
+// Points, grades, scores et historiques portent l'identifiant de la fiche : rien
+// à transférer. author, assignedBy et les noms d'un historique décrivent le
+// passé : jamais réécrits.
+// Seul ce champ est réécrit, DANS le même document : identifiant, contenu et
+// dates ne bougent pas, et rien n'est copié ni supprimé — donc ni doublon ni
+// perte, même si un lot est rejoué.
 //
 // État : server_locks/name_<fiche> (sans règle : fermé aux navigateurs), écrit
 // DANS la transaction du nouveau nom. Tant qu'il est « pending » :
 //   • l'ancien nom reste réservé, personne d'autre ne peut le prendre ;
 //   • le transfert se reprend en redemandant la même correction (ou « Corriger »
-//     sans changer le nom). Les notifications déjà transférées ne portent plus
-//     l'ancien nom : reprendre du début ne traite que le reste.
+//     sans changer le nom). Ce qui est déjà transféré ne porte plus l'ancien
+//     nom : reprendre du début ne traite que le reste.
 //
 // Au moindre doute sur le propriétaire, rien n'est transféré :
 //   • ancien nom partagé, provisoire, ou identifiant de l'Administrateur ;
-//   • nom pris alors que des notifications d'un précédent porteur y étaient déjà ;
-//   • notification plus ancienne que la fiche : destinée à un précédent porteur.
+//   • nom pris alors que des données d'un précédent porteur y étaient déjà ;
+//   • document plus ancien que la fiche : il visait un précédent porteur.
+// Exception : un appareil enregistré avec l'identifiant de la fiche (userId,
+// vérifié par firestore.rules) a un propriétaire CERTAIN. Il suit cette personne
+// dans tous les cas, et jamais une autre.
+// Badge déjà présent au nouveau nom : laissé à l'ancien, jamais attribué deux fois.
+const KINDS = [
+  { key: "devices", col: "fcmTokens", field: "userName", label: "appareil(s) push" }, // d'abord : chaque instant compte
+  { key: "badges", col: "user_badges", field: "userName", label: "badge(s)" },
+  { key: "moved", col: "notifications", field: "userId", label: "notification(s)" },
+];
+const [DEVICES, BADGES, NOTIFS] = KINDS;
 const _stateRef = (db, userId) => db.collection("server_locks").doc("name_" + userId);
-const _notifsOf = (db, name) => db.collection("notifications").where("userId", "==", name);
+const _of = (db, kind, name) => db.collection(kind.col).where(kind.field, "==", name);
 // Noms différents à une majuscule ou un espace près : considérés comme partagés.
 const _sharedBy = (docs, name, exceptId) => docs.some((d) => d.id !== exceptId && nameKey(d.data().name) === nameKey(name));
 
@@ -148,67 +164,111 @@ async function _refuseReserved(db, tx, docs, name, exceptId) {
   const busy = (await tx.get(db.collection("server_locks").where("status", "==", "pending"))).docs.map((d) => d.data())
     .find((t) => t.userId !== exceptId && nameKey(t.from) === nameKey(name) && docs.some((d) => d.id === t.userId && d.data().name === t.to));
   if (busy) {
-    throw new HttpsError("failed-precondition", "Le nom « " + name + " » est encore réservé : le transfert des notifications de « " + busy.to + " » n'est pas terminé. Ouvrez « Corriger » sur sa fiche et validez sans changer le nom pour le reprendre.", { kind: "transfer" });
+    throw new HttpsError("failed-precondition", "Le nom « " + name + " » est encore réservé : le transfert des données de « " + busy.to + " » n'est pas terminé. Ouvrez « Corriger » sur sa fiche et validez sans changer le nom pour le reprendre.", { kind: "transfer" });
   }
 }
-// Notifications déjà au nom que la personne va porter : elle les verrait.
-async function _withNotifs(db, tx, name, refs) {
-  const count = (await tx.get(_notifsOf(db, name).count())).data().count;
-  return count ? { total: refs.total + count, notifs: count, items: refs.items.concat([{ label: "notifications personnelles", count }]) } : Object.assign({ notifs: 0 }, refs);
+// Notifications et badges déjà au nom que la personne va porter : elle les verrait.
+async function _withTraces(db, tx, name, refs) {
+  const [n, b] = await Promise.all([NOTIFS, BADGES].map(async (k) => (await tx.get(_of(db, k, name).count())).data().count));
+  const more = [{ label: "notifications personnelles", count: n }, { label: "badges", count: b }].filter((i) => i.count);
+  return { total: refs.total + n + b, traces: n + b, items: refs.items.concat(more) };
+}
+// Appareils encore inscrits au nom que la personne va porter : ils ne sont pas à
+// elle et recevraient SES notifications. Détachés (pas supprimés) ; chacun est
+// réinscrit à la prochaine connexion de son utilisateur. Renvoie les documents :
+// dans une transaction, les lectures précèdent les écritures.
+async function _foreignDevices(db, tx, name, userId) {
+  return (await tx.get(_of(db, DEVICES, name))).docs.filter((d) => !userId || d.data().userId !== userId);
+}
+function _detach(tx, docs) {
+  docs.forEach((d) => tx.update(d.ref, { userName: "" }));
+  return docs.length ? " — " + docs.length + " appareil(s) push d'un précédent porteur détaché(s)" : "";
+}
+// Ce document appartient-il, sans aucun doute, à la personne ? Un appareil est
+// réinscrit sur le même document à chaque connexion : sa dernière écriture fait foi.
+function _isMine(kind, d, t, me) {
+  const owner = kind === DEVICES ? d.data().userId : null;
+  if (owner) return owner === t.userId;
+  return !t.why && (kind === DEVICES ? d.updateTime : d.createTime).toMillis() >= me.createTime.toMillis();
 }
 // Un lot, en une transaction : propriétaire revérifié, puis tout ou rien.
-async function _transferPage(db, userId, after, finish) {
+async function _transferPage(db, userId, kind, after) {
   const ref = _stateRef(db, userId);
   return db.runTransaction(async (tx) => {
     const t = (await tx.get(ref)).data();
     if (!t || t.status !== "pending") return { over: true };
-    const users = (await tx.get(db.collection("users"))).docs, me = users.find((d) => d.id === userId);
-    if (!me || me.data().name !== t.to || _sharedBy(users, t.from, userId) || _sharedBy(users, t.to, userId)) {
-      tx.update(ref, { status: "stopped", at: FieldValue.serverTimestamp() });
-      return { over: true };
-    }
-    let q = _notifsOf(db, t.from).orderBy(FieldPath.documentId()).limit(timing.pageSize);
+    const me = await _stillOwner(db, tx, t);
+    if (!me) { tx.update(ref, { status: "stopped", at: FieldValue.serverTimestamp() }); return { over: true }; }
+    let q = _of(db, kind, t.from).orderBy(FieldPath.documentId()).limit(timing.pageSize);
     if (after) q = q.startAfter(after);
     const page = (await tx.get(q)).docs;
-    const mine = page.filter((n) => n.createTime.toMillis() >= me.createTime.toMillis());
-    const last = page.length < timing.pageSize;
-    mine.forEach((n) => tx.update(n.ref, { userId: t.to }));
-    const done = finish && last && !mine.length;
-    if (mine.length || done) tx.update(ref, Object.assign({ moved: FieldValue.increment(mine.length), at: FieldValue.serverTimestamp() }, done ? { status: "done" } : {}));
-    return { moved: mine.length, last, after: page.length ? page[page.length - 1].id : after };
+    let mine = page.filter((d) => _isMine(kind, d, t, me));
+    if (kind === BADGES && mine.length) {
+      const has = new Set((await tx.get(_of(db, kind, t.to))).docs.map((d) => d.data().badgeId));
+      mine = mine.filter((d) => { const b = d.data().badgeId, dup = has.has(b); has.add(b); return !dup; });
+    }
+    mine.forEach((d) => tx.update(d.ref, { [kind.field]: t.to }));
+    if (mine.length) tx.update(ref, { [kind.key]: FieldValue.increment(mine.length), at: FieldValue.serverTimestamp() });
+    return { moved: mine.length, last: page.length < timing.pageSize, after: page.length ? page[page.length - 1].id : after };
   }, { maxAttempts: 5 });
 }
-// Parcourt les notifications jusqu'à un passage complet sans rien à transférer.
-// finish : ce dernier passage, fait après le délai des écrans en retard, clôt.
+// La fiche porte toujours le nouveau nom, et personne d'autre l'un des deux noms
+// (l'ancien pouvait être partagé dès le départ : rien n'est alors déduit du nom).
+async function _stillOwner(db, tx, t) {
+  const users = (await tx.get(db.collection("users"))).docs, me = users.find((d) => d.id === t.userId);
+  return me && me.data().name === t.to && !_sharedBy(users, t.to, t.userId) && (t.why || !_sharedBy(users, t.from, t.userId)) ? me : null;
+}
+// Parcourt les trois collections jusqu'à un tour complet sans rien à transférer.
+// finish : tour fait après le délai des écrans en retard ; il clôt le transfert.
 async function _transferAll(db, userId, finish, deadline) {
   for (;;) {
-    let after = null, moved = 0, p;
-    do {
-      if (Date.now() > deadline) throw new Error("délai dépassé");
-      p = await _transferPage(db, userId, after, finish && !moved);
-      if (p.over) return;
-      after = p.after; moved += p.moved;
-    } while (!p.last);
-    if (!moved) return;
+    let moved = 0;
+    for (const kind of KINDS) {
+      let after = null, p;
+      do {
+        if (Date.now() > deadline) throw new Error("délai dépassé");
+        p = await _transferPage(db, userId, kind, after);
+        if (p.over) return;
+        after = p.after; moved += p.moved;
+      } while (!p.last);
+    }
+    if (!moved) break;
   }
+  if (!finish) return;
+  const ref = _stateRef(db, userId);
+  await db.runTransaction(async (tx) => {
+    const t = (await tx.get(ref)).data();
+    if (t && t.status === "pending") tx.update(ref, { status: await _stillOwner(db, tx, t) ? "done" : "stopped", at: FieldValue.serverTimestamp() });
+  });
 }
 // Résultat réel, relu dans la base : « complete » seulement si tout est traité.
 async function _transferResult(db, userId, error) {
   const t = (await _stateRef(db, userId).get()).data();
-  const left = (await _notifsOf(db, t.from).count().get()).data().count;
-  const r = { status: t.status, complete: !left && ["done", "refused"].indexOf(t.status) !== -1, moved: t.moved || 0, left };
+  const left = {}, moved = {};
+  await Promise.all(KINDS.map(async (k) => {
+    moved[k.key] = t[k.key] || 0;
+    // Appareil dont l'autre propriétaire est certain : ce n'est pas un reste.
+    left[k.key] = k === DEVICES ? (await _of(db, k, t.from).get()).docs.filter((d) => !d.data().userId || d.data().userId === userId).length
+      : (await _of(db, k, t.from).count().get()).data().count;
+  }));
+  const list = (o) => KINDS.filter((k) => o[k.key]).map((k) => o[k.key] + " " + k.label).join(", ") || "rien";
+  const rest = KINDS.some((k) => left[k.key]), from = "« " + t.from + " »";
+  const status = t.status === "done" && t.why ? "refused" : t.status;
   let text = null;
-  if (t.status === "pending") {
-    text = "Le transfert des notifications n'est PAS terminé : " + r.moved + " transférée(s), " + left + " restante(s) à l'ancien nom « " + t.from + " ». Rien n'est perdu et ce nom reste réservé. Reprenez le transfert, maintenant ou plus tard : « Corriger » sur la fiche, sans changer le nom.";
-  } else if (t.status === "stopped") {
-    text = "Le transfert des notifications a été arrêté par sécurité (" + r.moved + " transférée(s), " + left + " laissée(s) à « " + t.from + " ») : la liste des utilisateurs a changé pendant l'opération.";
-  } else if (left && t.status === "refused") {
-    text = left + " notification(s) au nom « " + t.from + " » n'ont pas été transférées : " + t.why + ", leur propriétaire n'est donc pas certain.";
-  } else if (left) {
-    text = r.moved + " notification(s) transférée(s). " + left + " laissée(s) à l'ancien nom « " + t.from + " » : elles sont plus anciennes que la fiche et pouvaient être destinées à un précédent porteur, ou viennent d'arriver.";
+  if (status === "pending") {
+    text = "Le transfert n'est PAS terminé. Transféré : " + list(moved) + ". Restant à l'ancien nom " + from + " : " + list(left) + ". Rien n'est perdu et ce nom reste réservé. Reprenez le transfert, maintenant ou plus tard : « Corriger » sur la fiche, sans changer le nom.";
+  } else if (status === "stopped") {
+    text = "Le transfert a été arrêté par sécurité : la liste des utilisateurs a changé pendant l'opération. Transféré : " + list(moved) + ". Laissé à " + from + " : " + list(left) + ".";
+  } else if (rest && status === "refused") {
+    text = "Non transféré, resté au nom " + from + " : " + list(left) + ". Motif : " + t.why + ", le propriétaire n'est donc pas certain." + (KINDS.some((k) => moved[k.key]) ? " Transféré : " + list(moved) + "." : "");
+  } else if (rest) {
+    text = "Transféré : " + list(moved) + ". Laissé à l'ancien nom " + from + " : " + list(left) + ". Propriétaire incertain (plus ancien que la fiche : peut-être un précédent porteur), badge déjà présent au nouveau nom, ou arrivé à l'instant.";
   }
-  if (error) console.warn("[correctUserName] transfert des notifications interrompu :", error.message);
-  return { notifications: r, text };
+  if (text && left.devices) text += " Un appareil push non transféré se réinscrit quand la personne se reconnecte.";
+  if (error) console.warn("[correctUserName] transfert interrompu :", error.message);
+  const of = (k) => ({ moved: moved[k], left: left[k] });
+  const complete = !rest && ["done", "refused"].indexOf(status) !== -1;
+  return { notifications: Object.assign({ status, complete }, of("moved")), badges: of("badges"), devices: of("devices"), text };
 }
 async function _transfer(db, ctx, userId, deadline, lateCheck) {
   let error = null, late = null;
@@ -219,11 +279,11 @@ async function _transfer(db, ctx, userId, deadline, lateCheck) {
   let res;
   try { res = await _transferResult(db, userId, error); } catch (e) {
     console.warn("[correctUserName] état du transfert :", e.message);
-    res = { notifications: { status: "unknown", complete: false }, text: "L'état du transfert des notifications n'a pas pu être vérifié. Reprenez-le : « Corriger » sur la fiche, sans changer le nom." };
+    res = { notifications: { status: "unknown", complete: false }, text: "L'état du transfert n'a pas pu être vérifié. Reprenez-le : « Corriger » sur la fiche, sans changer le nom." };
   }
   // Trace dans le journal : l'écran peut avoir été fermé avant la réponse.
-  if (res.notifications.status === "pending") await db.collection("logs").add(_logEntry(ctx, "user_notifs_pending", res.text)).catch((e) => console.warn("[correctUserName] journal :", e.message));
-  return { notifications: res.notifications, warning: [late, res.text].filter(Boolean).join(" ") || null };
+  if (res.notifications.status === "pending") await db.collection("logs").add(_logEntry(ctx, "user_transfer_pending", res.text)).catch((e) => console.warn("[correctUserName] journal :", e.message));
+  return { notifications: res.notifications, badges: res.badges, devices: res.devices, warning: [late, res.text].filter(Boolean).join(" ") || null };
 }
 
 // Modification des noms, une opération à la fois. Le document verrou est lu puis
@@ -240,9 +300,9 @@ async function _changeNames(db, entry, apply) {
     await tx.get(lock);
     const docs = (await tx.get(db.collection("users"))).docs;
     if (done.exists) return;
-    await apply(tx, docs);
+    const note = await apply(tx, docs); // précision ajoutée au journal
     tx.set(lock, { at: FieldValue.serverTimestamp() });
-    tx.set(logRef, entry);
+    tx.set(logRef, Object.assign({}, entry, { taskText: entry.taskText + (note || "") }));
   }, { maxAttempts: 10 });
 }
 
@@ -256,10 +316,12 @@ const createUser = onCall(APP_OPTS, async (request) => {
   await _changeNames(db, _logEntry(ctx, "user_create", "Utilisateur créé : " + name), async (tx, docs) => {
     _refuseDuplicate(docs, name, null);
     await _refuseReserved(db, tx, docs, name, null);
-    const refs = await _withNotifs(db, tx, name, await openReferences(db, name, (q) => tx.get(q)));
+    const refs = await _withTraces(db, tx, name, await openReferences(db, name, (q) => tx.get(q)));
     _requireConfirm(refs, data.confirmRefs, _inheritText(name, refs));
+    const foreign = await _foreignDevices(db, tx, name, null);
     const order = docs.reduce((m, d) => typeof d.data().planningOrder === "number" ? Math.max(m, d.data().planningOrder) : m, -1);
     tx.set(ref, { name, role: "technicien", planningOrder: order + 1 });
+    return _detach(tx, foreign);
   });
   return { ok: true, id: ref.id, name };
 });
@@ -270,7 +332,7 @@ const createUser = onCall(APP_OPTS, async (request) => {
 //    Firestore la fait alors échouer ou recommencer, et la correction est bloquée ;
 //  • juste après, par un écran qui affichait encore l'ancien nom : seconde
 //    vérification, signalée à l'Administrateur (late). Rien n'est réattribué seul.
-// budgetMs : durée laissée au transfert des notifications (60 s au plus pour la
+// budgetMs : durée laissée au transfert (60 s au plus pour la
 // fonction) ; au-delà, il est annoncé incomplet et se reprend.
 const timing = { lateMs: 3000, budgetMs: 30000, pageSize: 400 };
 const correctUserName = onCall(APP_OPTS, async (request) => {
@@ -313,10 +375,10 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
     sharedName = shared;
     const read = (q) => tx.get(q);
     const state = (await tx.get(stateRef)).data();
-    if (state && state.status === "pending" && state.to === current) throw new HttpsError("aborted", "Le transfert des notifications de cette fiche est en cours. Réessayez dans un instant.");
+    if (state && state.status === "pending" && state.to === current) throw new HttpsError("aborted", "Le transfert des données de cette fiche est en cours. Réessayez dans un instant.");
     await _refuseReserved(db, tx, docs, name, data.userId);
     const [oldRefs, openNew] = await Promise.all([openReferences(db, current, read), openReferences(db, name, read)]);
-    const newRefs = await _withNotifs(db, tx, name, openNew);
+    const newRefs = await _withTraces(db, tx, name, openNew);
     if (oldRefs.total > 0 && !shared) {
       throw new HttpsError("failed-precondition", "Du travail en cours est encore au nom de « " + current + " » (" + _refText(oldRefs) + "). Réaffectez-le ou terminez-le avant de corriger le nom : il deviendrait inaccessible.",
         { kind: "blocked", total: oldRefs.total, items: oldRefs.items });
@@ -326,9 +388,11 @@ const correctUserName = onCall(APP_OPTS, async (request) => {
     if (oldRefs.total) texts.push("Plusieurs fiches portent le nom « " + current + " » et des éléments en cours y sont affectés (" + _refText(oldRefs) + "). Ils resteront à l'autre fiche.");
     if (newRefs.total) texts.push(_inheritText(name, newRefs));
     _requireConfirm(all, data.confirmRefs, texts.join(" "));
+    const foreign = await _foreignDevices(db, tx, name, data.userId);
     tx.update(userRef, { name });
     const why = current ? _doubtfulOwner(ctx, docs, data.userId, current, state) : null;
-    tx.set(stateRef, { userId: data.userId, from: current, to: name, status: why ? "refused" : (current ? "pending" : "done"), why, inherited: newRefs.notifs > 0, moved: 0, at: FieldValue.serverTimestamp() });
+    tx.set(stateRef, { userId: data.userId, from: current, to: name, status: current ? "pending" : "done", why, inherited: newRefs.traces > 0, at: FieldValue.serverTimestamp() });
+    return _detach(tx, foreign);
   });
   // Le nom EST corrigé : un échec de cette vérification ne doit pas dire le contraire.
   const lateWork = async () => {

@@ -432,8 +432,25 @@ service cloud.firestore {
     // ── FCMTOKENS ────────────────────────────────────────────────────────────
     // Tokens push notification (client : set/delete sur login/logout)
     // Cloud Functions gèrent les tokens expirés via Admin SDK (hors règles)
+    // Inscription : chacun sous le nom ACTUEL de SA fiche (relu en direct).
+    // Sinon n'importe quel navigateur recevrait les notifications push d'un
+    // collègue, et un ancien appareil se réinscrirait sous un nom corrigé.
+    // userId (facultatif : absent des anciennes versions) : sa propre fiche.
+    // Lecture (ios-diag.js) et suppression (déconnexion) : inchangées.
+    function fcmTokenOk(d, tokenId) {
+      return d.keys().hasOnly(['token', 'userName', 'platform', 'ts', 'userId'])
+          && d.token == tokenId
+          && d.userName is string && d.userName.size() > 0 && d.userName.size() <= 120
+          && d.get('platform', '') is string && d.get('platform', '').size() <= 20
+          && d.ts == request.time;
+    }
     match /fcmTokens/{tokenId} {
-      allow read, create, update, delete: if true;
+      allow read, delete: if true;
+      allow create, update: if fcmTokenOk(request.resource.data, tokenId)
+        && (isAdmin()
+            || (pinSessionValid()
+                && request.resource.data.get('userId', request.auth.token.userId) == request.auth.token.userId
+                && request.resource.data.userName == get(/databases/$(database)/documents/users/$(request.auth.token.userId)).data.get('name', '')));
     }
 
 

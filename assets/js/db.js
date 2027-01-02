@@ -411,10 +411,21 @@
     await db.collection("config").doc("planning").set({ imageUrl: null });
   }
 
+  // Appareil recevant les notifications push. userId (identifiant de la fiche) :
+  // propriétaire certain, même si son nom est corrigé ou porté par deux fiches
+  // (functions/user-names.js). Vérifié par firestore.rules.
+  // Gardé aussi localement : après un rechargement de la page, la déconnexion
+  // ne connaissait plus le jeton et laissait l'appareil inscrit à cette personne.
+  const _FCM_KEY = 'mx_fcm_token';
+  try { window._fcmToken = window._fcmToken || localStorage.getItem(_FCM_KEY) || null; } catch (e) {}
   async function saveFcmToken(token, userName, platform) {
-    await db.collection("fcmTokens").doc(token).set({ token, userName: userName || "", platform: platform || 'unknown', ts: firebase.firestore.FieldValue.serverTimestamp() });
+    const cu = window.MX && MX.state && MX.state.currentUser;
+    const owner = cu && cu.id && cu.name === userName ? { userId: cu.id } : {};
+    await db.collection("fcmTokens").doc(token).set({ token, userName: userName || "", platform: platform || 'unknown', ts: firebase.firestore.FieldValue.serverTimestamp(), ...owner });
+    try { localStorage.setItem(_FCM_KEY, token); } catch (e) {}
   }
   async function deleteFcmToken(token) {
+    try { if (localStorage.getItem(_FCM_KEY) === token) localStorage.removeItem(_FCM_KEY); } catch (e) {}
     await db.collection("fcmTokens").doc(token).delete();
   }
 

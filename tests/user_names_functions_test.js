@@ -30,7 +30,7 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL (180s)'); process.exit(1); }, 1
   const now = Math.floor(Date.now() / 1000);
   const ADMIN = { uid: 'admin-uid', token: { firebase: { sign_in_provider: 'password' }, email: 'admin@maintix.local', mxAdmin: true } };
   const call = async (fn, data, auth) => { try { return { ok: true, r: await fns[fn].run({ data, auth: auth === undefined ? ADMIN : auth }) }; } catch (e) { return { code: e.code || 'ERREUR', msg: e.message, d: e.details }; } };
-  const COLS = ['users', 'users_private', 'logs', 'org_tasks', 'org_templates', 'missions', 'interventions', 'pmp_interventions', 'pmp_plans', 'pmp_equipments', 'int_transfers', 'transfers', 'config', 'tasks', 'daily_claims', 'week_slots', 'notifications', 'server_locks'];
+  const COLS = ['users', 'users_private', 'logs', 'org_tasks', 'org_templates', 'missions', 'interventions', 'pmp_interventions', 'pmp_plans', 'pmp_equipments', 'int_transfers', 'transfers', 'config', 'tasks', 'daily_claims', 'week_slots', 'notifications', 'server_locks', 'user_badges', 'fcmTokens'];
   const reset = async (users) => {
     await Promise.all(COLS.map(async c => { const s = await db.collection(c).get(); await Promise.all(s.docs.map(d => d.ref.delete())); }));
     await Promise.all(Object.entries(users || {}).map(([id, u]) => db.collection('users').doc(id).set(Object.assign({ role: 'technicien' }, typeof u === 'string' ? { name: u } : u))));

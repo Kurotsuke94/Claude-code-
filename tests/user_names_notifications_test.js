@@ -48,7 +48,7 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL (180s)'); process.exit(1); }, 1
 
   const col = c => db.collection(c);
   const reset = async users => {
-    for (const c of ['users', 'users_private', 'logs', 'notifications', 'server_locks', 'missions']) {
+    for (const c of ['users', 'users_private', 'logs', 'notifications', 'server_locks', 'missions', 'user_badges', 'fcmTokens']) {
       const s = await col(c).get(); for (let i = 0; i < s.docs.length; i += 400) { const b = db.batch(); s.docs.slice(i, i + 400).forEach(d => b.delete(d.ref)); await b.commit(); }
     }
     for (const [id, name] of Object.entries(users)) await col('users').doc(id).set({ name, role: 'technicien' });
@@ -89,7 +89,7 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL (180s)'); process.exit(1); }, 1
   const refused = async (label, users, prep, args, auth) => {
     await reset(users); await prep();
     const b = await all(), r = await fix(...args, {}, auth), a = await all();
-    ok(label + ' : nom corrigé, aucun transfert, motif annoncé', r.ok && nt(r).status === 'refused' && nt(r).moved === 0 && nt(r).complete === false && /n'ont pas été transférées/.test(r.r.warning) && same(b, a) && await nameOf(args[0]) === args[2], r);
+    ok(label + ' : nom corrigé, aucun transfert, motif annoncé', r.ok && nt(r).status === 'refused' && nt(r).moved === 0 && nt(r).complete === false && /^Non transféré, resté au nom/.test(r.r.warning) && same(b, a) && await nameOf(args[0]) === args[2], r);
   };
   await refused('2.1 Nom porté par deux fiches', { a: 'Martin', b: 'Martin' }, () => many(3, 'Martin'), ['a', 'Martin', 'Alice']);
   await refused('2.2 Nom porté par deux fiches, à une majuscule près', { a: 'Martin', b: 'MARTIN ' }, () => many(3, 'Martin'), ['a', 'Martin', 'Alice']);
@@ -126,7 +126,7 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL (180s)'); process.exit(1); }, 1
   I.timing.pageSize = 10; breakAfter(2);
   const r41 = await fix('k', 'Kevin', 'Kévin');
   ok('4.1 Panne au 3e lot : nom corrigé, transfert annoncé INCOMPLET avec les nombres exacts', r41.ok && nt(r41).status === 'pending' && nt(r41).complete === false && nt(r41).moved === 20 && nt(r41).left === 35 && /n'est PAS terminé/.test(r41.r.warning), r41);
-  ok('4.2 Rien de perdu : 20 au nouveau nom, 35 à l\'ancien ; trace dans le journal', await size('Kévin') === 20 && await size('Kevin') === 35 && (await col('logs').where('action', '==', 'user_notifs_pending').get()).size === 1);
+  ok('4.2 Rien de perdu : 20 au nouveau nom, 35 à l\'ancien ; trace dans le journal', await size('Kévin') === 20 && await size('Kevin') === 35 && (await col('logs').where('action', '==', 'user_transfer_pending').get()).size === 1);
   const r43 = [await call('createUser', { name: 'Kevin' }), await call('createUser', { name: ' KEVIN', confirmRefs: 35 }), await fix('p', 'Provisoire P', 'Kevin', { confirmRefs: 35 })];
   ok('4.3 Ancien nom réservé : personne ne peut le prendre, même en confirmant', r43.every(r => r.d && r.d.kind === 'transfer' && /Kévin/.test(r.msg)) && await nameOf('p') === 'Provisoire P', r43);
   const r44 = await fix('k', 'Kévin', 'Kevin Dupont');

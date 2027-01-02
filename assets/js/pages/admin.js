@@ -1295,10 +1295,10 @@
       MX.closeModal();
       if (!r || !r.warning) MX.toast(done);
       // Tâche affectée à l'ancien nom au même moment (à réaffecter à la main), ou
-      // notifications non transférées : jamais annoncé comme une réussite complète.
+      // notifications, badges ou appareils non transférés : jamais annoncé comme une réussite complète.
       else {
         const nt = r.notifications || {}, retry = nt.status === 'pending' || nt.status === 'unknown';
-        MX.showModal({ title: retry ? 'Nom corrigé — notifications incomplètes' : 'Nom corrigé — à vérifier', sub: '', body: `<div id="usr-name-warning" style="font-size:13px;color:var(--text2);line-height:1.6">${MX.esc(r.warning)}</div><div id="usr-name-err" style="font-size:12px;margin-top:8px"></div>`,
+        MX.showModal({ title: retry ? 'Nom corrigé — transfert incomplet' : 'Nom corrigé — à vérifier', sub: '', body: `<div id="usr-name-warning" style="font-size:13px;color:var(--text2);line-height:1.6">${MX.esc(r.warning)}</div><div id="usr-name-err" style="font-size:12px;margin-top:8px"></div>`,
           noAutoClose: retry, actions: (retry ? [{ label: 'Reprendre le transfert', cls: 'primary', fn: () => _nameCall(call, done, confirmed) }] : []).concat([{ label: retry ? 'Plus tard' : 'Compris', cls: 'cancel', fn: () => MX.closeModal() }]) });
       }
     } catch (e) {
