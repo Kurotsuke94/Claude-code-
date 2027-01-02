@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const { initializeTestEnvironment, assertSucceeds, assertFails } = require('@firebase/rules-unit-testing');
-const { serverTimestamp, arrayUnion, arrayRemove } = require('firebase/firestore');
+const { serverTimestamp, arrayUnion, arrayRemove, deleteField } = require('firebase/firestore');
 
 // MX_RULES_PATH : contrôle par mutation (fichier de règles volontairement
 // altéré) — par défaut, le firestore.rules du dépôt.
@@ -296,12 +296,26 @@ const dayKey = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0,
   }
 
   console.log('\n--- C3. Responsable / Administrateur : gestion conservée ---');
-  await check('C3.1 Responsable : renommer un technicien et changer sa couleur (admin.js)', () => assertSucceeds(U(kevin, 'jordan').update({ name: 'Jordan', color: '#00bb00' })));
+  await check('C3.1 Responsable : changer la couleur d\'un technicien, nom inchangé renvoyé (ancien appareil)', () => assertSucceeds(U(kevin, 'jordan').update({ name: 'Jordan', color: '#00bb00' })));
   await check('C3.2 Responsable : archiver / désactiver puis réactiver un technicien', async () => { await assertSucceeds(U(kevin, 'dorian').update({ archived: true, active: false, disabled: true })); await assertSucceeds(U(kevin, 'dorian').update({ archived: false, active: true, disabled: false })); });
   await check('C3.3 Responsable : ordre du planning (updateUserPlanningOrder)', () => assertSucceeds(U(kevin, 'jordan').update({ planningOrder: 3 })));
-  await check('C3.4 Responsable : modifier son propre nom', () => assertSucceeds(U(kevin, 'kevin').update({ name: 'Kevin', pseudo: 'K' })));
-  await check('C3.5 Administrateur : modifier nom / état d\'une fiche', () => assertSucceeds(U(admin, 'dorian').update({ name: 'Dorian', active: true })));
-  await check('C3.6 Administrateur : créer puis supprimer une fiche', async () => { await assertSucceeds(U(admin, 'tmp').set({ name: 'Tmp', role: 'technicien' })); await assertSucceeds(U(admin, 'tmp').delete()); });
+  await check('C3.4 Responsable : pseudo avec son nom inchangé (ancien enregistrement du profil)', () => assertSucceeds(U(kevin, 'kevin').update({ name: 'Kevin', pseudo: 'K' })));
+  await check('C3.5 Administrateur : modifier l\'état d\'une fiche, nom inchangé renvoyé', () => assertSucceeds(U(admin, 'dorian').update({ name: 'Dorian', active: true })));
+  await check('C3.6 Administrateur : supprimer une fiche', async () => { await seed('users/tmp', { name: 'Tmp', role: 'technicien' }); await assertSucceeds(U(admin, 'tmp').delete()); });
+  // Nom et création : fonctions serveur uniquement (functions/user-names.js).
+  for (const [n, c, own] of [['Technicien', jordan, 'jordan'], ['Responsable', kevin, 'kevin'], ['Administrateur', admin, 'dorian']]) {
+    await check('C3.7 ' + n + ' : renommer une fiche (la sienne, une autre) → refusé', async () => { await assertFails(U(c, own).update({ name: 'Renommé' })); await assertFails(U(c, 'rev').update({ name: 'Renommé' })); });
+    await check('C3.8 ' + n + ' : nom changé avec d\'autres champs, vidé, supprimé, d\'un autre type, ou fiche remplacée → refusé', async () => {
+      await assertFails(U(c, 'rev').update({ name: 'Ancien nom', color: '#111111' }));
+      await assertFails(U(c, 'rev').update({ name: '' }));
+      await assertFails(U(c, 'rev').update({ name: deleteField() }));
+      await assertFails(U(c, 'rev').update({ name: ['Rev'] }));
+      await assertFails(U(c, 'rev').set({ name: 'Autre', role: 'technicien', rank: 'utilisateur' }));
+      await assertFails(U(c, 'rev').update({ name: 'rev' }));
+    });
+    await check('C3.9 ' + n + ' : créer une fiche (« Nouveau » d\'un ancien appareil, nom libre) → refusé', async () => { await assertFails(U(c, 'n1').set({ name: 'Nouveau', role: 'technicien', planningOrder: 9 })); await assertFails(c.firestore().collection('users').add({ name: 'Paul', role: 'technicien' })); });
+  }
+  ok('C3.10 Nom intact après toutes ces tentatives', (await read('users/rev')).name === 'Rev');
 
   console.log('\n--- C4. Rôles et PIN : protections intactes ---');
   for (const [n, c, id] of [['technicien (sa fiche)', jordan, 'jordan'], ['responsable (un technicien)', kevin, 'jordan'], ['administrateur (navigateur)', admin, 'jordan']]) {

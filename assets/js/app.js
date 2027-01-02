@@ -1919,6 +1919,15 @@
             if (found) MX.Auth.setCurrentUser(found);
           }
         } catch(e) {}
+      } else {
+        // Nom de SA fiche corrigé par l'Administrateur : la session ouverte le
+        // reprend aussitôt (profil local compris). Sinon les pages continueraient
+        // à chercher les tâches, et à signer, sous l'ancien nom.
+        const mine = list.find(lu => lu.id === state.currentUser.id);
+        if (mine && mine.name && mine.name !== state.currentUser.name) {
+          MX.Auth.setCurrentUser(mine);
+          _resetPagesForSession();
+        }
       }
       if (state.currentPage === "admin")    MX.Pages.Admin.render();
       if (state.currentPage === "planning" && window.MX.Pages.Planning && MX.Pages.Planning._onUsersUpdate) MX.Pages.Planning._onUsersUpdate();

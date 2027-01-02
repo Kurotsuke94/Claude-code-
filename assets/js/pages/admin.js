@@ -368,7 +368,13 @@
     const users = state.users || [];
     const roleLabel = { responsable: "Responsable", technicien: "Technicien" };
     const roleColor = { responsable: "var(--orange)", technicien: "var(--text2)" };
-    let h = `<div class="info-note" style="margin-bottom:12px"><i class="fas fa-circle-info"></i> Créez les profils de vos techniciens ici. Chaque utilisateur se connecte avec son PIN depuis l'écran d'accueil.</div>`;
+    const isAdm = MX.Auth.isAdmin();
+    let h = `<div class="info-note" style="margin-bottom:12px"><i class="fas fa-circle-info"></i> ${isAdm ? 'Créez les profils de vos techniciens ici.' : "Seul l'Administrateur peut créer un profil ou corriger un nom."} Chaque utilisateur se connecte avec son PIN depuis l'écran d'accueil.</div>`;
+    // Fiches à corriger : nom provisoire, vide ou porté par plusieurs fiches.
+    const nKey = u => String(u.name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+    const seen = {};
+    users.forEach(u => { seen[nKey(u)] = (seen[nKey(u)] || 0) + 1; });
+    const nameIssue = u => !nKey(u) || nKey(u) === 'nouveau' ? 'Nom à renseigner' : (seen[nKey(u)] > 1 ? 'Nom en double' : '');
 
     users.forEach(u => {
       const nc   = MX.userColors(u.name || "?");
@@ -385,7 +391,11 @@
         <div class="apgrid" style="grid-template-columns:1fr 1fr;grid-auto-rows:auto">
           <div>
             <div class="aplbl">Nom</div>
-            <input class="fi fi-sm" value="${esc(u.name||'')}" oninput="MX.Pages.Admin.updUser('${esc(u.id)}','name',this.value)">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:34px;font-size:13px">
+              <span>${esc(u.name||'—')}</span>
+              ${nameIssue(u) ? `<span class="usr-name-issue" style="font-size:11px;color:var(--orange)"><i class="fas fa-triangle-exclamation"></i> ${nameIssue(u)}</span>` : ''}
+              ${isAdm ? `<button class="cbtn" onclick="MX.Pages.Admin.correctName('${esc(u.id)}')"><i class="fas fa-pen"></i> Corriger</button>` : ''}
+            </div>
           </div>
           <div>
             <div class="aplbl">Code PIN</div>
@@ -425,7 +435,7 @@
     if (!users.length) {
       h += `<div style="text-align:center;padding:30px;color:var(--text3);font-size:13px">Aucun profil. Ajoutez vos techniciens.</div>`;
     }
-    h += `<div style="margin-bottom:8px"><button class="dash-btn" onclick="MX.Pages.Admin.addUser()"><i class="fas fa-plus"></i> Ajouter un utilisateur</button></div>`;
+    if (isAdm) h += `<div style="margin-bottom:8px"><button class="dash-btn" onclick="MX.Pages.Admin.addUser()"><i class="fas fa-plus"></i> Ajouter un utilisateur</button></div>`;
     h += `<button class="save-btn" onclick="MX.Pages.Admin.saveUsers()"><i class="fas fa-check"></i> Enregistrer les profils</button>`;
     return h;
   }
@@ -1267,16 +1277,69 @@
   }
 
   function updUser(id, f, v) {
+    if (f === 'name') return; // voir correctName : jamais modifié en mémoire
     const u = (MX.state.users || []).find(x => x.id === id);
     if (u) u[f] = v;
   }
+  // ── Création et correction d'un nom (serveur : functions/user-names.js) ──
+  // Le serveur décide seul (doublons, travail en cours) ; l'écran n'affiche que
+  // ses réponses. Une seule demande à la fois : un double clic n'en envoie pas deux.
+  let _nameBusy = false;
+  async function _nameCall(call, done, confirmed) {
+    if (_nameBusy) return;
+    _nameBusy = true;
+    const err = document.getElementById('usr-name-err');
+    if (err) { err.style.color = 'var(--text3)'; err.textContent = 'Vérification…'; }
+    try {
+      const r = await call(confirmed || null);
+      MX.closeModal(); MX.toast(done);
+      // Tâche affectée à l'ancien nom au même moment : à réaffecter à la main.
+      if (r && r.warning) MX.showModal({ title: 'Nom corrigé — à vérifier', sub: '', body: `<div id="usr-name-warning" style="font-size:13px;color:var(--text2);line-height:1.6">${MX.esc(r.warning)}</div>`, actions: [{ label: 'Compris', cls: 'cancel' }] });
+    } catch (e) {
+      const d = (e && e.details) || {};
+      if (d.kind === 'confirm') {
+        MX.showModal({ title: 'Confirmer ?', sub: '', body: `<div id="usr-name-confirm" style="font-size:13px;color:var(--text2);line-height:1.6">${MX.esc(e.message)}</div><div id="usr-name-err" style="color:var(--red);font-size:12px;margin-top:8px"></div>`,
+          noAutoClose: true, actions: [
+            { label: 'Confirmer', cls: 'danger', fn: () => _nameCall(call, done, d.total) },
+            { label: 'Annuler', cls: 'cancel', fn: () => MX.closeModal() }
+          ] });
+      } else {
+        // Message sans espace : code brut (fonction serveur absente), pas un texte de Maintix.
+        const known = /already-exists|invalid-argument|failed-precondition|aborted|not-found|permission-denied/.test((e && e.code) || '') && /\s/.test(e.message || '');
+        const msg = known ? e.message : "Serveur injoignable : rien n'est confirmé. Vérifiez la liste avant de recommencer.";
+        const el = document.getElementById('usr-name-err');
+        if (el) { el.style.color = 'var(--red)'; el.textContent = msg; } else MX.toast(msg, true);
+      }
+    } finally { _nameBusy = false; }
+  }
+  function _nameModal(title, sub, value, withReason, submit) {
+    MX.showModal({ title, sub: MX.esc(sub), body: `
+      <div class="form-group"><label for="usr-name-in">Nom de la personne</label><input class="fi" id="usr-name-in" maxlength="60" autocomplete="off" value="${MX.esc(value)}"></div>
+      ${withReason ? '<div class="form-group"><label for="usr-name-why">Motif de la correction</label><input class="fi" id="usr-name-why" maxlength="200" autocomplete="off" placeholder="Exemple : fiche créée sans nom"></div>' : ''}
+      <div id="usr-name-err" role="alert" style="color:var(--red);font-size:12px;line-height:1.5"></div>`,
+      noAutoClose: true, actions: [
+        { label: withReason ? 'Corriger' : 'Créer', cls: 'primary', fn: () => {
+          const name = document.getElementById('usr-name-in').value.trim();
+          const why  = withReason ? document.getElementById('usr-name-why').value.trim() : '';
+          const err  = document.getElementById('usr-name-err');
+          if (!name) { err.textContent = 'Le nom est obligatoire.'; return; }
+          if (withReason && why.length < 3) { err.textContent = 'Indiquez le motif de la correction.'; return; }
+          submit(name, why);
+        } },
+        { label: 'Annuler', cls: 'cancel', fn: () => MX.closeModal() }
+      ] });
+    setTimeout(() => { const i = document.getElementById('usr-name-in'); if (i) i.focus(); }, 50);
+  }
   function addUser() {
-    const maxOrder = (MX.state.users || []).reduce(
-      (m, u) => typeof u.planningOrder === 'number' ? Math.max(m, u.planningOrder) : m, -1
-    );
-    MX.DB.addUser({ name: "Nouveau", role: "technicien", planningOrder: maxOrder + 1 })
-      .then(() => MX.toast("Utilisateur ajouté ✓"))
-      .catch(() => MX.toast("Erreur", true));
+    _nameModal('Nouvel utilisateur', 'Le nom doit être unique : il sert à affecter les tâches.', '', false,
+      name => _nameCall(n => MX.DB.addUser(name, n), 'Utilisateur ajouté ✓'));
+  }
+  function correctName(id) {
+    const u = (MX.state.users || []).find(x => x.id === id);
+    if (!u) return;
+    const expectedName = u.name || '';
+    _nameModal('Corriger un nom', 'Réservé aux fiches mal renseignées. Nom actuel : ' + (expectedName || '—'), expectedName, true,
+      (name, reason) => _nameCall(n => MX.DB.correctUserName({ userId: id, expectedName, name, reason, confirmRefs: n }), 'Nom corrigé ✓'));
   }
   function delUser(id) {
     MX.showModal("Supprimer cet utilisateur ?", "Cette action est irréversible.", [
@@ -1294,8 +1357,11 @@
         // LOT A : le rôle (role/roleId) n'est plus écrit par le navigateur —
         // seule la fonction serveur setUserRole (Administrateur) peut le
         // modifier, en révoquant les sessions de l'utilisateur concerné.
-        await MX.DB.updateUser(u.id, { name: u.name||"", color: u.color||"" });
+        // Le nom n'est JAMAIS renvoyé : un écran resté ouvert remettait sinon
+        // l'ancien nom de chaque fiche. Couleur : seulement si elle a changé.
         const fresh = MX.DB.getUserSnapshot ? await MX.DB.getUserSnapshot(u.id) : null;
+        if (!fresh) continue; // fiche supprimée entre-temps
+        if ((fresh.color || "") !== (u.color || "")) await MX.DB.updateUser(u.id, { color: u.color||"" });
         const freshRole = fresh ? ((fresh.rank === 'responsable' || fresh.role === 'responsable') ? 'responsable' : 'technicien') : null;
         const wantRole = u.role === 'responsable' ? 'responsable' : 'technicien';
         if (fresh && (freshRole !== wantRole || (fresh.roleId || '') !== (u.roleId || ''))) {
@@ -2663,7 +2729,7 @@ ${msgs.map(m => `<tr><td style="font-weight:600">${m.author||'?'}</td><td>${m.ti
   window.MX.Pages = window.MX.Pages || {};
   window.MX.Pages.Admin = {
     render, setTab,
-    updUser, addUser, delUser, saveUsers,
+    updUser, addUser, correctName, delUser, saveUsers,
     togAlert, updAlert, saveAlerts,
     delMsg,
     confirmClearLogs, confirmReset, confirmNewWeek, confirmForceAdminLogout,

@@ -279,14 +279,13 @@
     }
     return fns.httpsCallable(name)(data || {}).then(r => (r && r.data) || {});
   }
-  // addUser : profil seul ; PIN initial facultatif défini par le serveur
-  // (initUserPin). Sans PIN, le compte ne peut pas se connecter tant qu'un
-  // PIN n'a pas été défini (réinitialisation).
-  async function addUser(data, initialPin) {
-    const ref = await R.users().add(data);
-    if (initialPin) await _callPin('initUserPin', { userId: ref.id, pin: String(initialPin) });
-    return ref;
-  }
+  // Création d'un utilisateur et correction d'un nom : fonctions serveur,
+  // Administrateur uniquement (functions/user-names.js). Le serveur refuse les
+  // noms vides ou déjà portés ; aucun navigateur n'écrit « name » dans users.
+  // confirmRefs : nombre d'éléments annoncé par le serveur, accepté à l'écran.
+  // Sans PIN défini ensuite, le compte ne peut pas se connecter.
+  async function addUser(name, confirmRefs)         { return _callPin('createUser', { name, confirmRefs: confirmRefs || null }); }
+  async function correctUserName(o)                 { return _callPin('correctUserName', { userId: o.userId, expectedName: o.expectedName, name: o.name, reason: o.reason, confirmRefs: o.confirmRefs || null }); }
   async function updateUser(id, data)               { await R.users().doc(id).update(data); }
   // Réinitialisation du PIN d'un utilisateur (Administrateur, ou responsable
   // pour un technicien) — PIN EN CLAIR transmis au serveur, jamais stocké ici.
@@ -4555,7 +4554,7 @@
     addProduct, updateProduct, deleteProduct,
     uploadMessageImage, sendMessage, deleteMessage,
     listenPlanning, uploadPlanningImage, savePlanning, clearPlanning,
-    addUser, updateUser, updateUserPin, changeOwnPin, setUserRole, endPinSession, updateUserPlanningOrder, deleteUser, getUserSnapshot,
+    addUser, correctUserName, updateUser, updateUserPin, changeOwnPin, setUserRole, endPinSession, updateUserPlanningOrder, deleteUser, getUserSnapshot,
     addLog, clearLogs,
     createTransfer, updateTransfer, cancelTransfer,
     addMission, updateMission, deleteMission,

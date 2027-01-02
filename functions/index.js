@@ -792,6 +792,12 @@ exports.initUserPin  = pinAuth.initUserPin;
 exports.setUserRole  = pinAuth.setUserRole;
 exports.endSession   = pinAuth.endSession;
 
+// Création d'un utilisateur et correction d'un nom (Administrateur uniquement) :
+// voir user-names.js. firestore.rules interdit ces écritures aux navigateurs.
+const userNames = require("./user-names");
+exports.createUser      = userNames.createUser;
+exports.correctUserName = userNames.correctUserName;
+
 // ── CONFIGURATION DES ALERTES — moteur v2 (functions/alerts-v2.js) ──────────
 // Vérification côté serveur toutes les 5 minutes, heure de Paris. INACTIVE
 // tant que config/alerts_v2.enabled n'est pas vrai (bascule validée depuis

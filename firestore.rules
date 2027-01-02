@@ -334,14 +334,16 @@ service cloud.firestore {
 
     // ── USERS ────────────────────────────────────────────────────────────────
     // Lecture   : libre (auth.js lit les utilisateurs pour valider le PIN)
-    // Création  : Admin uniquement
-    // Mise à jour : libre (mise à jour profil, planningOrder, avatarUrl, PIN)
+    // Création et nom : fonctions serveur uniquement (functions/user-names.js :
+    //   createUser, correctUserName — Administrateur). Les règles ne peuvent pas
+    //   vérifier qu'un nom est unique ; le nom sert d'identité aux affectations.
+    // Mise à jour : voir ci-dessous
     // Suppression : Admin uniquement (panneau admin)
     match /users/{userId} {
       // Lecture publique conservée (sélecteur de profil avant connexion) —
       // le PIN n'y figure plus (users_private) après la migration.
       allow read: if true;
-      allow create: if isAdmin();
+      // create : interdit à tout navigateur (createUser).
       // Plus jamais de champ « pin » dans users. Rôles (role/rank/roleId) :
       // modifiables UNIQUEMENT par la fonction serveur setUserRole
       // (Administrateur), qui révoque aussi les sessions — aucun navigateur,
@@ -354,12 +356,14 @@ service cloud.firestore {
       // planningOrder…) restent réservés aux responsables / administrateurs.
       // Le nom sert d'identité ailleurs (affectations, notifications
       // personnelles, alertes) : un technicien ne peut donc plus prendre le
-      // nom d'un collègue. Écrivains recensés : settings.js (avatar, pseudo ;
-      // nom réservé aux responsables), admin.js et planning.js (responsables).
+      // nom d'un collègue. Le champ name est fermé à TOUS les navigateurs, même
+      // Administrateur : un ancien appareil qui renvoie un nom périmé est refusé ;
+      // renvoyer le nom inchangé reste accepté. Écrivains recensés : settings.js
+      // (avatar, pseudo), admin.js (couleur) et planning.js (ordre).
       // Rôle relu EN DIRECT (isLive…) : un jeton PIN demandé avant une
       // rétrogradation et échangé après garde son ancien rôle ; il ne doit
       // permettre de renommer personne.
-      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId'])
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pin', 'role', 'rank', 'roleId', 'name'])
         && (
           isLiveResponsableOrAdmin()
           || (

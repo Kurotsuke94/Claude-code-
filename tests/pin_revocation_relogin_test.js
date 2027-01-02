@@ -207,15 +207,14 @@ setTimeout(() => { console.error('TIMEOUT GLOBAL'); process.exit(1); }, 240000);
 
     const paula = await exchange((await ask('paula', 'tablettePaula01')).r.token);
     const legit = {
-      sonNom: await patch(paula, 'paula', 'name', str('Paula B.')), nomAutre: await patch(paula, 'victor', 'name', str('Victor B.')),
       couleur: await patch(paula, 'victor', 'color', str('#333333')), ordre: await patch(paula, 'victor', 'planningOrder', { integerValue: '2' }),
       pseudo: await patch(paula, 'paula', 'pseudo', str('Popo')), photo: await patch(paula, 'paula', 'avatarUrl', str('data:image/png;base64,AAAA')),
     };
-    ok('4.8 Responsable TOUJOURS en poste : son nom, le nom, la couleur et l\'ordre d\'un autre, son pseudo et sa photo : ACCEPTÉS',
-      Object.values(legit).every(r => r === 'ok') && await nameOf('paula') === 'Paula B.' && await nameOf('victor') === 'Victor B.', JSON.stringify(legit));
+    ok('4.8 Responsable TOUJOURS en poste : la couleur et l\'ordre d\'un autre, son pseudo et sa photo : ACCEPTÉS',
+      Object.values(legit).every(r => r === 'ok'), JSON.stringify(legit));
     const locked = [];
-    for (const f of ['role', 'rank', 'roleId', 'pin']) locked.push(await patch(paula, 'paula', f, str('admin')));
-    ok('4.9 … mais toujours aucun rôle ni PIN modifiable directement', locked.every(r => r === 'denied'), JSON.stringify(locked));
+    for (const f of ['name', 'role', 'rank', 'roleId', 'pin']) locked.push(await patch(paula, 'paula', f, str('admin')));
+    ok('4.9 … mais aucun nom, rôle ni PIN modifiable directement', locked.every(r => r === 'denied'), JSON.stringify(locked));
   }
 
   console.log('\n' + (failures ? failures + ' échec(s)' : 'TOUS LES CONTRÔLES PASSENT'));

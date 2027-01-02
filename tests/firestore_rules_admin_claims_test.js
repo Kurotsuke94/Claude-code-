@@ -50,7 +50,6 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   // Opérations réservées à l'Administrateur dans les règles.
   const ADMIN_OPS = [
     ['écrire un profil de droits (roles)', (c) => c.firestore().collection('roles').doc('r1').update({ name: 'X' })],
-    ['créer un compte (users)', (c) => c.firestore().collection('users').doc('nouveau').set({ name: 'N' })],
     ['supprimer un compte (users)', (c) => c.firestore().collection('users').doc('cible').delete()],
     ['modifier la configuration (config)', (c) => c.firestore().collection('config').doc('general').update({ v: 2 })],
     ['supprimer une mission', (c) => c.firestore().collection('missions').doc('m1').delete()],
@@ -64,7 +63,12 @@ const OWNER = 'keyzeur94460@hotmail.fr';
     autreFournisseur: 'Autre fournisseur (Google) avec mxAdmin', anonymeFauxDroit: 'Session anonyme avec un faux mxAdmin',
     pinFauxDroit: 'Jeton PIN (technicien) avec un faux mxAdmin', technicien: 'Technicien PIN', responsableKevin: 'Responsable PIN (Kevin)',
   };
+  // Création d'un compte : plus aucun navigateur, Administrateur compris (fonction
+  // serveur createUser, tests/user_names_functions_test.js).
+  const createUserDoc = (c) => c.firestore().collection('users').doc('nouveau').set({ name: 'N' });
+  await check('1 Administrateur autorisé : créer un compte (users) directement → REFUSÉ', () => assertFails(createUserDoc(ADMIN)));
   for (const k of Object.keys(P)) {
+    await check('1 ' + LABELS[k] + ' : créer un compte (users) → REFUSÉ', () => assertFails(createUserDoc(P[k])));
     for (const [op, fn] of ADMIN_OPS) await check('1 ' + LABELS[k] + ' : ' + op + ' → REFUSÉ', () => assertFails(fn(P[k])));
   }
 
@@ -88,9 +92,9 @@ const OWNER = 'keyzeur94460@hotmail.fr';
   await check('3.3 Kevin : modifier le rôle d\'un technicien directement REFUSÉ', () => assertFails(P.responsableKevin.firestore().collection('users').doc('jordan').update({ role: 'responsable' })));
 
   console.log('\n--- 4. Administrateur EXPLICITEMENT autorisé ---');
-  for (const [op, fn] of ADMIN_OPS.slice(0, 5)) await check('4 Admin autorisé (e-mail + mxAdmin) : ' + op + ' → AUTORISÉ', () => assertSucceeds(fn(ADMIN)));
-  await check('4 Admin autorisé (autre que le propriétaire) : session admin super-admin → REFUSÉ', () => assertFails(ADMIN_OPS[5][1](ADMIN)));
-  await check('4 Propriétaire AVEC mxAdmin : session admin (super-admin) → AUTORISÉ', () => assertSucceeds(ADMIN_OPS[5][1](OWNER_ADMIN)));
+  for (const [op, fn] of ADMIN_OPS.slice(0, 4)) await check('4 Admin autorisé (e-mail + mxAdmin) : ' + op + ' → AUTORISÉ', () => assertSucceeds(fn(ADMIN)));
+  await check('4 Admin autorisé (autre que le propriétaire) : session admin super-admin → REFUSÉ', () => assertFails(ADMIN_OPS[4][1](ADMIN)));
+  await check('4 Propriétaire AVEC mxAdmin : session admin (super-admin) → AUTORISÉ', () => assertSucceeds(ADMIN_OPS[4][1](OWNER_ADMIN)));
   await check('4 Admin autorisé : Semaines types lisibles', () => assertSucceeds(ADMIN.firestore().collection('week_templates').doc('wt1').get()));
   await check('4 Admin autorisé : users_private reste fermée (aucun accès navigateur)', () => assertFails(ADMIN.firestore().collection('users_private').doc('kevin').get()));
 

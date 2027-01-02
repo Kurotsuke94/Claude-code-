@@ -281,7 +281,10 @@ async function check(label, fn) {
   await check('9.4b Technicien NE PEUT PAS modifier son propre nom (hors avatarUrl/pseudo)', () => assertFails(
     technicien.firestore().collection('users').doc('tech1').update({ name: 'Nouveau Nom' })
   ));
-  await check('9.5 Responsable PEUT toujours gérer l\'équipe : modifier le nom d\'un AUTRE utilisateur (non-régression)', () => assertSucceeds(
+  await check('9.5 Responsable PEUT toujours gérer l\'équipe : couleur d\'un AUTRE utilisateur (non-régression)', () => assertSucceeds(
+    responsable.firestore().collection('users').doc('tech1').update({ color: '#123456' })
+  ));
+  await check('9.5a Responsable NE PEUT PLUS modifier un nom depuis le client (Cloud Function correctUserName)', () => assertFails(
     responsable.firestore().collection('users').doc('tech1').update({ name: 'Tech Un (renommé)' })
   ));
   await check('9.5b Responsable NE PEUT PAS changer le roleId d\'un utilisateur depuis le client (Cloud Function setUserRole)', () => assertFails(
@@ -363,6 +366,9 @@ async function check(label, fn) {
     admin.firestore().collection('users').doc('tech2').update({ rank: 'responsable' })
   ));
   await check('13.2b Admin PEUT modifier un champ non privilégié (non-régression gestion d\'équipe)', () => assertSucceeds(
+    admin.firestore().collection('users').doc('tech2').update({ color: '#654321' })
+  ));
+  await check('13.2c Admin NE PEUT PAS modifier un nom depuis le client (correctUserName uniquement)', () => assertFails(
     admin.firestore().collection('users').doc('tech2').update({ name: 'Tech Deux (admin)' })
   ));
   await check('13.3 Technicien NE PEUT PAS s\'attribuer un roleId sur son propre document (élévation via la matrice de permissions)', () => assertFails(
